@@ -12,6 +12,7 @@ services:
       - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql
+      - ./demo/fixtures/init-db.sql:/docker-entrypoint-initdb.d/01-init-db.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-faultline} -d $${POSTGRES_DB:-faultline_control}"]
       interval: 5s
@@ -22,6 +23,68 @@ services:
         limits:
           cpus: "1.0"
           memory: 512M
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+
+  payment-provider:
+    profiles: ["demo"]
+    build:
+      context: ./demo/payment-provider
+    image: faultline/payment-provider:local
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PAYMENT_DATABASE_URL: postgresql://payment_app:payment_local_dev_only@postgres:5432/payment_db
+      FAULTLINE_DEMO_MODE: "true"
+    ports:
+      - "127.0.0.1:8001:8001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/ready', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+
+  checkout:
+    profiles: ["demo"]
+    build:
+      context: ./demo/checkout
+    image: faultline/checkout:${CHECKOUT_VARIANT:-correct}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      payment-provider:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://checkout_app:checkout_local_dev_only@postgres:5432/checkout_db
+      PAYMENT_API_URL: http://payment-provider:8001
+      CHECKOUT_VARIANT: ${CHECKOUT_VARIANT:-correct}
+      FAULTLINE_DEMO_MODE: "true"
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
     pids_limit: 128
