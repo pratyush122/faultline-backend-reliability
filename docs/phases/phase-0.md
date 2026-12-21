@@ -14,7 +14,7 @@
 ## Acceptance Criteria
 
 - [x] `go vet ./...` passes cleanly.
-- [x] `go test -count=1 ./...` passes locally (all config, redaction, and CLI tests); `go test -race -count=1 ./...` wired in Linux GitHub Actions CI (`gcc` not installed locally on Windows).
+- [x] `go test -count=1 ./...` passes locally (all config, redaction, and CLI tests); `go test -race -count=1 ./...` **passed in GitHub Actions CI** (run `50912501930`, 39s on `ubuntu-latest`).
 - [x] `faultline version` prints version and Go runtime.
 - [x] `faultline doctor` inspects prerequisites without hanging (`3s` probe timeout catches `wsl` hang) and respects exit codes.
 - [x] `faultline validate` accepts both example configs and rejects unsafe configs (privileged, host network, excessive memory, path traversal, forbidden env vars, multi-document YAML).

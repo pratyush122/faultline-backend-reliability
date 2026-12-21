@@ -2,7 +2,7 @@
 
 This document records **every step taken, command executed, verified output, environment change, and pending action** so any developer, IDE, or coding agent opening `d:\projects\swe project` has complete context without guessing.
 
-> **Status:** Phase 0 Foundation complete and locally verified (`go vet`, `go test`, `go build`, CLI `version`/`validate`/`doctor`/`cleanup`). Go `1.27.5` and `gh v2.108.0` installed on `D:` with SHA-256 verification. Waiting on one-time browser OAuth approval (`gh auth login --web`) to create & push the public GitHub repo `pratyush122/faultline-backend-reliability`.
+> **Status:** Phase 0 Foundation **complete, pushed, and CI-verified green**. Public GitHub repo live at `https://github.com/pratyush122/faultline-backend-reliability` with sole contributor `pratyush122` (`Pratyush Mishra`). Ready for Phase 1 approval.
 
 ---
 
@@ -13,11 +13,11 @@ This document records **every step taken, command executed, verified output, env
 | Local path | `d:\projects\swe project` |
 | GitHub account | `pratyush122` (numeric ID: `135117986`, verified via `https://api.github.com/users/pratyush122`) |
 | Existing repos on account | `authflow-playground`, `chest-cancer-classification-pratyush`, `competitive-intelligence-os`, `DSA`, `mutual-fund-alpha`, `pratyush122`, `rag-pdf-application`, `vendor-performance-analysis` |
-| Planned repo name | `faultline-backend-reliability` *(readable, matches existing kebab-case style)* |
-| Planned repo URL | `https://github.com/pratyush122/faultline-backend-reliability` |
-| Planned description | `Language-independent backend reliability testing platform: crash injection, duplicate-request testing, PostgreSQL/HTTP fault proxies, and persistent-data invariant verification.` |
-| Planned visibility | `public` *(confirmed for free unlimited GitHub Actions minutes + free GitHub Pages demo)* |
-| Planned license | `MIT` *(copyright `2026 Pratyush Mishra`)* |
+| GitHub repo name | `faultline-backend-reliability` *(readable, matches existing kebab-case style)* |
+| GitHub repo URL | `https://github.com/pratyush122/faultline-backend-reliability` |
+| Description | `Language-independent backend reliability testing platform: crash injection, duplicate-request testing, PostgreSQL/HTTP fault proxies, and persistent-data invariant verification.` |
+| Visibility | `PUBLIC` *(free unlimited GitHub Actions minutes + free GitHub Pages demo)* |
+| License | `MIT` *(copyright `2026 Pratyush Mishra`)* |
 | Sole Git author | `Pratyush Mishra <135117986+pratyush122@users.noreply.github.com>` *(no AI co-author trailers anywhere)* |
 
 ---
@@ -134,43 +134,27 @@ Verified via `git config --local --list`.
   - `./bin/faultline.exe cleanup` → Phase 0 dry-run message (Docker runner lands in Phase 2)
   - Note: `gcc` is not installed locally on Windows; `go test -race -count=1 ./...` runs in GitHub Actions (`ubuntu-latest`).
 
----
-
-## 4. Pending Step — Link GitHub Account (`pratyush122`)
-
-> **Why manual user action is required:** GitHub OAuth requires interactive browser approval by the account owner. Never paste tokens or passwords into chat.
-
-Run these exact commands in a **new** PowerShell window (so `GH_CONFIG_DIR` and `PATH` are loaded), or call `D:\tools\gh\bin\gh.exe` directly:
-
-```powershell
-# 1. Authenticate GitHub CLI (stores config in D:\tools\gh-config, includes 'workflow' scope for CI files)
-$env:GH_CONFIG_DIR = "D:\tools\gh-config"
-D:\tools\gh\bin\gh.exe auth login --hostname github.com --git-protocol https --scopes "repo,workflow,read:org" --web
-
-# 2. Configure Git credential helper to reuse gh auth
-D:\tools\gh\bin\gh.exe auth setup-git
-
-# 3. Verify authentication
-D:\tools\gh\bin\gh.exe auth status
-```
-
-> **Note:** If you prefer Windows Credential Manager or creating the repo manually on `github.com`, create an empty repo named `faultline-backend-reliability` (no README/license/gitignore so history stays clean), then link it via:
-> ```powershell
-> git remote add origin https://github.com/pratyush122/faultline-backend-reliability.git
-> ```
+### Step 8 — Authenticated GitHub CLI, Created Public Repo & Verified Green CI
+- Authenticated `gh` via official OAuth device flow (`--scopes "repo,workflow,read:org"`):
+  - Stored in OS keyring (expiring refreshable token; scopes: `'gist', 'read:org', 'repo', 'workflow'`).
+  - Active account verified: `pratyush122`.
+- Linked Git credentials via `D:\tools\gh\bin\gh.exe auth setup-git`.
+- Committed Phase 0 root commit `03f41f64b4f05f805af00a305a4772eb8bdec092` (32 files, zero AI trailers):
+  - `AUTHOR=Pratyush Mishra <135117986+pratyush122@users.noreply.github.com>`
+  - `COMMITTER=Pratyush Mishra <135117986+pratyush122@users.noreply.github.com>`
+- Created **public** repo and pushed `main`:
+  - `https://github.com/pratyush122/faultline-backend-reliability` (`isPrivate: false`, `visibility: PUBLIC`, `defaultBranchRef: main`)
+  - Remote: `origin https://github.com/pratyush122/faultline-backend-reliability.git`
+- Verified contributors via GitHub API (`repos/pratyush122/faultline-backend-reliability/contributors`): **`pratyush122` only**.
+- Verified GitHub Actions CI run **`50912501930`** (`https://github.com/pratyush122/faultline-backend-reliability/actions/runs/50912501930`):
+  - Job `test-and-validate`: **PASSED in 39s** (checkout, Go 1.27 setup, `go vet`, `go test -race -count=1 -v ./...`, binary build, example validation, `faultline doctor`).
 
 ---
 
-## 5. Next Steps After GitHub Login & User Confirmation
+## 4. Next Steps (Starting Phase 1 When Approved)
 
-1. Make initial commit of documentation/hygiene files as `Pratyush Mishra` (zero AI co-author trailers).
-2. Create remote repo:
-   ```powershell
-   D:\tools\gh\bin\gh.exe repo create pratyush122/faultline-backend-reliability `
-     --public `
-     --description "Language-independent backend reliability testing platform: crash injection, duplicate-request testing, PostgreSQL/HTTP fault proxies, and persistent-data invariant verification." `
-     --source . --remote origin --push
-   ```
-3. Confirm **MIT license** and **Phase 0** approval.
-4. Install portable **Go** (latest stable, SHA-256 verified) into `D:\tools\go`, append `D:\tools\go\bin` to User `PATH`, and begin **Phase 0**.
-5. Decide whether to repair WSL2 + install Docker Desktop (with VHDX stored on `D:\docker`) before Phase 1, or run Docker integration suites in GitHub Actions first.
+1. Decide how to run Docker for Phase 1+ demo services:
+   - **Option A (zero extra disk on `C:`/`D:` first):** Run Phase 1 FastAPI + `postgres:18-alpine` integration verification in GitHub Actions (free unlimited Linux runners with Docker).
+   - **Option B (local Docker):** Repair WSL2 (`Wsl/CallMsi/Install/REGDB_E_CLASSNOTREG`) and install Docker Desktop with VHDX/data directory on `D:\docker` (note `D:` currently has 15.06 GB free and `C:` has 11.25 GB free).
+2. Implement **Phase 1 — Demo Apps**: FastAPI checkout (`psycopg` v3), independent fake payment provider & durable ledger, buggy variants (`payment`, `idempotency`, `key-conflict`, `race`, `inventory`, `shutdown`, `retry`, `commit`), and `correct` durable state machine.
+3. Optional later: enable GitHub Pages (`actions/deploy-pages`) in Phase 10 for the `$0` always-on `static-demo` dashboard.
