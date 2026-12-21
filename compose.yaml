@@ -23,9 +23,9 @@ services:
         limits:
           cpus: "1.0"
           memory: 512M
+          pids: 128
     security_opt:
       - no-new-privileges:true
-    pids_limit: 128
 
   payment-provider:
     profiles: ["demo"]
@@ -50,11 +50,11 @@ services:
         limits:
           cpus: "0.5"
           memory: 256M
+          pids: 128
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
-    pids_limit: 128
 
   checkout:
     profiles: ["demo"]
@@ -83,11 +83,11 @@ services:
         limits:
           cpus: "1.0"
           memory: 512M
+          pids: 128
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
-    pids_limit: 128
 
 volumes:
   pgdata:
