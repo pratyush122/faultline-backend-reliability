@@ -10,8 +10,8 @@
 
 ## Acceptance Criteria
 
-- [ ] Fake payment provider enforces durable idempotency, key conflict `409`, refund cap `422`, and demo-only reset gating.
-- [ ] `correct` passes normal checkout, retry replay, key conflict, decline stock release, 10 concurrent identical requests, 10 concurrent buyers for `stock=1`, and post-payment crash recovery.
-- [ ] All 8 `buggy-*` variants reproduce their intended defects against real PostgreSQL 18.
-- [ ] `faultline_ro` role cannot mutate data (`ReadOnlySqlTransaction`).
-- [ ] Both Docker images build cleanly, pass `/ready`, and run as non-root UID `10001`.
+- [x] Fake payment provider enforces durable idempotency, key conflict `409`, refund cap `422`, and demo-only reset gating.
+- [x] `correct` passes normal checkout, retry replay, key conflict, decline stock release, 10 concurrent identical requests, 10 concurrent buyers for `stock=1`, and post-payment crash recovery.
+- [x] All 8 `buggy-*` variants reproduce their intended defects against real PostgreSQL 18.
+- [x] `faultline_ro` role cannot mutate data (`ReadOnlySqlTransaction`).
+- [x] Both Docker images build cleanly, pass `/ready`, and run as non-root UID `10001` (GitHub Actions run `50929791689`, 1m8s on `ubuntu-latest`).

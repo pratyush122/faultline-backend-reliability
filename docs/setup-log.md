@@ -2,7 +2,7 @@
 
 This document records **every step taken, command executed, verified output, environment change, and pending action** so any developer, IDE, or coding agent opening `d:\projects\swe project` has complete context without guessing.
 
-> **Status:** Phase 0 Foundation **complete, pushed, and CI-verified green**. Public GitHub repo live at `https://github.com/pratyush122/faultline-backend-reliability` with sole contributor `pratyush122` (`Pratyush Mishra`). Ready for Phase 1 approval.
+> **Status:** Phase 0 and Phase 1 **complete, pushed, and CI-verified green** (`ci.yml` + `demo-integration.yml` against real PostgreSQL 18 and Docker Compose). Public GitHub repo live at `https://github.com/pratyush122/faultline-backend-reliability` with sole contributor `pratyush122` (`Pratyush Mishra`). Ready for Phase 2 approval.
 
 ---
 
@@ -149,12 +149,17 @@ Verified via `git config --local --list`.
 - Verified GitHub Actions CI run **`50912501930`** (`https://github.com/pratyush122/faultline-backend-reliability/actions/runs/50912501930`):
   - Job `test-and-validate`: **PASSED in 39s** (checkout, Go 1.27 setup, `go vet`, `go test -race -count=1 -v ./...`, binary build, example validation, `faultline doctor`).
 
+### Step 9 — Completed & CI-Verified Phase 1 (Demo Apps — Option A)
+- Implemented `demo/fixtures/init-db.sql` (separate `checkout_db`, `payment_db`, least-privilege app users, read-only `faultline_ro` role with `default_transaction_read_only = on` and `statement_timeout = '5s'`).
+- Implemented `demo/payment-provider/` (FastAPI + `psycopg` v3, durable `charges`/`refunds` ledger, payload-fingerprinted idempotency `409`, transactional refund cap `422`, demo-gated `X-Fake-Behavior` & `/admin/reset`, non-root Dockerfile UID `10001`).
+- Implemented `demo/checkout/` (FastAPI + `psycopg` v3, `correct` insert-first state machine + 8 deliberate buggy variants: `buggy-payment`, `buggy-idempotency`, `buggy-key-conflict`, `buggy-race`, `buggy-inventory`, `buggy-retry`, `buggy-commit`, `buggy-shutdown`).
+- Added `--profile demo` to `compose.yaml` (fixed `pids: 128` under `deploy.resources.limits` in commit `df1c072` after Compose validation caught the duplicate key).
+- Added SHA-pinned `.github/workflows/demo-integration.yml` (`actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0`, `v7.1.0`; `POSTGRES_PORT=5433` for Compose smoke test to avoid colliding with service container on `5432`).
+- Verified run **`50929791689`** (`https://github.com/pratyush122/faultline-backend-reliability/actions/runs/50929791689`): **PASSED in 1m8s** (PostgreSQL 18 DB init, full `pytest` integration suite covering `correct`, all 8 `buggy-*` variants, payment ledger, `faultline_ro` write denial, Compose build/up/`/ready`/`/version`, non-root UID `10001`, clean teardown). Zero extra disk used locally on `C:`/`D:`.
+
 ---
 
-## 4. Next Steps (Starting Phase 1 When Approved)
+## 4. Next Steps (Starting Phase 2 When Approved)
 
-1. Decide how to run Docker for Phase 1+ demo services:
-   - **Option A (zero extra disk on `C:`/`D:` first):** Run Phase 1 FastAPI + `postgres:18-alpine` integration verification in GitHub Actions (free unlimited Linux runners with Docker).
-   - **Option B (local Docker):** Repair WSL2 (`Wsl/CallMsi/Install/REGDB_E_CLASSNOTREG`) and install Docker Desktop with VHDX/data directory on `D:\docker` (note `D:` currently has 15.06 GB free and `C:` has 11.25 GB free).
-2. Implement **Phase 1 — Demo Apps**: FastAPI checkout (`psycopg` v3), independent fake payment provider & durable ledger, buggy variants (`payment`, `idempotency`, `key-conflict`, `race`, `inventory`, `shutdown`, `retry`, `commit`), and `correct` durable state machine.
-3. Optional later: enable GitHub Pages (`actions/deploy-pages`) in Phase 10 for the `$0` always-on `static-demo` dashboard.
+1. Implement **Phase 2 — Basic Runner & Read-Only Invariant Checker** (`internal/sandbox`, `internal/runner`, `internal/invariants`, `internal/reports`, `faultline run`, Docker Engine Go SDK with `internal: true` network, `cap_drop: ["ALL"]`, `no-new-privileges:true`, `pids_limit`, bounded `tmpfs`, label-based janitor `faultline.managed=true`, template DB reset, `PASS`/`FAIL`/`INCONCLUSIVE`/`ERROR`/`SKIPPED` outcomes, terminal/JSON/HTML reports).
+2. Verify Phase 2 end-to-end against real Docker containers + PostgreSQL 18 in GitHub Actions (Option A — `$0`, zero extra local disk).

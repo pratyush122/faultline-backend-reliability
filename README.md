@@ -1,6 +1,7 @@
 # Faultline
 
 [![CI](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/ci.yml/badge.svg)](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/ci.yml)
+[![Demo Integration](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/demo-integration.yml/badge.svg)](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/demo-integration.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 **Crash-test your backend before production does.**
@@ -103,7 +104,7 @@ Faultline is built to run and showcase completely free with zero credit card req
 | Phase | Scope | Status |
 | --- | --- | --- |
 | 0 | Foundation (schema, CLI skeleton, logger/redaction, Compose PG 18, CI, docs) | **Done (CI green)** |
-| 1 | Demo FastAPI checkout (`psycopg` v3) + fake payment ledger + buggy/correct variants | Planned |
+| 1 | Demo FastAPI checkout (`psycopg` v3) + fake payment ledger + buggy/correct variants | **Done (CI green)** |
 | 2 | Docker SDK sandbox runner & read-only invariant checker | Planned |
 | 3 | HTTP fault proxy & payment response suppression | Planned |
 | 4 | Crash engine & monotonic event timeline | Planned |
