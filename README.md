@@ -1,0 +1,132 @@
+# Faultline
+
+**Crash-test your backend before production does.**
+
+Faultline is a language-independent, data-aware backend reliability testing platform that deliberately injects production-style failures (crashes, lost payment responses, ambiguous PostgreSQL commits, concurrent duplicate requests, abrupt restarts/shutdowns) and verifies whether persistent business data remains correct.
+
+> A server crashing is not automatically a test failure. A server crashing and permanently losing an order, duplicating a payment, or corrupting inventory is a test failure.
+
+---
+
+## Status
+
+**Current phase:** Phase 0 — Foundation (repository skeleton, JSON Schema Draft 2020-12 config validation, structured logging with secret redaction, CLI skeleton, Compose PostgreSQL 18 definition, CI workflow, architecture & threat model docs).
+
+Future phases (demo checkout app, Docker runner, HTTP/PG fault proxies, crash/duplicate/deploy engines, replay/minimization, API/queue, dashboard, and GitHub integration) are **not implemented yet** — see [Roadmap](#roadmap).
+
+---
+
+## How Faultline Compares
+
+| Tool | Focus | Difference from Faultline |
+| --- | --- | --- |
+| **PgLoom** (`Voskan/pgloom`) | PostgreSQL wire-protocol interleaving exploration | No HTTP/payment proxy, container crash/restart, deploy testing, or cross-system ledger reconciliation |
+| **ResilienceCheck** (`kirilkirkov/node-resilience-check`) | Node.js static/runtime resilience audit | Node.js-specific rather than language-independent data-invariant verification |
+| **Toxiproxy** | TCP network chaos proxy | Unaware of PostgreSQL transaction/commit boundaries or persistent business invariants |
+| **Jepsen** | Distributed database cluster linearizability | Targets multi-node DB clusters rather than single-service app invariants |
+| **Antithesis** | Commercial deterministic hypervisor | Enterprise proprietary platform vs. open-source local/CI developer workflow |
+
+---
+
+## Architecture Overview
+
+```mermaid
+flowchart LR
+    CLI["CLI / Control Plane (Go)"] --> Runner["Execution Plane (Docker Sandbox)"]
+    subgraph Sandbox["Isolated internal: true Network (faultline-run-uuid)"]
+        Driver["Traffic Driver"] --> HTTPProxy["HTTP Fault Proxy"]
+        HTTPProxy --> App["Target App (Any Language)"]
+        App --> PayProxy["Payment Fault Proxy"]
+        PayProxy --> PayAPI["Fake Payment Ledger"]
+        App --> PGProxy["PostgreSQL Wire Proxy"]
+        PGProxy --> DB["PostgreSQL 18"]
+    end
+    Runner --> Sandbox
+    Runner --> Checker["Read-Only Invariant Checker"]
+    Checker --> Report["Reports + Replay Artifact (JSON / HTML / MD)"]
+```
+
+Control-plane metadata and target application databases remain strictly separated. See [docs/architecture.md](docs/architecture.md) and [docs/threat-model.md](docs/threat-model.md).
+
+---
+
+## Quickstart (Phase 0)
+
+Requirements for Phase 0: **Go 1.27+** (Docker + WSL2 are required starting in Phase 1/2).
+
+```powershell
+# Inspect environment and prerequisites
+go run ./cmd/faultline doctor
+
+# Print version info
+go run ./cmd/faultline version
+
+# Validate example configurations against JSON Schema + security rules
+go run ./cmd/faultline validate configs/examples/basic-checkout.yaml
+go run ./cmd/faultline validate configs/examples/crash-after-payment.yaml
+
+# Run unit tests with race detector
+go test -race -count=1 ./...
+```
+
+---
+
+## Zero-Cost ($0) Demo Strategy
+
+Faultline is built to run and showcase completely free with zero credit card required:
+
+- **GitHub Actions** (public repository: unlimited standard Linux runners with Docker) runs real integration sandboxes and captures real traces/replay artifacts.
+- **GitHub Pages** (deployed via `actions/deploy-pages`) will host the React dashboard in `static-demo` mode loaded from real CI-captured run snapshots.
+- **Local Docker Compose + `cloudflared` quick tunnel** supports free temporary live interview demos (polling/WebSockets instead of SSE).
+- **GitHub Codespaces** (`.devcontainer/`, planned in Phase 11) supports free browser-based runs.
+
+---
+
+## CLI Exit Codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Success / all required checks passed |
+| `1` | Application invariant failed |
+| `2` | Invalid configuration or CLI usage |
+| `3` | Infrastructure or environment error |
+| `4` | Inconclusive verification |
+| `5` | Cancelled or timed out |
+
+---
+
+## Roadmap
+
+| Phase | Scope | Status |
+| --- | --- | --- |
+| 0 | Foundation (schema, CLI skeleton, logger/redaction, Compose PG 18, CI, docs) | **In progress** |
+| 1 | Demo FastAPI checkout (`psycopg` v3) + fake payment ledger + buggy/correct variants | Planned |
+| 2 | Docker SDK sandbox runner & read-only invariant checker | Planned |
+| 3 | HTTP fault proxy & payment response suppression | Planned |
+| 4 | Crash engine & monotonic event timeline | Planned |
+| 5 | Duplicate-request engine (barrier concurrency) + static trace snapshot export | Planned |
+| 6 | PostgreSQL 18 / Protocol 3.2 proxy & commit-ack suppression (`C05`/`C06`) | Planned |
+| 7 | Digest-pinned replay & causal-preserving delta debugging (`ddmin`) | Planned |
+| 8 | Deploy & graceful-shutdown testing (`SIGTERM` vs `SIGKILL`) | Planned |
+| 9 | Control-plane REST API & PostgreSQL `SKIP LOCKED` job queue | Planned |
+| 10 | React dashboard (`live` API + `static-demo` GitHub Pages mode) | Planned |
+| 11 | GitHub PR integration & `.devcontainer` | Planned |
+| 12 | Hardening (auth, rate limits, fuzz tests, benchmarks, demo media) | Planned |
+
+---
+
+## Documentation
+
+- [AGENTS.md](AGENTS.md) — Engineering constraints & instructions for developers and IDEs
+- [docs/setup-log.md](docs/setup-log.md) — Chronological machine setup & command verification log
+- [docs/architecture.md](docs/architecture.md) — System boundaries, components, and invariants
+- [docs/threat-model.md](docs/threat-model.md) — Sandbox security model & trust boundaries
+- [docs/configuration.md](docs/configuration.md) — v1 YAML configuration contract
+- [docs/blueprint-review.md](docs/blueprint-review.md) — Pre-implementation research & design audit
+- [docs/decisions/0001-architecture-and-build-order.md](docs/decisions/0001-architecture-and-build-order.md) — Architecture Decision Record
+
+---
+
+## License
+
+[MIT](LICENSE) — Copyright (c) 2026 Pratyush Mishra.

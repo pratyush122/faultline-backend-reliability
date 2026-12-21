@@ -1,0 +1,304 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/pratyush122/faultline-backend-reliability/schemas/faultline-v1.schema.json",
+  "title": "Faultline Configuration v1",
+  "description": "Strict v1 scenario and sandbox configuration for Faultline.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "project", "dependencies", "sandbox", "scenario"],
+  "properties": {
+    "version": {
+      "const": "1"
+    },
+    "project": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "application"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{1,62}$"
+        },
+        "application": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["image", "port", "health_path", "readiness_path", "startup_timeout"],
+          "properties": {
+            "image": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "port": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            "health_path": {
+              "type": "string",
+              "pattern": "^/[^\\s]*$"
+            },
+            "readiness_path": {
+              "type": "string",
+              "pattern": "^/[^\\s]*$"
+            },
+            "startup_timeout": {
+              "type": "string",
+              "pattern": "^[0-9]+(ms|s|m)$"
+            }
+          }
+        }
+      }
+    },
+    "dependencies": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["database"],
+      "properties": {
+        "database": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "version", "env_var", "reset_strategy"],
+          "properties": {
+            "type": {
+              "const": "postgres"
+            },
+            "version": {
+              "type": "string",
+              "enum": ["16", "17", "18"]
+            },
+            "env_var": {
+              "type": "string",
+              "pattern": "^[A-Z_][A-Z0-9_]*$"
+            },
+            "reset_strategy": {
+              "type": "string",
+              "enum": ["template_clone", "unlogged_snapshot", "fresh_database"]
+            }
+          }
+        },
+        "payment": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "image", "env_var"],
+          "properties": {
+            "type": {
+              "const": "fake"
+            },
+            "image": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "env_var": {
+              "type": "string",
+              "pattern": "^[A-Z_][A-Z0-9_]*$"
+            }
+          }
+        }
+      }
+    },
+    "sandbox": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cpu_limit", "memory_limit", "pids_limit", "timeout", "network", "privileged"],
+      "properties": {
+        "cpu_limit": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 4
+        },
+        "memory_limit": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*(MiB|GiB|MB|GB|M|G)$"
+        },
+        "pids_limit": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 1024
+        },
+        "timeout": {
+          "type": "string",
+          "pattern": "^[0-9]+(s|m)$"
+        },
+        "network": {
+          "const": "isolated"
+        },
+        "privileged": {
+          "const": false
+        }
+      }
+    },
+    "scenario": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "type", "request", "verification"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{1,62}$"
+        },
+        "type": {
+          "type": "string",
+          "enum": ["smoke", "crash", "duplicate", "deploy"]
+        },
+        "seed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "request": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["method", "path"],
+          "properties": {
+            "method": {
+              "type": "string",
+              "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"]
+            },
+            "path": {
+              "type": "string",
+              "pattern": "^/[^\\s]*$"
+            },
+            "headers": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "body": {
+              "type": "object"
+            }
+          }
+        },
+        "concurrency": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["requests", "workers", "use_barrier"],
+          "properties": {
+            "requests": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500
+            },
+            "workers": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            },
+            "use_barrier": {
+              "type": "boolean"
+            }
+          }
+        },
+        "fault": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["component", "event", "action", "occurrence"],
+          "properties": {
+            "component": {
+              "type": "string",
+              "enum": ["http_proxy", "payment_proxy", "postgres_proxy", "app_container"]
+            },
+            "event": {
+              "type": "string",
+              "enum": [
+                "before_request",
+                "request_received",
+                "before_response",
+                "response_received",
+                "before_begin",
+                "after_write_before_commit",
+                "before_commit",
+                "after_commit_before_ack",
+                "during_shutdown"
+              ]
+            },
+            "match": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "method": {
+                  "type": "string",
+                  "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"]
+                },
+                "path": {
+                  "type": "string",
+                  "pattern": "^/[^\\s]*$"
+                },
+                "status": {
+                  "type": "integer",
+                  "minimum": 100,
+                  "maximum": 599
+                }
+              }
+            },
+            "action": {
+              "type": "string",
+              "enum": [
+                "kill_application",
+                "stop_application",
+                "send_sigterm",
+                "send_sigkill",
+                "restart_application",
+                "close_connection",
+                "delay_response",
+                "drop_response",
+                "synthetic_http_error"
+              ]
+            },
+            "occurrence": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "delay": {
+              "type": "string",
+              "pattern": "^[0-9]+(ms|s)$"
+            },
+            "http_status": {
+              "type": "integer",
+              "enum": [429, 500, 502, 503, 504]
+            }
+          }
+        },
+        "recovery": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "restart_application": {
+              "type": "boolean"
+            },
+            "retry_same_request": {
+              "type": "boolean"
+            },
+            "max_retries": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 10
+            }
+          }
+        },
+        "verification": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["settle_timeout", "invariants"],
+          "properties": {
+            "settle_timeout": {
+              "type": "string",
+              "pattern": "^[0-9]+(ms|s|m)$"
+            },
+            "invariants": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_]{2,63}$"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

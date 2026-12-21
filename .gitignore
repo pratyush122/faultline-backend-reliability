@@ -1,0 +1,55 @@
+# Environment, secrets, and local config
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+gh-config/
+hosts.yml
+
+# Go build & test outputs
+/bin/
+/dist/
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.txt
+coverage.html
+
+# Node / frontend
+node_modules/
+web/dist/
+web/.vite/
+playwright-report/
+test-results/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Faultline local run artifacts & temp data
+/artifacts/
+/runs/
+/tmp/
+*.jsonl
+*.sqlite
+*.db
+
+# OS & IDE noise
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+.vscode/*
+!.vscode/extensions.json
+.idea/
