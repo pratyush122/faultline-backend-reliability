@@ -2,7 +2,7 @@
 
 This document records **every step taken, command executed, verified output, environment change, and pending action** so any developer, IDE, or coding agent opening `d:\projects\swe project` has complete context without guessing.
 
-> **Status:** Phases 0, 1, 2, and 3 **complete, pushed, and CI/E2E-verified green** (`ci.yml`, `demo-integration.yml`, `phase2-e2e.yml`, `phase3-e2e.yml` against real Docker + PostgreSQL 18). Public GitHub repo live at `https://github.com/pratyush122/faultline-backend-reliability` with sole contributor `pratyush122` (`Pratyush Mishra`). Ready for Phase 4 approval.
+> **Status:** Phases 0–4 **complete, hardened after independent code reviews, pushed, and CI/E2E-verified green** (`ci.yml`, `demo-integration.yml`, `phase2-e2e.yml`, `phase3-e2e.yml`, `phase4-e2e.yml`). Public GitHub repo live at `https://github.com/pratyush122/faultline-backend-reliability` with sole contributor `pratyush122` (`Pratyush Mishra`). Ready for Phase 5 approval.
 
 ---
 
@@ -175,9 +175,22 @@ Verified via `git config --local --list`.
   - `Phase 2 Sandbox E2E` run **`50934887756`**: **PASSED in 1m16s** (zero regressions).
   - `Phase 3 HTTP Proxy E2E` run **`50934887684`**: **PASSED in 1m33s** (`C09` drop on `correct` exit `0`, `C09` drop on `buggy-payment` exit `1` duplicate charge caught, synthetic `504` on `correct` exit `0`, `fault_triggered` recorded, zero leaked resources).
 
+### Step 12 — Independent Audit & Hardening Pass (Phases 0–3, `91e41aa`)
+- Dispatched independent read-only Senior Code Reviewer across `03f41f6..b57c589`.
+- Fixed all 3 Critical + Important findings via TDD (RED → GREEN):
+  - `httpproxy` control port `:19001` locked to default-route (`mgmt`) interface (`-control-bind-mgmt`) + per-run constant-time `Authorization: Bearer <FAULTLINE_CONTROL_TOKEN>` (verified unreachable from `internalNet` in E2E).
+  - `runner.ValidateExecutionSupport` fails fast on unsupported `scenario.type`/`fault.component` (no false-`PASS`).
+  - Removed unconditional `FAULTLINE_DEMO_MODE=true` from target app containers (opt-in `--demo-mode`).
+  - Upgraded `telemetry.RedactDSN`, stopped raw SQL password error interpolation, clamped `NanoCPUs > 0`, locked `MemorySwap = Memory`, fixed `netrelay` half-close truncation + graceful drain, hardened `demo/checkout` lease TTL (`15s`) & state guards, fixed `payment-provider` refund lock ordering (+ concurrent duplicate refund test), fixed `httpproxy` overlapping hit counters/event cap/path cleaning/hop-by-hop stripping, fixed `EventRecorder.Merge` `ParentEventID` + monotonic offsets + error events + retry/cancel handling, fixed invariant `NULL`/reconciliation blind spots + pool reuse, synced docs/CI workflows.
+- Verified all 4 workflows green on `91e41aa`: `CI` (`50938026273`), `Demo Integration` (`50938026362`), `Phase 2 Sandbox E2E` (`50938026413`), `Phase 3 HTTP Proxy E2E` (`50938026345`).
+
+### Step 13 — Completed Phase 4 (Crash Engine & Replay Artifact) + Review Fixes
+- Planned in `docs/superpowers/plans/2026-12-22-phase-4-crash-engine.md` and implemented via TDD: `hold_for_trigger` + `/trigger/{wait,release}` (`httpproxy`), `internal/faults/` crash controller (no Docker socket in proxy), `internal/replay/` (`replay.yaml` with digest pin, deterministic `failure_signature`, secret redaction), `runner.go` crash watcher sync, `phase4-e2e.yml`.
+- Initial Phase 4 run (`1694215`): `CI` (`50938633988`, 18s), `Phase 2 E2E` (`50938633893`), `Phase 3 E2E` (`50938633919`, 1m38s), `Phase 4 Crash Engine E2E` (`50938633931`, 1m21s) all passed.
+- Dispatched fresh independent Phase 4 Code Reviewer and fixed Critical/Important findings via TDD: mutex-protected `EventRecorder` (`-race` safe), unified `stopCrashWatcher()` drain on every exit path, `snake_case` YAML-tagged `ReplayEvent`/`ReplayRequest` with decoded `payload` maps, FIFO `trigger_id` queue on `httpproxy`, cancel re-check + bounded `releaseHeld`, derived `crashWaitTimeout` (`10s + startupTimeout + 10s`), `replay.yaml` listed inside `report.json` `artifacts`, `ctrlSrv.WriteTimeout=35s`, and stronger `phase4-e2e.yml` assertions.
+
 ---
 
-## 4. Next Steps (Starting Phase 4 When Approved)
+## 4. Next Steps (Starting Phase 5 When Approved)
 
-1. Implement **Phase 4 — Crash Engine & Monotonic Event Timeline** (`internal/faults/`, webhook/callback crash controller triggered by `httpproxy` `notify_only` or synchronous kill hook, `kill_application`/`stop_application`/`send_sigterm`/`send_sigkill`/`restart_application`, readiness recovery wait, retry original request, `crash-after-payment.yaml` E2E on `buggy-payment` vs `correct`, and replay artifact `replay.yaml` emission).
-2. Verify Phase 4 end-to-end against real Docker containers + PostgreSQL 18 in GitHub Actions.
+1. Implement **Phase 5 — Duplicate-Request Engine & Static Trace Snapshot Export** (`internal/driver/` barrier-synchronized concurrent requests, `scenario.type: duplicate`, `concurrency` config wiring, `buggy-race` / `buggy-inventory` / `buggy-key-conflict` / `correct` Docker E2E, and `snapshot.json` trace export for Phase 10's `$0` GitHub Pages demo).

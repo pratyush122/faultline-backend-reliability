@@ -342,6 +342,19 @@ func TestHoldForTriggerBlocksUntilReleasedAndAborts(t *testing.T) {
 		t.Fatalf("expected 200 from /trigger/release, got resp=%v err=%v", relResp, err)
 	}
 	_ = relResp.Body.Close()
+	if trig.TriggerID == "" {
+		t.Fatal("expected non-empty TriggerID in TriggerEvent")
+	}
+
+	// Releasing unknown trigger ID returns 409 Conflict.
+	staleReq, _ := http.NewRequest(http.MethodPost, ctrlSrv.URL+"/trigger/release", strings.NewReader(`{"trigger_id":"bogus","drop":true}`))
+	staleReq.Header.Set("Authorization", "Bearer hold-secret")
+	staleReq.Header.Set("Content-Type", "application/json")
+	staleResp, err := http.DefaultClient.Do(staleReq)
+	if err != nil || staleResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 on unknown trigger_id, got resp=%v err=%v", staleResp, err)
+	}
+	_ = staleResp.Body.Close()
 
 	select {
 	case err := <-reqDone:

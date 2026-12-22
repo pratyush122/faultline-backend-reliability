@@ -33,10 +33,16 @@ const (
 	CorrelationHeader     = "X-Faultline-Correlation-ID"
 )
 
-// TriggerEvent carries the rule and event payload emitted when hold_for_trigger fires.
+// TriggerEvent carries the trigger ID, rule, and event payload emitted when hold_for_trigger fires.
 type TriggerEvent struct {
-	Rule  FaultRule    `json:"rule"`
-	Event domain.Event `json:"event"`
+	TriggerID string       `json:"trigger_id"`
+	Rule      FaultRule    `json:"rule"`
+	Event     domain.Event `json:"event"`
+}
+
+type pendingHold struct {
+	event     TriggerEvent
+	releaseCh chan bool
 }
 
 // FaultMatch specifies optional HTTP predicates for matching a fault rule.
@@ -160,16 +166,16 @@ type Proxy struct {
 	hook         FaultHook
 	start        time.Time
 
-	mu             sync.Mutex
-	rules          []FaultRule
-	hits           []int
-	rng            *mrand.Rand
-	seq            uint64
-	events         []domain.Event
-	stats          Stats
-	pendingTrigger *TriggerEvent
-	pendingRelease chan bool
-	triggerNotify  chan struct{}
+	mu            sync.Mutex
+	rules         []FaultRule
+	hits          []int
+	rng           *mrand.Rand
+	seq           uint64
+	events        []domain.Event
+	stats         Stats
+	pendingQueue  []*pendingHold
+	pendingByID   map[string]*pendingHold
+	triggerNotify chan struct{}
 }
 
 // New constructs a validated HTTP fault proxy.
@@ -232,6 +238,7 @@ func New(opts Options) (*Proxy, error) {
 		hits:         make([]int, len(rulesCopy)),
 		events:        make([]domain.Event, 0),
 		rng:           mrand.New(mrand.NewPCG(uint64(seed), uint64(seed)^0x9e3779b97f4a7c15)),
+		pendingByID:   make(map[string]*pendingHold),
 		triggerNotify: make(chan struct{}, 1),
 	}, nil
 }
@@ -407,10 +414,16 @@ func (p *Proxy) applyFault(w http.ResponseWriter, r *http.Request, rule FaultRul
 				holdDur = d
 			}
 		}
-		releaseCh := make(chan bool, 1)
+		tidBytes := make([]byte, 8)
+		_, _ = crand.Read(tidBytes)
+		tid := "trg-" + hex.EncodeToString(tidBytes)
+		hold := &pendingHold{
+			event:     TriggerEvent{TriggerID: tid, Rule: rule, Event: ev},
+			releaseCh: make(chan bool, 1),
+		}
 		p.mu.Lock()
-		p.pendingTrigger = &TriggerEvent{Rule: rule, Event: ev}
-		p.pendingRelease = releaseCh
+		p.pendingQueue = append(p.pendingQueue, hold)
+		p.pendingByID[tid] = hold
 		p.mu.Unlock()
 		select {
 		case p.triggerNotify <- struct{}{}:
@@ -421,7 +434,7 @@ func (p *Proxy) applyFault(w http.ResponseWriter, r *http.Request, rule FaultRul
 		timer := time.NewTimer(holdDur)
 		defer timer.Stop()
 		select {
-		case relDrop := <-releaseCh:
+		case relDrop := <-hold.releaseCh:
 			drop = relDrop
 		case <-timer.C:
 			drop = true
@@ -430,9 +443,12 @@ func (p *Proxy) applyFault(w http.ResponseWriter, r *http.Request, rule FaultRul
 		}
 
 		p.mu.Lock()
-		if p.pendingRelease == releaseCh {
-			p.pendingRelease = nil
-			p.pendingTrigger = nil
+		delete(p.pendingByID, tid)
+		for i, h := range p.pendingQueue {
+			if h == hold {
+				p.pendingQueue = append(p.pendingQueue[:i], p.pendingQueue[i+1:]...)
+				break
+			}
 		}
 		p.mu.Unlock()
 		if drop {
@@ -526,28 +542,28 @@ func (p *Proxy) ControlHandler() http.Handler {
 				waitDur = d
 			}
 		}
-		p.mu.Lock()
-		if p.pendingTrigger != nil {
-			trig := *p.pendingTrigger
-			p.mu.Unlock()
+		nextPending := func() (TriggerEvent, bool) {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			if len(p.pendingQueue) == 0 {
+				return TriggerEvent{}, false
+			}
+			return p.pendingQueue[0].event, true
+		}
+		if trig, ok := nextPending(); ok {
 			writeJSON(w, http.StatusOK, trig)
 			return
 		}
-		p.mu.Unlock()
 
 		timer := time.NewTimer(waitDur)
 		defer timer.Stop()
 		for {
 			select {
 			case <-p.triggerNotify:
-				p.mu.Lock()
-				if p.pendingTrigger != nil {
-					trig := *p.pendingTrigger
-					p.mu.Unlock()
+				if trig, ok := nextPending(); ok {
 					writeJSON(w, http.StatusOK, trig)
 					return
 				}
-				p.mu.Unlock()
 			case <-timer.C:
 				w.WriteHeader(http.StatusNoContent)
 				return
@@ -558,26 +574,48 @@ func (p *Proxy) ControlHandler() http.Handler {
 	})
 	mux.HandleFunc("POST /trigger/release", func(w http.ResponseWriter, r *http.Request) {
 		body := struct {
-			Drop bool `json:"drop"`
+			TriggerID string `json:"trigger_id"`
+			Drop      bool   `json:"drop"`
 		}{Drop: true}
 		if r.Body != nil {
 			dec := json.NewDecoder(io.LimitReader(r.Body, 4096))
+			dec.DisallowUnknownFields()
 			if err := dec.Decode(&body); err != nil && !errors.Is(err, io.EOF) {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
 			}
+			var trailing any
+			if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unexpected trailing JSON data"})
+				return
+			}
 		}
 		p.mu.Lock()
-		ch := p.pendingRelease
-		p.pendingRelease = nil
-		p.pendingTrigger = nil
+		var hold *pendingHold
+		if body.TriggerID != "" {
+			hold = p.pendingByID[body.TriggerID]
+			delete(p.pendingByID, body.TriggerID)
+			for i, h := range p.pendingQueue {
+				if h == hold {
+					p.pendingQueue = append(p.pendingQueue[:i], p.pendingQueue[i+1:]...)
+					break
+				}
+			}
+		} else if len(p.pendingQueue) > 0 {
+			hold = p.pendingQueue[0]
+			p.pendingQueue = p.pendingQueue[1:]
+			delete(p.pendingByID, hold.event.TriggerID)
+		}
 		p.mu.Unlock()
-		if ch == nil {
-			writeJSON(w, http.StatusConflict, map[string]string{"error": "no pending trigger"})
+		if hold == nil {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "no matching pending trigger"})
 			return
 		}
-		ch <- body.Drop
-		writeJSON(w, http.StatusOK, map[string]any{"released": true, "drop": body.Drop})
+		select {
+		case hold.releaseCh <- body.Drop:
+		default:
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"released": true, "trigger_id": hold.event.TriggerID, "drop": body.Drop})
 	})
 
 	if len(p.controlToken) == 0 {

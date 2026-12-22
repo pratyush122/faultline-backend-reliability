@@ -157,7 +157,7 @@ func WriteArtifacts(outDir string, r *domain.RunReport) ([]string, error) {
 	jsonPath := filepath.Join(outDir, "report.json")
 	eventsPath := filepath.Join(outDir, "events.jsonl")
 	htmlPath := filepath.Join(outDir, "report.html")
-	artifacts := []string{jsonPath, eventsPath, htmlPath}
+	artifacts := append([]string{jsonPath, eventsPath, htmlPath}, r.Artifacts...)
 	prevArtifacts := r.Artifacts
 	r.Artifacts = artifacts
 

@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -89,5 +90,26 @@ func TestValidateExecutionSupportAcceptsCrashLifecycleAndTranslates(t *testing.T
 	rule := buildPaymentRule(crashCfg)
 	if rule.Action != "hold_for_trigger" || rule.HoldTimeout == "" {
 		t.Fatalf("expected kill_application translated to hold_for_trigger with timeout, got %+v", rule)
+	}
+}
+
+func TestEventRecorderConcurrentSafety(t *testing.T) {
+	rec := NewEventRecorder("run-race", time.Now())
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				rec.Record("worker", "tick", "c1", map[string]any{"g": id, "i": i})
+				if i%10 == 0 {
+					_ = rec.Events()
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	if got := len(rec.Events()); got != 400 {
+		t.Fatalf("expected 400 events, got %d", got)
 	}
 }

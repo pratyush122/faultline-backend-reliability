@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/pratyush122/faultline-backend-reliability/internal/config"
@@ -38,8 +39,9 @@ type Options struct {
 	EnableDemoMode   bool
 }
 
-// EventRecorder collects events anchored to a single monotonic start timestamp.
+// EventRecorder collects events safely across concurrent goroutines anchored to one monotonic clock.
 type EventRecorder struct {
+	mu    sync.Mutex
 	runID string
 	start time.Time
 	seq   uint64
@@ -51,13 +53,15 @@ func NewEventRecorder(runID string, start time.Time) *EventRecorder {
 }
 
 func (e *EventRecorder) Record(component, eventType, correlationID string, payload any) uint64 {
-	e.seq++
 	var raw json.RawMessage
 	if payload != nil {
 		if b, err := json.Marshal(telemetry.RedactAny(payload)); err == nil {
 			raw = b
 		}
 	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.seq++
 	e.list = append(e.list, domain.Event{
 		RunID:         e.runID,
 		Sequence:      e.seq,
@@ -77,6 +81,8 @@ func (e *EventRecorder) Merge(extra []domain.Event) {
 	if len(extra) == 0 {
 		return
 	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	type tagged struct {
 		ev    domain.Event
 		local bool
@@ -123,6 +129,8 @@ func (e *EventRecorder) Merge(extra []domain.Event) {
 }
 
 func (e *EventRecorder) Events() []domain.Event {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	out := make([]domain.Event, len(e.list))
 	copy(out, e.list)
 	return out
@@ -320,6 +328,23 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 		}()
 	}
 
+	startupDur, _ := time.ParseDuration(cfg.Project.Application.StartupTimeout)
+	if startupDur <= 0 {
+		startupDur = 30 * time.Second
+	}
+	crashWaitTimeout := 10*time.Second + startupDur + 10*time.Second
+	stopCrashWatcher := func() error {
+		if crashCancel != nil {
+			crashCancel()
+		}
+		if crashDone != nil {
+			err := <-crashDone
+			crashDone = nil
+			return err
+		}
+		return nil
+	}
+
 	httpClient := &http.Client{Timeout: 15 * time.Second}
 	var succeededCount int
 	var stickyHeaders map[string]string
@@ -342,9 +367,7 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 		if cfg.Scenario.Request.Body != nil {
 			b, err := json.Marshal(cfg.Scenario.Request.Body)
 			if err != nil {
-				if crashCancel != nil {
-					crashCancel()
-				}
+				_ = stopCrashWatcher()
 				collectAndCleanup()
 				return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, fmt.Errorf("marshal request body: %w", err))
 			}
@@ -354,9 +377,7 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 		reqURL := mgr.AppBaseURL + cfg.Scenario.Request.Path
 		req, err := http.NewRequestWithContext(runCtx, cfg.Scenario.Request.Method, reqURL, bodyReader)
 		if err != nil {
-			if crashCancel != nil {
-				crashCancel()
-			}
+			_ = stopCrashWatcher()
 			collectAndCleanup()
 			return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, fmt.Errorf("build request: %w", err))
 		}
@@ -395,25 +416,28 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 		}
 		report.Requests = append(report.Requests, rr)
 
-		// Synchronize with crash controller after attempt 1 so the app finishes crashing,
-		// restarting, and passing /ready before retry attempt 2 fires.
-		if lifecycleFault && i == 1 && crashDone != nil {
+		// Wait for the crash controller once the configured occurrence attempt finishes,
+		// so the app crashes, restarts, and passes /ready before the retry request fires.
+		if lifecycleFault && i == cfg.Scenario.Fault.Occurrence && crashDone != nil {
+			timer := time.NewTimer(crashWaitTimeout)
 			select {
 			case cErr := <-crashDone:
+				timer.Stop()
 				crashDone = nil
-				if crashCancel != nil {
-					crashCancel()
-				}
+				_ = stopCrashWatcher()
 				if cErr != nil {
 					collectAndCleanup()
 					return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, fmt.Errorf("crash controller failed: %w", cErr))
 				}
-			case <-time.After(35 * time.Second):
-				if crashCancel != nil {
-					crashCancel()
-				}
+			case <-runCtx.Done():
+				timer.Stop()
+				_ = stopCrashWatcher()
 				collectAndCleanup()
-				return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, fmt.Errorf("crash controller timed out waiting for recovery"))
+				return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, runCtx.Err())
+			case <-timer.C:
+				_ = stopCrashWatcher()
+				collectAndCleanup()
+				return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, fmt.Errorf("crash controller timed out after %s waiting for recovery", crashWaitTimeout))
 			}
 			if crashApplied && !restartAfterCrash {
 				break
@@ -424,14 +448,9 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 			break
 		}
 	}
-	if crashCancel != nil {
-		crashCancel()
-	}
-	if crashDone != nil {
-		if cErr := <-crashDone; cErr != nil {
-			collectAndCleanup()
-			return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, fmt.Errorf("crash controller failed: %w", cErr))
-		}
+	if cErr := stopCrashWatcher(); cErr != nil {
+		collectAndCleanup()
+		return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, fmt.Errorf("crash controller failed: %w", cErr))
 	}
 
 	settleTimeout, err := time.ParseDuration(cfg.Scenario.Verification.SettleTimeout)
@@ -482,16 +501,16 @@ func finalizeReport(ctx context.Context, cfg *config.Config, report *domain.RunR
 		outDir = filepath.Join("artifacts", report.RunID)
 	}
 	if opts.KeepArtifacts {
-		files, err := reports.WriteArtifacts(outDir, report)
-		if err != nil {
-			return report, fmt.Errorf("write artifacts: %w", err)
-		}
 		replayPath := filepath.Join(outDir, "replay.yaml")
 		art := replay.BuildArtifact(cfg, report, imageDigest)
 		if err := replay.WriteYAML(replayPath, art); err != nil {
-			return report, fmt.Errorf("write replay artifact: %w", err)
+			return report, errors.Join(infraErr, fmt.Errorf("write replay artifact: %w", err))
 		}
-		report.Artifacts = append(files, replayPath)
+		// Seed replay.yaml before WriteArtifacts so report.json records all 4 artifact paths.
+		report.Artifacts = []string{replayPath}
+		if _, err := reports.WriteArtifacts(outDir, report); err != nil {
+			return report, errors.Join(infraErr, fmt.Errorf("write artifacts: %w", err))
+		}
 	}
 	return report, infraErr
 }

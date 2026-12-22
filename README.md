@@ -4,6 +4,7 @@
 [![Demo Integration](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/demo-integration.yml/badge.svg)](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/demo-integration.yml)
 [![Phase 2 Sandbox E2E](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase2-e2e.yml/badge.svg)](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase2-e2e.yml)
 [![Phase 3 HTTP Proxy E2E](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase3-e2e.yml/badge.svg)](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase3-e2e.yml)
+[![Phase 4 Crash Engine E2E](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase4-e2e.yml/badge.svg)](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase4-e2e.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 **Crash-test your backend before production does.**
@@ -16,7 +17,7 @@ Faultline is a language-independent, data-aware backend reliability testing plat
 
 ## Status
 
-**Current phase:** Phase 3 complete (foundation, demo apps, Docker sandbox runner, read-only invariants, HTTP fault proxy `C09`). Preparing Phase 4 (crash engine & replay artifact).
+**Current phase:** Phase 4 complete (crash engine, `hold_for_trigger`, `replay.yaml`, plus Phases 0–3 hardened after independent code review). Ready for Phase 5 (duplicate-request concurrency engine).
 
 See [Roadmap](#roadmap) for remaining phases.
 
@@ -109,7 +110,7 @@ Faultline is built to run and showcase completely free with zero credit card req
 | 1 | Demo FastAPI checkout (`psycopg` v3) + fake payment ledger + buggy/correct variants | **Done (CI green)** |
 | 2 | Docker SDK sandbox runner & read-only invariant checker | **Done (E2E green)** |
 | 3 | HTTP fault proxy & payment response suppression | **Done (E2E green)** |
-| 4 | Crash engine & monotonic event timeline | Planned |
+| 4 | Crash engine & monotonic event timeline | **Done (E2E green)** |
 | 5 | Duplicate-request engine (barrier concurrency) + static trace snapshot export | Planned |
 | 6 | PostgreSQL 18 / Protocol 3.2 proxy & commit-ack suppression (`C05`/`C06`) | Planned |
 | 7 | Digest-pinned replay & causal-preserving delta debugging (`ddmin`) | Planned |

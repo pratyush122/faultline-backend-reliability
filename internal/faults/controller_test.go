@@ -123,4 +123,12 @@ func TestWatchAndApplyKillsReleasesAndRestarts(t *testing.T) {
 	if strings.Join(calls, ",") != "kill,start,ready" {
 		t.Fatalf("expected [kill start ready], got %v", calls)
 	}
+	evMu.Lock()
+	gotEv := strings.Join(events, ",")
+	evMu.Unlock()
+	for _, want := range []string{"crash_action_started", "crash_action_completed", "app_restarted", "app_recovered"} {
+		if !strings.Contains(gotEv, want) {
+			t.Fatalf("missing expected event %q in %q", want, gotEv)
+		}
+	}
 }

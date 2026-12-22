@@ -44,7 +44,7 @@ func TestBuildArtifactRedactsAndDeterministicSignature(t *testing.T) {
 			{Name: "inventory_consistent", Verdict: domain.VerdictPass},
 		},
 		Events: []domain.Event{
-			{Sequence: 1, Component: "payment_proxy", Type: "fault_triggered"},
+			{Sequence: 1, Component: "payment_proxy", Type: "fault_triggered", OffsetNS: 42000000, Payload: []byte(`{"action":"kill_application","upstream_status":201}`)},
 		},
 	}
 
@@ -69,11 +69,17 @@ func TestBuildArtifactRedactsAndDeterministicSignature(t *testing.T) {
 	if strings.Contains(text, "supersecret") || strings.Contains(text, "sk_live_secret") || strings.Contains(text, "s=1") {
 		t.Fatalf("secret leaked in replay.yaml:\n%s", text)
 	}
+	if !strings.Contains(text, "offset_ns:") || !strings.Contains(text, "upstream_status: 201") {
+		t.Fatalf("expected snake_case event keys and decoded payload map in replay.yaml:\n%s", text)
+	}
 	var roundtrip Artifact
 	if err := yaml.Unmarshal(raw, &roundtrip); err != nil {
 		t.Fatalf("replay.yaml failed roundtrip parse: %v", err)
 	}
 	if roundtrip.AppImageDigest != "sha256:deadbeef" {
 		t.Fatalf("digest lost in roundtrip: %q", roundtrip.AppImageDigest)
+	}
+	if len(roundtrip.FaultSchedule) != 1 || roundtrip.FaultSchedule[0].OffsetNS != 42000000 {
+		t.Fatalf("event roundtrip failed: %+v", roundtrip.FaultSchedule)
 	}
 }

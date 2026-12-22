@@ -69,6 +69,9 @@ jobs:
           jq -e 'any(.events[]; .component == "fault-engine" and .type == "crash_action_completed")' artifacts/crash-buggy/report.json
           jq -e 'any(.events[]; .component == "fault-engine" and .type == "app_recovered")' artifacts/crash-buggy/report.json
           test -s artifacts/crash-buggy/replay.yaml
+          jq -e 'any(.artifacts[]; endswith("replay.yaml"))' artifacts/crash-buggy/report.json
+          grep -q "failure_signature: one_charge_per_checkout" artifacts/crash-buggy/replay.yaml
+          grep -q "offset_ns:" artifacts/crash-buggy/replay.yaml
 
       - name: Run crash-after-payment on correct (expect exit 0 and full recovery)
         run: |
@@ -77,6 +80,8 @@ jobs:
           jq -e 'any(.events[]; .component == "fault-engine" and .type == "crash_action_completed")' artifacts/crash-correct/report.json
           jq -e 'any(.events[]; .component == "fault-engine" and .type == "app_recovered")' artifacts/crash-correct/report.json
           test -s artifacts/crash-correct/replay.yaml
+          grep -q "failure_signature: none" artifacts/crash-correct/replay.yaml
+          grep -q "offset_ns:" artifacts/crash-correct/replay.yaml
 
       - name: Verify zero leaked Faultline-managed Docker resources
         run: |

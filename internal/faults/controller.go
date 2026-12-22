@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"time"
 
@@ -26,6 +27,7 @@ func IsLifecycleAction(action string) bool {
 }
 
 // ExecuteLifecycleAction applies a configured container fault using the Runtime interface.
+// Note: send_sigterm uses StopApp (graceful SIGTERM with 10s deadline fallback to SIGKILL).
 func ExecuteLifecycleAction(ctx context.Context, rt domain.Runtime, action string) error {
 	switch action {
 	case "kill_application", "send_sigkill":
@@ -86,13 +88,26 @@ func (c *Controller) WatchAndApply(
 			continue
 		}
 
+		// Re-check cancellation before applying lifecycle side effects if cancel raced with 200 OK.
+		if ctx.Err() != nil {
+			relCtx, relCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = c.releaseHeld(relCtx, controlURL, token, trig.TriggerID, true)
+			relCancel()
+			return false, nil
+		}
+
 		corrID := trig.Event.CorrelationID
-		emit("crash_action_started", corrID, map[string]any{"action": action, "rule_id": trig.Rule.ID})
+		emit("crash_action_started", corrID, map[string]any{"action": action, "rule_id": trig.Rule.ID, "trigger_id": trig.TriggerID})
 		actionErr := ExecuteLifecycleAction(ctx, c.rt, action)
-		_ = c.releaseHeld(context.Background(), controlURL, token, true)
+		relCtx, relCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		relErr := c.releaseHeld(relCtx, controlURL, token, trig.TriggerID, true)
+		relCancel()
 		if actionErr != nil {
 			emit("crash_action_failed", corrID, map[string]any{"action": action, "error": actionErr.Error()})
 			return true, fmt.Errorf("execute %s: %w", action, actionErr)
+		}
+		if relErr != nil {
+			emit("trigger_release_failed", corrID, map[string]any{"trigger_id": trig.TriggerID, "error": relErr.Error()})
 		}
 		emit("crash_action_completed", corrID, map[string]any{"action": action})
 
@@ -102,8 +117,8 @@ func (c *Controller) WatchAndApply(
 					emit("recovery_failed", corrID, map[string]any{"step": "start_app", "error": err.Error()})
 					return true, fmt.Errorf("restart app after %s: %w", action, err)
 				}
-				emit("app_restarted", corrID, map[string]any{"after_action": action})
 			}
+			emit("app_restarted", corrID, map[string]any{"after_action": action})
 			if err := c.rt.WaitReady(ctx); err != nil {
 				emit("recovery_failed", corrID, map[string]any{"step": "wait_ready", "error": err.Error()})
 				return true, fmt.Errorf("wait app ready after %s: %w", action, err)
@@ -133,7 +148,7 @@ func (c *Controller) waitOnce(ctx context.Context, controlURL, token string) (*h
 		return nil, false, nil
 	case http.StatusOK:
 		var trig httpproxy.TriggerEvent
-		if err := json.NewDecoder(resp.Body).Decode(&trig); err != nil {
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&trig); err != nil {
 			return nil, false, fmt.Errorf("decode trigger event: %w", err)
 		}
 		return &trig, true, nil
@@ -142,8 +157,11 @@ func (c *Controller) waitOnce(ctx context.Context, controlURL, token string) (*h
 	}
 }
 
-func (c *Controller) releaseHeld(ctx context.Context, controlURL, token string, drop bool) error {
-	body, _ := json.Marshal(map[string]bool{"drop": drop})
+func (c *Controller) releaseHeld(ctx context.Context, controlURL, token, triggerID string, drop bool) error {
+	body, _ := json.Marshal(struct {
+		TriggerID string `json:"trigger_id,omitempty"`
+		Drop      bool   `json:"drop"`
+	}{TriggerID: triggerID, Drop: drop})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, controlURL+"/trigger/release", bytes.NewReader(body))
 	if err != nil {
 		return err
@@ -156,6 +174,9 @@ func (c *Controller) releaseHeld(ctx context.Context, controlURL, token string, 
 	if err != nil {
 		return err
 	}
-	_ = resp.Body.Close()
-	return nil
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusConflict {
+		return nil // 409 means the held socket already closed/timed out.
+	}
+	return fmt.Errorf("trigger release returned HTTP %d", resp.StatusCode)
 }
