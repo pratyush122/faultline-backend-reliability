@@ -16,6 +16,8 @@ validate-examples:
 	go run ./cmd/faultline validate configs/examples/basic-checkout.yaml
 	go run ./cmd/faultline validate configs/examples/payment-response-dropped.yaml
 	go run ./cmd/faultline validate configs/examples/crash-after-payment.yaml
+	go run ./cmd/faultline validate configs/examples/duplicate-checkout.yaml
+	go run ./cmd/faultline validate configs/examples/concurrent-last-item.yaml
 
 doctor:
 	go run ./cmd/faultline doctor

@@ -1,0 +1,52 @@
+version: "1"
+project:
+  name: checkout-demo
+  application:
+    image: faultline/checkout:correct
+    port: 8000
+    health_path: /health
+    readiness_path: /ready
+    startup_timeout: 30s
+dependencies:
+  database:
+    type: postgres
+    version: "18"
+    env_var: DATABASE_URL
+    reset_strategy: template_clone
+  payment:
+    type: fake
+    image: faultline/payment-provider:local
+    env_var: PAYMENT_API_URL
+sandbox:
+  cpu_limit: 1
+  memory_limit: 512MiB
+  pids_limit: 128
+  timeout: 120s
+  network: isolated
+  privileged: false
+scenario:
+  name: duplicate-checkout
+  type: duplicate
+  seed: 42
+  concurrency:
+    requests: 10
+    workers: 10
+    use_barrier: true
+  request:
+    method: POST
+    path: /checkout
+    headers:
+      Idempotency-Key: "checkout-{{run_id}}-dup"
+    body:
+      customer_id: customer-001
+      product_id: product-001
+      quantity: 1
+      amount_minor: 50000
+      currency: INR
+  verification:
+    settle_timeout: 10s
+    invariants:
+      - one_order_per_checkout
+      - one_charge_per_checkout
+      - inventory_consistent
+      - payment_order_reconciled

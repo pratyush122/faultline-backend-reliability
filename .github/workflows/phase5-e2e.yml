@@ -1,0 +1,113 @@
+name: Phase 5 Duplicate Engine E2E
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "go.mod"
+      - "go.sum"
+      - "cmd/**"
+      - "internal/**"
+      - "configs/examples/duplicate-checkout.yaml"
+      - "configs/examples/concurrent-last-item.yaml"
+      - "demo/**"
+      - ".github/workflows/phase5-e2e.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "go.mod"
+      - "go.sum"
+      - "cmd/**"
+      - "internal/**"
+      - "configs/examples/duplicate-checkout.yaml"
+      - "configs/examples/concurrent-last-item.yaml"
+      - "demo/**"
+      - ".github/workflows/phase5-e2e.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phase5-e2e-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  duplicate-concurrency-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build CLI and sandbox images
+        run: |
+          go build -o bin/faultline ./cmd/faultline
+          docker build -t faultline/payment-provider:local ./demo/payment-provider
+          docker build -t faultline/checkout:correct ./demo/checkout
+          printf 'FROM faultline/checkout:correct\nENV CHECKOUT_VARIANT=buggy-race\n' | docker build -t faultline/checkout:buggy-race -
+          printf 'FROM faultline/checkout:correct\nENV CHECKOUT_VARIANT=buggy-inventory\n' | docker build -t faultline/checkout:buggy-inventory -
+          docker build -f cmd/netrelay/Dockerfile -t faultline/netrelay:local .
+
+      - name: 10 concurrent identical requests on correct (expect exit 0)
+        run: |
+          ./bin/faultline run --out artifacts/dup-correct configs/examples/duplicate-checkout.yaml
+          jq -e '.verdict == "PASS" and (.requests | length == 10) and all(.invariants[]; .verdict == "PASS")' artifacts/dup-correct/report.json
+          jq -e 'any(.events[]; .type == "barrier_released" and .payload.participants == 10)' artifacts/dup-correct/report.json
+
+      - name: 10 concurrent identical requests on buggy-race (expect exit 1)
+        run: |
+          set +e
+          ./bin/faultline run --out artifacts/dup-buggy-race --image faultline/checkout:buggy-race configs/examples/duplicate-checkout.yaml
+          CODE=$?
+          set -e
+          echo "buggy-race exit code: $CODE"
+          test "$CODE" -eq 1
+          jq -e '.invariants[] | select(.name == "one_order_per_checkout") | .verdict == "FAIL"' artifacts/dup-buggy-race/report.json
+          jq -e '.invariants[] | select(.name == "one_charge_per_checkout") | .verdict == "FAIL"' artifacts/dup-buggy-race/report.json
+
+      - name: 10 concurrent distinct buyers for last item on correct (expect exit 0)
+        run: |
+          ./bin/faultline run --out artifacts/last-item-correct configs/examples/concurrent-last-item.yaml
+          jq -e '.verdict == "PASS" and (.requests | length == 10) and all(.invariants[]; .verdict == "PASS")' artifacts/last-item-correct/report.json
+
+      - name: 10 concurrent distinct buyers for last item on buggy-inventory (expect exit 1)
+        run: |
+          set +e
+          ./bin/faultline run --out artifacts/last-item-buggy --image faultline/checkout:buggy-inventory configs/examples/concurrent-last-item.yaml
+          ICODE=$?
+          set -e
+          echo "buggy-inventory exit code: $ICODE"
+          test "$ICODE" -eq 1
+          jq -e '.invariants[] | select(.name == "inventory_consistent") | .verdict == "FAIL"' artifacts/last-item-buggy/report.json
+
+      - name: Export static demo snapshot.json from real CI runs
+        run: |
+          ./bin/faultline snapshot --out artifacts/snapshot.json \
+            artifacts/dup-correct/report.json \
+            artifacts/dup-buggy-race/report.json \
+            artifacts/last-item-correct/report.json \
+            artifacts/last-item-buggy/report.json
+          jq -e '.schema_version == "1" and (.runs | length == 4) and (.generated_at | length > 0)' artifacts/snapshot.json
+
+      - name: Verify zero leaked Faultline-managed Docker resources
+        run: |
+          test -z "$(docker ps -aq --filter label=faultline.managed=true)"
+          test -z "$(docker network ls -q --filter label=faultline.managed=true)"
+          ./bin/faultline cleanup
+
+      - name: Upload Phase 5 artifacts and demo snapshot
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: phase5-reports-and-snapshot
+          path: artifacts/
+          retention-days: 14

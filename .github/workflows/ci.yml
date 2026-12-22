@@ -44,4 +44,6 @@ jobs:
           ./bin/faultline validate configs/examples/basic-checkout.yaml
           ./bin/faultline validate configs/examples/payment-response-dropped.yaml
           ./bin/faultline validate configs/examples/crash-after-payment.yaml
+          ./bin/faultline validate configs/examples/duplicate-checkout.yaml
+          ./bin/faultline validate configs/examples/concurrent-last-item.yaml
           ./bin/faultline doctor

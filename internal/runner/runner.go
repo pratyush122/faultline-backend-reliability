@@ -15,6 +15,7 @@ import (
 
 	"github.com/pratyush122/faultline-backend-reliability/internal/config"
 	"github.com/pratyush122/faultline-backend-reliability/internal/domain"
+	"github.com/pratyush122/faultline-backend-reliability/internal/driver"
 	"github.com/pratyush122/faultline-backend-reliability/internal/faults"
 	"github.com/pratyush122/faultline-backend-reliability/internal/invariants"
 	httpproxy "github.com/pratyush122/faultline-backend-reliability/internal/proxy/http"
@@ -140,7 +141,7 @@ func (e *EventRecorder) Events() []domain.Event {
 // requests a scenario type, fault component, or proxy rule not yet supported by this runner build.
 func ValidateExecutionSupport(cfg *config.Config) error {
 	switch cfg.Scenario.Type {
-	case "smoke", "crash":
+	case "smoke", "crash", "duplicate":
 	default:
 		return fmt.Errorf("scenario.type %q is not yet supported by this runner build", cfg.Scenario.Type)
 	}
@@ -347,23 +348,9 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 
 	httpClient := &http.Client{Timeout: 15 * time.Second}
 	var succeededCount int
-	var stickyHeaders map[string]string
-	for i := 1; i <= totalRequests; i++ {
-		var headers map[string]string
-		if retryMode && i > 1 && stickyHeaders != nil {
-			headers = stickyHeaders
-		} else {
-			headers = RenderHeaders(cfg.Scenario.Request.Headers, runID, i)
-			if retryMode && i == 1 {
-				stickyHeaders = headers
-			}
-		}
-		corrID := headers["Idempotency-Key"]
-		if corrID == "" {
-			corrID = fmt.Sprintf("%s-req-%d", runID, i)
-		}
-
-		var bodyReader io.Reader
+	expectedCheckouts := repeat
+	if cfg.Scenario.Type == "duplicate" && cfg.Scenario.Concurrency != nil {
+		var bodyBytes []byte
 		if cfg.Scenario.Request.Body != nil {
 			b, err := json.Marshal(cfg.Scenario.Request.Body)
 			if err != nil {
@@ -371,81 +358,140 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 				collectAndCleanup()
 				return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, fmt.Errorf("marshal request body: %w", err))
 			}
-			bodyReader = bytes.NewReader(b)
+			bodyBytes = b
 		}
-
-		reqURL := mgr.AppBaseURL + cfg.Scenario.Request.Path
-		req, err := http.NewRequestWithContext(runCtx, cfg.Scenario.Request.Method, reqURL, bodyReader)
-		if err != nil {
-			_ = stopCrashWatcher()
-			collectAndCleanup()
-			return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, fmt.Errorf("build request: %w", err))
-		}
-		if cfg.Scenario.Request.Body != nil {
-			req.Header.Set("Content-Type", "application/json")
-		}
-		for k, v := range headers {
-			req.Header.Set(k, v)
-		}
-
-		rec.Record("driver", "request_sent", corrID, map[string]any{"index": i, "method": req.Method, "path": cfg.Scenario.Request.Path})
-		reqStart := time.Now()
-		resp, reqErr := httpClient.Do(req)
-		durMS := time.Since(reqStart).Milliseconds()
-
-		rr := domain.RequestRecord{
-			Index:          i,
-			CorrelationID:  corrID,
-			Method:         req.Method,
-			Path:           cfg.Scenario.Request.Path,
-			IdempotencyKey: headers["Idempotency-Key"],
-			Headers:        telemetry.RedactHeaders(headers),
-			DurationMS:     durMS,
-		}
-		if reqErr != nil {
-			rr.Error = telemetry.SafeError(reqErr)
-			rec.Record("driver", "request_error", corrID, map[string]any{"index": i, "error": rr.Error})
-		} else {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, MaxResponseBodyBytes))
-			_ = resp.Body.Close()
-			rr.StatusCode = resp.StatusCode
-			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-				succeededCount++
+		items := make([]driver.RequestItem, cfg.Scenario.Concurrency.Requests)
+		distinctKeys := make(map[string]struct{})
+		for i := 0; i < cfg.Scenario.Concurrency.Requests; i++ {
+			idx := i + 1
+			headers := RenderHeaders(cfg.Scenario.Request.Headers, runID, idx)
+			corrID := headers["Idempotency-Key"]
+			if corrID == "" {
+				corrID = fmt.Sprintf("%s-req-%d", runID, idx)
 			}
-			rec.Record("driver", "response_received", corrID, map[string]any{"index": i, "status": resp.StatusCode, "duration_ms": durMS})
+			distinctKeys[corrID] = struct{}{}
+			items[i] = driver.RequestItem{
+				Index:         idx,
+				CorrelationID: corrID,
+				Method:        cfg.Scenario.Request.Method,
+				URL:           mgr.AppBaseURL + cfg.Scenario.Request.Path,
+				Path:          cfg.Scenario.Request.Path,
+				Headers:       headers,
+				Body:          bodyBytes,
+			}
 		}
-		report.Requests = append(report.Requests, rr)
-
-		// Wait for the crash controller once the configured occurrence attempt finishes,
-		// so the app crashes, restarts, and passes /ready before the retry request fires.
-		if lifecycleFault && i == cfg.Scenario.Fault.Occurrence && crashDone != nil {
-			timer := time.NewTimer(crashWaitTimeout)
-			select {
-			case cErr := <-crashDone:
-				timer.Stop()
-				crashDone = nil
-				_ = stopCrashWatcher()
-				if cErr != nil {
-					collectAndCleanup()
-					return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, fmt.Errorf("crash controller failed: %w", cErr))
+		expectedCheckouts = len(distinctKeys)
+		dRes := driver.RunConcurrent(runCtx, driver.Options{
+			Workers:    cfg.Scenario.Concurrency.Workers,
+			UseBarrier: cfg.Scenario.Concurrency.UseBarrier,
+			Timeout:    15 * time.Second,
+			OnEvent: func(comp, evType, corrID string, payload any) {
+				rec.Record(comp, evType, corrID, payload)
+			},
+		}, items)
+		report.Requests = dRes.Records
+		succeededCount = dRes.SucceededHTTPCount
+	} else {
+		var stickyHeaders map[string]string
+		for i := 1; i <= totalRequests; i++ {
+			var headers map[string]string
+			if retryMode && i > 1 && stickyHeaders != nil {
+				headers = stickyHeaders
+			} else {
+				headers = RenderHeaders(cfg.Scenario.Request.Headers, runID, i)
+				if retryMode && i == 1 {
+					stickyHeaders = headers
 				}
-			case <-runCtx.Done():
-				timer.Stop()
-				_ = stopCrashWatcher()
-				collectAndCleanup()
-				return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, runCtx.Err())
-			case <-timer.C:
-				_ = stopCrashWatcher()
-				collectAndCleanup()
-				return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, fmt.Errorf("crash controller timed out after %s waiting for recovery", crashWaitTimeout))
 			}
-			if crashApplied && !restartAfterCrash {
+			corrID := headers["Idempotency-Key"]
+			if corrID == "" {
+				corrID = fmt.Sprintf("%s-req-%d", runID, i)
+			}
+
+			var bodyReader io.Reader
+			if cfg.Scenario.Request.Body != nil {
+				b, err := json.Marshal(cfg.Scenario.Request.Body)
+				if err != nil {
+					_ = stopCrashWatcher()
+					collectAndCleanup()
+					return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, fmt.Errorf("marshal request body: %w", err))
+				}
+				bodyReader = bytes.NewReader(b)
+			}
+
+			reqURL := mgr.AppBaseURL + cfg.Scenario.Request.Path
+			req, err := http.NewRequestWithContext(runCtx, cfg.Scenario.Request.Method, reqURL, bodyReader)
+			if err != nil {
+				_ = stopCrashWatcher()
+				collectAndCleanup()
+				return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, fmt.Errorf("build request: %w", err))
+			}
+			if cfg.Scenario.Request.Body != nil {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			for k, v := range headers {
+				req.Header.Set(k, v)
+			}
+
+			rec.Record("driver", "request_sent", corrID, map[string]any{"index": i, "method": req.Method, "path": cfg.Scenario.Request.Path})
+			reqStart := time.Now()
+			resp, reqErr := httpClient.Do(req)
+			durMS := time.Since(reqStart).Milliseconds()
+
+			rr := domain.RequestRecord{
+				Index:          i,
+				CorrelationID:  corrID,
+				Method:         req.Method,
+				Path:           cfg.Scenario.Request.Path,
+				IdempotencyKey: headers["Idempotency-Key"],
+				Headers:        telemetry.RedactHeaders(headers),
+				DurationMS:     durMS,
+			}
+			if reqErr != nil {
+				rr.Error = telemetry.SafeError(reqErr)
+				rec.Record("driver", "request_error", corrID, map[string]any{"index": i, "error": rr.Error})
+			} else {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, MaxResponseBodyBytes))
+				_ = resp.Body.Close()
+				rr.StatusCode = resp.StatusCode
+				if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+					succeededCount++
+				}
+				rec.Record("driver", "response_received", corrID, map[string]any{"index": i, "status": resp.StatusCode, "duration_ms": durMS})
+			}
+			report.Requests = append(report.Requests, rr)
+
+			// Wait for the crash controller once the configured occurrence attempt finishes,
+			// so the app crashes, restarts, and passes /ready before the retry request fires.
+			if lifecycleFault && i == cfg.Scenario.Fault.Occurrence && crashDone != nil {
+				timer := time.NewTimer(crashWaitTimeout)
+				select {
+				case cErr := <-crashDone:
+					timer.Stop()
+					crashDone = nil
+					_ = stopCrashWatcher()
+					if cErr != nil {
+						collectAndCleanup()
+						return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, fmt.Errorf("crash controller failed: %w", cErr))
+					}
+				case <-runCtx.Done():
+					timer.Stop()
+					_ = stopCrashWatcher()
+					collectAndCleanup()
+					return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, runCtx.Err())
+				case <-timer.C:
+					_ = stopCrashWatcher()
+					collectAndCleanup()
+					return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, fmt.Errorf("crash controller timed out after %s waiting for recovery", crashWaitTimeout))
+				}
+				if crashApplied && !restartAfterCrash {
+					break
+				}
+			}
+
+			if retryMode && reqErr == nil && rr.StatusCode < 500 && rr.StatusCode != http.StatusTooManyRequests {
 				break
 			}
-		}
-
-		if retryMode && reqErr == nil && rr.StatusCode < 500 && rr.StatusCode != http.StatusTooManyRequests {
-			break
 		}
 	}
 	if cErr := stopCrashWatcher(); cErr != nil {
@@ -463,7 +509,7 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 		CheckoutDBURL:      mgr.CheckoutROURL,
 		PaymentDBURL:       mgr.PaymentROURL,
 		PaymentAPIURL:      mgr.PaymentBaseURL,
-		ExpectedCheckouts:  repeat,
+		ExpectedCheckouts:  expectedCheckouts,
 		InitialInventory:   initialInv,
 		Requests:           report.Requests,
 		SucceededHTTPCount: succeededCount,

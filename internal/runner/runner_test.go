@@ -65,17 +65,27 @@ func TestEventRecorderMergeRemapsParentAndKeepsMonotonic(t *testing.T) {
 }
 
 func TestValidateExecutionSupportRejectsUnsupported(t *testing.T) {
-	dupCfg := &config.Config{Scenario: config.Scenario{Name: "dup", Type: "duplicate"}}
-	if err := ValidateExecutionSupport(dupCfg); err == nil || !strings.Contains(err.Error(), "duplicate") {
-		t.Fatalf("expected rejection for duplicate scenario type, got %v", err)
+	deployCfg := &config.Config{Scenario: config.Scenario{Name: "dep", Type: "deploy"}}
+	if err := ValidateExecutionSupport(deployCfg); err == nil || !strings.Contains(err.Error(), "deploy") {
+		t.Fatalf("expected rejection for deploy scenario type, got %v", err)
 	}
 	pgCfg := &config.Config{Scenario: config.Scenario{Name: "pg", Type: "crash", Fault: &config.FaultSpec{Component: "postgres_proxy", Event: "before_commit", Action: "close_connection", Occurrence: 1}}}
 	if err := ValidateExecutionSupport(pgCfg); err == nil || !strings.Contains(err.Error(), "postgres_proxy") {
 		t.Fatalf("expected rejection for postgres_proxy, got %v", err)
 	}
-	_, err := Execute(context.Background(), dupCfg, Options{FaultlineVersion: "test"})
+	_, err := Execute(context.Background(), deployCfg, Options{FaultlineVersion: "test"})
 	if err == nil {
 		t.Fatal("expected Execute to fail fast on unsupported config")
+	}
+}
+
+func TestValidateExecutionSupportAcceptsDuplicate(t *testing.T) {
+	dupCfg, err := config.LoadFile("../../configs/examples/duplicate-checkout.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateExecutionSupport(dupCfg); err != nil {
+		t.Fatalf("expected duplicate-checkout.yaml to be supported in Phase 5, got %v", err)
 	}
 }
 

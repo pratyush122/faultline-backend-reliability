@@ -22,7 +22,7 @@ import (
 	"github.com/pratyush122/faultline-backend-reliability/internal/sandbox"
 )
 
-const Version = "0.4.0-phase4"
+const Version = "0.5.0-phase5"
 
 const defaultConfigTemplate = `version: "1"
 project:
@@ -86,6 +86,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdDoctor(args[1:], stdout, stderr)
 	case "run":
 		return cmdRun(args[1:], stdout, stderr)
+	case "snapshot":
+		return cmdSnapshot(args[1:], stdout, stderr)
 	case "cleanup":
 		return cmdCleanup(args[1:], stdout, stderr)
 	default:
@@ -103,6 +105,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  faultline init [--out path]        Generate a starter faultline.yaml")
 	fmt.Fprintln(w, "  faultline validate <file>          Validate config against JSON Schema and security bounds")
 	fmt.Fprintln(w, "  faultline run [flags] <file>       Execute scenario in isolated Docker sandbox")
+	fmt.Fprintln(w, "  faultline snapshot --out <f> <r..> Export redacted snapshot.json for static dashboard")
 	fmt.Fprintln(w, "  faultline doctor [--strict]        Check local toolchain and prerequisites")
 	fmt.Fprintln(w, "  faultline cleanup [--run id]       Remove Faultline-managed Docker resources")
 }
@@ -229,6 +232,26 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	return domain.ExitInvalidInput
 }
 
+func cmdSnapshot(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("snapshot", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	outPath := fs.String("out", "snapshot.json", "Output snapshot JSON path")
+	if err := fs.Parse(args); err != nil {
+		return domain.ExitInvalidInput
+	}
+	if fs.NArg() == 0 {
+		fmt.Fprintln(stderr, "usage: faultline snapshot [--out path] <report1.json> [report2.json ...]")
+		return domain.ExitInvalidInput
+	}
+	snap, err := reports.WriteDemoSnapshot(*outPath, Version, fs.Args())
+	if err != nil {
+		fmt.Fprintf(stderr, "snapshot failed: %v\n", err)
+		return domain.ExitInvalidInput
+	}
+	fmt.Fprintf(stdout, "wrote snapshot %s (%d run(s))\n", *outPath, len(snap.Runs))
+	return domain.ExitPass
+}
+
 func cmdCleanup(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("cleanup", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -298,7 +321,7 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 		checks = append(checks, probeCommand("wsl", false, "wsl", "--status"))
 	}
 
-	fmt.Fprintln(stdout, "Faultline Doctor (Phase 4)")
+	fmt.Fprintln(stdout, "Faultline Doctor (Phase 5)")
 	fmt.Fprintln(stdout, "--------------------------")
 	failedRequired := false
 	for _, c := range checks {
