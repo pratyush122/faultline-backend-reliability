@@ -13,7 +13,7 @@
 
 ## Acceptance Criteria
 
-- [ ] `go vet ./...`, `go test -race -count=1 ./...`, and `go build` pass cleanly.
-- [ ] `faultline run` on `correct` passes all 4 read-only/cross-system invariants (exit `0`) and emits `report.json`, `events.jsonl`, `report.html`.
-- [ ] `faultline run` on `buggy-payment` (`--repeat 2`, same key) catches real duplicate orders and duplicate charges (exit `1`).
-- [ ] Zero leaked `faultline.managed=true` Docker containers or networks remain after runs.
+- [x] `go vet ./...`, `go test -race -count=1 ./...` (CI run `50932726368`, 55s), and `go build` pass cleanly.
+- [x] `faultline run` on `correct` passes all 4 read-only/cross-system invariants (exit `0`) and emits `report.json`, `events.jsonl`, `report.html`.
+- [x] `faultline run` on `buggy-payment` (`--repeat 2`, same key) catches real duplicate orders and duplicate charges (exit `1`).
+- [x] Zero leaked `faultline.managed=true` Docker containers or networks remain after runs (Phase 2 E2E run `50933014567`, 1m14s on `ubuntu-latest`).

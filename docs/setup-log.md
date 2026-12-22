@@ -2,7 +2,7 @@
 
 This document records **every step taken, command executed, verified output, environment change, and pending action** so any developer, IDE, or coding agent opening `d:\projects\swe project` has complete context without guessing.
 
-> **Status:** Phase 0 and Phase 1 **complete, pushed, and CI-verified green** (`ci.yml` + `demo-integration.yml` against real PostgreSQL 18 and Docker Compose). Public GitHub repo live at `https://github.com/pratyush122/faultline-backend-reliability` with sole contributor `pratyush122` (`Pratyush Mishra`). Ready for Phase 2 approval.
+> **Status:** Phases 0, 1, and 2 **complete, pushed, and CI/E2E-verified green** (`ci.yml`, `demo-integration.yml`, `phase2-e2e.yml` against real Docker + PostgreSQL 18). Public GitHub repo live at `https://github.com/pratyush122/faultline-backend-reliability` with sole contributor `pratyush122` (`Pratyush Mishra`). Ready for Phase 3 approval.
 
 ---
 
@@ -157,9 +157,18 @@ Verified via `git config --local --list`.
 - Added SHA-pinned `.github/workflows/demo-integration.yml` (`actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0`, `v7.1.0`; `POSTGRES_PORT=5433` for Compose smoke test to avoid colliding with service container on `5432`).
 - Verified run **`50929791689`** (`https://github.com/pratyush122/faultline-backend-reliability/actions/runs/50929791689`): **PASSED in 1m8s** (PostgreSQL 18 DB init, full `pytest` integration suite covering `correct`, all 8 `buggy-*` variants, payment ledger, `faultline_ro` write denial, Compose build/up/`/ready`/`/version`, non-root UID `10001`, clean teardown). Zero extra disk used locally on `C:`/`D:`.
 
+### Step 10 — Completed & CI/E2E-Verified Phase 2 (Runner, Sandbox & Read-Only Invariants)
+- Local PC prerequisite audit (`IS_ADMIN=False`, `Windows 11 Build 26300`, `VIRT_FIRMWARE=True`, `HYPERV_HYPERVISOR=True`, `MicrosoftCorporationII.WindowsSubsystemForLinux 2.6.3.0` Appx installed): WSL2 COM repair and Docker Desktop install both require Administrator elevation (UAC), and Docker Desktop writes ~3–4 GB on `C:` (`11.23 GB` free). Not attempted without user elevation.
+- Added Go dependencies (`D:\caches\go-mod`): `github.com/jackc/pgx/v5 v5.13.0` (PG 18 Protocol 3.2 support), `github.com/docker/docker v28.5.2+incompatible`, `github.com/docker/go-connections v0.8.2`.
+- Implemented `internal/domain/`, `internal/invariants/` (read-only `faultline_ro` pool, single-statement guard, `one_order_per_checkout`, `one_charge_per_checkout`, `inventory_consistent`, `payment_order_reconciled`, settle polling), `cmd/netrelay/` (`FROM scratch`, UID `10001`), `internal/sandbox/` (`internal: true` run network + `mgmt` bridge, `CapDrop: ["ALL"]`, `no-new-privileges:true`, `PidsLimit`, bounded `tmpfs`, `ensureImage` auto-pull added in `8f4bb59`, `OOMKilled` inspection, `CloneFromTemplate`, label-based janitor), `internal/reports/` (`report.json`, `events.jsonl`, XSS-escaped `report.html`, terminal summary), `internal/runner/` (template substitution, redacted monotonic event recorder, `defer` cleanup), and CLI `faultline run` + real `faultline cleanup` (`0.2.0-phase2`).
+- Local verification: `go vet ./...`, `go test -count=1 ./...`, `go build` (`faultline.exe`, `netrelay.exe`) all passed. Disk space: **`D:` 14.64 GB free**, **`C:` 11.23 GB free**.
+- GitHub Actions verification:
+  - `CI` run **`50932726368`** (`d32dd57`): **PASSED in 55s** (`go vet`, `go test -race -count=1 -v ./...`, build, validate).
+  - `Phase 2 Sandbox E2E` run **`50933014567`** (`8f4bb59`): **PASSED in 1m14s** (`correct` exit `0` all 4 invariants `PASS`, `buggy-payment` exit `1` duplicate order + charge caught, artifacts uploaded, zero leaked Docker resources).
+
 ---
 
-## 4. Next Steps (Starting Phase 2 When Approved)
+## 4. Next Steps (Starting Phase 3 When Approved)
 
-1. Implement **Phase 2 — Basic Runner & Read-Only Invariant Checker** (`internal/sandbox`, `internal/runner`, `internal/invariants`, `internal/reports`, `faultline run`, Docker Engine Go SDK with `internal: true` network, `cap_drop: ["ALL"]`, `no-new-privileges:true`, `pids_limit`, bounded `tmpfs`, label-based janitor `faultline.managed=true`, template DB reset, `PASS`/`FAIL`/`INCONCLUSIVE`/`ERROR`/`SKIPPED` outcomes, terminal/JSON/HTML reports).
-2. Verify Phase 2 end-to-end against real Docker containers + PostgreSQL 18 in GitHub Actions (Option A — `$0`, zero extra local disk).
+1. Implement **Phase 3 — HTTP Fault Proxy** (`cmd/httpproxy`, `internal/proxy/http`): reverse proxy replacing raw TCP forwarding for HTTP + payment boundaries, correlation IDs, request/response matching, latency injection, response drop (`C09` payment accepted but response hidden!), connection close, synthetic `429`/`500`/`502`/`503`/`504`, deterministic occurrence matching, secret redaction, and bounded timeouts.
+2. Verify Phase 3 end-to-end in GitHub Actions against real Docker sandboxes (`payment_proxy` hides `201` from app while independent `payment_db` records the real charge!).
