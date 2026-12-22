@@ -203,6 +203,15 @@ Verified via `git config --local --list`.
   - Tightened `tests/protocol/test_pgproxy_compat.py` assertions (`rollbacks_seen == 1`, `commits_observed == 3`, logs negotiated `protocol_version` and `secret_key_len`).
 - Verified all 6 workflows green on `a5d2855`: `CI` (`50946135242`, 28s), `Phase 2 Sandbox E2E` (`50946135238`), `Phase 3 HTTP Proxy E2E` (`50946135196`), `Phase 4 Crash Engine E2E` (`50946135257`), `Phase 5 Duplicate Engine E2E` (`50946135182`), `Phase 6 PostgreSQL Proxy E2E` (`50946135295`, 2m17s). Note: `psycopg[binary]` negotiated Protocol `3.0` (`196608`) by default against PG 18; `secret_key_len` was auto-redacted by `telemetry.RedactAny`. Protocol `3.2` 256-bit `BackendKeyData`/`CancelRequest` is covered by Go unit tests.
 
+### Step 16 — Gmail Alert Triage & Whole-Repo Hardening Audit (Phases 0–6)
+- Checked Gmail (`pm2pm1@gmail.com`) and `gh run list --status failure`: all 3 failure emails correspond to already-fixed intermediate commits (`47182d8` Demo Integration `50929560939` → fixed `df1c072`; `d32dd57` Phase 2 `50932726328` → fixed `8f4bb59`; `482869c` Phase 6 `50945160894` → fixed `a5d2855`).
+- Ran independent read-only Whole-Repo Bug Auditor at `387cba4`; confirmed zero AI attributions across tracked code/docs/history, zero real secrets, and fixed all 5 High-Priority + 10 Medium findings:
+  - Fixed false-pass `:19001` isolation check in `phase3-e2e.yml` (Bearer token + fail on `HTTPError` + `trap` cleanup), aligned `cmd/httpproxy/main.go` with `cmd/pgproxy/main.go` (`-control-bind-mgmt` requires token + fatal `SplitHostPort`, netmask + `sc.Err()`, strict `-rules` JSON decode, `proxy.Shutdown()` before `ctrlSrv.Shutdown()`).
+  - Blocked host-side HTTP redirect SSRF (`http.ErrUseLastResponse`) in `internal/runner/runner.go` and `internal/driver/concurrent.go`.
+  - Closed `E'...'`, `"..."`, and nested `/* /* */ */` bypasses in `internal/invariants/db.go` `ValidateSingleStatement`, and wrapped multi-query reads in `OneOrderPerCheckout` and `InventoryConsistent` inside `REPEATABLE READ READ ONLY` transactions.
+  - Forced `VerdictError`/`ExitInfraError` (`3`) in `finalizeReport` when `replay.WriteYAML` or `reports.WriteArtifacts` fails; rejected `--repeat > 1` with `retry_same_request`; added `15s` outer timeout in `stopCrashWatcher` and `RedactDSN` on runner `CorrelationID`/`IdempotencyKey`.
+  - Renamed `secret_key_len` → `key_bytes` in `pgproxy` (asserted integer in `test_pgproxy_compat.py`), replaced separate `pendingParses`/`pendingBinds`/`pendingCloses` with ordered `pendingOps`, aligned `pgproxy` `matchRule` probability/hit-counting with `httpproxy`, fixed `BEGIN ATOMIC ... END;` and top-level `WITH ... INSERT/UPDATE/DELETE/MERGE` in `sqllex.go`, enforced explicit `*bool` `drop` and strict `timeout` validation in `httpproxy`, capped `demo/checkout` `Idempotency-Key` at `128` chars to match `payment-provider` `reference_id`, and tightened `paths:`, `if: always()`, and cleanup ordering in `phase{2,3,4,5,6}-e2e.yml`.
+
 ---
 
 ## 4. Next Steps (Starting Phase 7 When Approved)

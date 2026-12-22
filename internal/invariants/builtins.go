@@ -6,6 +6,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pratyush122/faultline-backend-reliability/internal/domain"
 	"github.com/pratyush122/faultline-backend-reliability/internal/telemetry"
@@ -45,6 +46,12 @@ func (OneOrderPerCheckout) Check(ctx context.Context, ev domain.Evidence) (domai
 	}
 	defer closeFn()
 
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return errorResult("one_order_per_checkout", start, err), nil
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
 	const dupSQL = `
 		SELECT COALESCE(idempotency_key, '<missing>'), COUNT(*)
 		FROM orders
@@ -55,7 +62,7 @@ func (OneOrderPerCheckout) Check(ctx context.Context, ev domain.Evidence) (domai
 	if err := ValidateSingleStatement(dupSQL); err != nil {
 		return errorResult("one_order_per_checkout", start, err), nil
 	}
-	rows, err := pool.Query(ctx, dupSQL)
+	rows, err := tx.Query(ctx, dupSQL)
 	if err != nil {
 		return errorResult("one_order_per_checkout", start, err), nil
 	}
@@ -73,9 +80,10 @@ func (OneOrderPerCheckout) Check(ctx context.Context, ev domain.Evidence) (domai
 	if err := rows.Err(); err != nil {
 		return errorResult("one_order_per_checkout", start, err), nil
 	}
+	rows.Close()
 
 	var totalOrders int64
-	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM orders`).Scan(&totalOrders); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM orders`).Scan(&totalOrders); err != nil {
 		return errorResult("one_order_per_checkout", start, err), nil
 	}
 
@@ -221,11 +229,17 @@ func (InventoryConsistent) Check(ctx context.Context, ev domain.Evidence) (domai
 	}
 	defer closeFn()
 
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return errorResult("inventory_consistent", start, err), nil
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
 	const invSQL = `SELECT product_id, stock FROM inventory ORDER BY product_id`
 	if err := ValidateSingleStatement(invSQL); err != nil {
 		return errorResult("inventory_consistent", start, err), nil
 	}
-	invRows, err := pool.Query(ctx, invSQL)
+	invRows, err := tx.Query(ctx, invSQL)
 	if err != nil {
 		return errorResult("inventory_consistent", start, err), nil
 	}
@@ -247,8 +261,9 @@ func (InventoryConsistent) Check(ctx context.Context, ev domain.Evidence) (domai
 	if err := invRows.Err(); err != nil {
 		return errorResult("inventory_consistent", start, err), nil
 	}
+	invRows.Close()
 
-	soldRows, err := pool.Query(ctx, `SELECT product_id, COALESCE(SUM(quantity), 0) FROM orders WHERE status = 'COMPLETED' GROUP BY product_id`)
+	soldRows, err := tx.Query(ctx, `SELECT product_id, COALESCE(SUM(quantity), 0) FROM orders WHERE status = 'COMPLETED' GROUP BY product_id`)
 	if err != nil {
 		return errorResult("inventory_consistent", start, err), nil
 	}

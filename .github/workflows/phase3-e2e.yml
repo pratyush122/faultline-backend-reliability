@@ -11,12 +11,17 @@ on:
       - "cmd/netrelay/**"
       - "internal/config/**"
       - "internal/domain/**"
+      - "internal/driver/**"
+      - "internal/faults/**"
       - "internal/invariants/**"
       - "internal/proxy/http/**"
+      - "internal/proxy/postgres/**"
+      - "internal/replay/**"
       - "internal/reports/**"
       - "internal/runner/**"
       - "internal/sandbox/**"
       - "internal/telemetry/**"
+      - "configs/schemas/**"
       - "configs/examples/payment-response-dropped.yaml"
       - "demo/**"
       - ".github/workflows/phase3-e2e.yml"
@@ -30,12 +35,17 @@ on:
       - "cmd/netrelay/**"
       - "internal/config/**"
       - "internal/domain/**"
+      - "internal/driver/**"
+      - "internal/faults/**"
       - "internal/invariants/**"
       - "internal/proxy/http/**"
+      - "internal/proxy/postgres/**"
+      - "internal/replay/**"
       - "internal/reports/**"
       - "internal/runner/**"
       - "internal/sandbox/**"
       - "internal/telemetry/**"
+      - "configs/schemas/**"
       - "configs/examples/payment-response-dropped.yaml"
       - "demo/**"
       - ".github/workflows/phase3-e2e.yml"
@@ -108,21 +118,32 @@ jobs:
             -e FAULTLINE_CONTROL_TOKEN=tok-check \
             faultline/httpproxy:local -listen :8080 -control :19001 -control-bind-mgmt -upstream http://127.0.0.1:8001
           docker network connect test-mgmt-net test-proxy
+          trap 'docker rm -f test-proxy 2>/dev/null || true; docker network rm test-iso-net test-mgmt-net 2>/dev/null || true' EXIT
           sleep 1
-          # App on test-iso-net must NOT be able to reach payment-proxy:19001.
-          if docker run --rm --network test-iso-net python:3.12-slim python -c "import urllib.request; urllib.request.urlopen('http://payment-proxy:19001/events', timeout=2)"; then
-            echo "ERROR: target app reached control port 19001!"
-            docker rm -f test-proxy && docker network rm test-iso-net test-mgmt-net
-            exit 1
-          fi
-          docker rm -f test-proxy
-          docker network rm test-iso-net test-mgmt-net
+          # Must fail with a connection error (URLError), NOT 200 and NOT HTTP 401/HTTPError.
+          docker run --rm --network test-iso-net python:3.12-slim python - <<'PY'
+          import sys, urllib.error, urllib.request
+          req = urllib.request.Request("http://payment-proxy:19001/events", headers={"Authorization": "Bearer tok-check"})
+          try:
+              urllib.request.urlopen(req, timeout=2)
+              print("ERROR: reached :19001 with 200")
+              sys.exit(1)
+          except urllib.error.HTTPError as e:
+              print(f"ERROR: reached :19001 with HTTP {e.code}")
+              sys.exit(1)
+          except urllib.error.URLError:
+              print("OK: :19001 unreachable from internal network")
+              sys.exit(0)
+          PY
 
       - name: Verify zero leaked Faultline-managed Docker resources
+        if: always()
         run: |
-          test -z "$(docker ps -aq --filter label=faultline.managed=true)"
-          test -z "$(docker network ls -q --filter label=faultline.managed=true)"
+          LEAKED_C="$(docker ps -aq --filter label=faultline.managed=true)"
+          LEAKED_N="$(docker network ls -q --filter label=faultline.managed=true)"
           ./bin/faultline cleanup
+          test -z "$LEAKED_C"
+          test -z "$LEAKED_N"
 
       - name: Upload Phase 3 artifacts
         if: always()

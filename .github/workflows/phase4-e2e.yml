@@ -8,6 +8,7 @@ on:
       - "go.sum"
       - "cmd/**"
       - "internal/**"
+      - "configs/schemas/**"
       - "configs/examples/crash-after-payment.yaml"
       - "demo/**"
       - ".github/workflows/phase4-e2e.yml"
@@ -18,6 +19,7 @@ on:
       - "go.sum"
       - "cmd/**"
       - "internal/**"
+      - "configs/schemas/**"
       - "configs/examples/crash-after-payment.yaml"
       - "demo/**"
       - ".github/workflows/phase4-e2e.yml"
@@ -84,10 +86,13 @@ jobs:
           grep -q "offset_ns:" artifacts/crash-correct/replay.yaml
 
       - name: Verify zero leaked Faultline-managed Docker resources
+        if: always()
         run: |
-          test -z "$(docker ps -aq --filter label=faultline.managed=true)"
-          test -z "$(docker network ls -q --filter label=faultline.managed=true)"
+          LEAKED_C="$(docker ps -aq --filter label=faultline.managed=true)"
+          LEAKED_N="$(docker network ls -q --filter label=faultline.managed=true)"
           ./bin/faultline cleanup
+          test -z "$LEAKED_C"
+          test -z "$LEAKED_N"
 
       - name: Upload Phase 4 artifacts
         if: always()

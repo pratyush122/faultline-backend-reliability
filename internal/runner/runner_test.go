@@ -2,6 +2,8 @@ package runner
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -180,6 +182,50 @@ func TestBuildDuplicateItemsCaseInsensitiveKey(t *testing.T) {
 	}
 	if len(items) != 3 || expected != 1 {
 		t.Fatalf("expected 3 items and 1 distinct checkout key, got len=%d expected=%d", len(items), expected)
+	}
+}
+
+func TestFinalizeReportArtifactWriteFailureForcesErrorExitCode(t *testing.T) {
+	dir := t.TempDir()
+	blocker := filepath.Join(dir, "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		Version: "1",
+		Project: config.Project{Name: "p", Application: config.Application{Image: "img"}},
+		Scenario: config.Scenario{
+			Name:    "s",
+			Type:    "smoke",
+			Request: config.RequestSpec{Method: "POST", Path: "/checkout"},
+		},
+	}
+	rep := &domain.RunReport{
+		SchemaVersion: "1",
+		RunID:         "run-art-fail",
+		Verdict:       domain.VerdictPass,
+		ExitCode:      domain.ExitPass,
+	}
+	rec := NewEventRecorder(rep.RunID, time.Now())
+	got, err := finalizeReport(context.Background(), cfg, rep, rec, Options{
+		OutDir:        blocker,
+		KeepArtifacts: true,
+	}, "", nil)
+	if err == nil {
+		t.Fatal("expected artifact write error")
+	}
+	if got.Verdict != domain.VerdictError || got.ExitCode != domain.ExitInfraError {
+		t.Fatalf("expected ERROR/exit %d on artifact write failure, got %s/%d", domain.ExitInfraError, got.Verdict, got.ExitCode)
+	}
+}
+
+func TestExecuteRejectsRepeatWithRetrySameRequest(t *testing.T) {
+	cfg, err := config.LoadFile("../../configs/examples/crash-after-payment.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Execute(context.Background(), cfg, Options{RepeatCount: 2}); err == nil {
+		t.Fatal("expected rejection for --repeat > 1 with retry_same_request")
 	}
 }
 

@@ -36,7 +36,8 @@ func OpenReadOnlyPool(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
 }
 
 // ValidateSingleStatement rejects empty queries and multi-statement SQL strings,
-// ignoring semicolons inside single-quoted literals, dollar-quoted blocks, and SQL comments.
+// ignoring semicolons inside single-quoted literals, E'...' escape strings,
+// double-quoted identifiers, dollar-quoted blocks, and nested SQL comments.
 func ValidateSingleStatement(sql string) error {
 	trimmed := strings.TrimSpace(sql)
 	if trimmed == "" {
@@ -44,8 +45,10 @@ func ValidateSingleStatement(sql string) error {
 	}
 	trimmed = strings.TrimSuffix(trimmed, ";")
 	inQuote := false
+	inEscapeQuote := false
+	inDoubleQuote := false
 	inLineComment := false
-	inBlockComment := false
+	blockCommentDepth := 0
 	dollarTag := ""
 
 	for i := 0; i < len(trimmed); i++ {
@@ -56,9 +59,14 @@ func ValidateSingleStatement(sql string) error {
 			}
 			continue
 		}
-		if inBlockComment {
+		if blockCommentDepth > 0 {
+			if ch == '/' && i+1 < len(trimmed) && trimmed[i+1] == '*' {
+				blockCommentDepth++
+				i++
+				continue
+			}
 			if ch == '*' && i+1 < len(trimmed) && trimmed[i+1] == '/' {
-				inBlockComment = false
+				blockCommentDepth--
 				i++
 			}
 			continue
@@ -67,6 +75,20 @@ func ValidateSingleStatement(sql string) error {
 			if strings.HasPrefix(trimmed[i:], dollarTag) {
 				i += len(dollarTag) - 1
 				dollarTag = ""
+			}
+			continue
+		}
+		if inEscapeQuote {
+			if ch == '\\' && i+1 < len(trimmed) {
+				i++
+				continue
+			}
+			if ch == '\'' {
+				if i+1 < len(trimmed) && trimmed[i+1] == '\'' {
+					i++
+					continue
+				}
+				inEscapeQuote = false
 			}
 			continue
 		}
@@ -80,6 +102,16 @@ func ValidateSingleStatement(sql string) error {
 			}
 			continue
 		}
+		if inDoubleQuote {
+			if ch == '"' {
+				if i+1 < len(trimmed) && trimmed[i+1] == '"' {
+					i++
+					continue
+				}
+				inDoubleQuote = false
+			}
+			continue
+		}
 
 		if ch == '-' && i+1 < len(trimmed) && trimmed[i+1] == '-' {
 			inLineComment = true
@@ -87,12 +119,21 @@ func ValidateSingleStatement(sql string) error {
 			continue
 		}
 		if ch == '/' && i+1 < len(trimmed) && trimmed[i+1] == '*' {
-			inBlockComment = true
+			blockCommentDepth = 1
+			i++
+			continue
+		}
+		if (ch == 'E' || ch == 'e') && i+1 < len(trimmed) && trimmed[i+1] == '\'' {
+			inEscapeQuote = true
 			i++
 			continue
 		}
 		if ch == '\'' {
 			inQuote = true
+			continue
+		}
+		if ch == '"' {
+			inDoubleQuote = true
 			continue
 		}
 		if ch == '$' {

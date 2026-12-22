@@ -273,6 +273,9 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 	if cfg.Scenario.Type == "duplicate" && opts.RepeatCount > 1 {
 		return nil, errors.New("--repeat > 1 is not supported for duplicate scenarios; configure scenario.concurrency.requests")
 	}
+	if opts.RepeatCount > 1 && cfg.Scenario.Recovery != nil && cfg.Scenario.Recovery.RetrySameRequest {
+		return nil, errors.New("--repeat > 1 cannot be combined with recovery.retry_same_request")
+	}
 
 	runID, err := sandbox.NewRunID()
 	if err != nil {
@@ -448,15 +451,22 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 	if startupDur <= 0 {
 		startupDur = 30 * time.Second
 	}
-	crashWaitTimeout := 10*time.Second + startupDur + 10*time.Second
+	crashWaitTimeout := 15*time.Second + startupDur + 15*time.Second
 	stopCrashWatcher := func() error {
 		if crashCancel != nil {
 			crashCancel()
 		}
 		if crashDone != nil {
-			err := <-crashDone
-			crashDone = nil
-			return err
+			timer := time.NewTimer(15 * time.Second)
+			defer timer.Stop()
+			select {
+			case err := <-crashDone:
+				crashDone = nil
+				return err
+			case <-timer.C:
+				crashDone = nil
+				return errors.New("crash watcher did not exit within 15s after cancel")
+			}
 		}
 		return nil
 	}
@@ -482,7 +492,10 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 		report.Requests = dRes.Records
 		succeededCount = dRes.SucceededHTTPCount
 	} else {
-		httpClient := &http.Client{Timeout: 15 * time.Second}
+		httpClient := &http.Client{
+			Timeout:       15 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
 		var stickyHeaders map[string]string
 		for i := 1; i <= totalRequests; i++ {
 			var headers map[string]string
@@ -533,10 +546,10 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 
 			rr := domain.RequestRecord{
 				Index:          i,
-				CorrelationID:  corrID,
+				CorrelationID:  telemetry.RedactDSN(corrID),
 				Method:         req.Method,
 				Path:           safePath,
-				IdempotencyKey: idemKey,
+				IdempotencyKey: telemetry.RedactDSN(idemKey),
 				Headers:        telemetry.RedactHeaders(headers),
 				DurationMS:     durMS,
 			}
@@ -648,12 +661,20 @@ func finalizeReport(ctx context.Context, cfg *config.Config, report *domain.RunR
 		replayPath := filepath.Join(outDir, "replay.yaml")
 		art := replay.BuildArtifact(cfg, report, imageDigest)
 		if err := replay.WriteYAML(replayPath, art); err != nil {
-			return report, errors.Join(infraErr, fmt.Errorf("write replay artifact: %w", err))
+			writeErr := fmt.Errorf("write replay artifact: %w", err)
+			report.Verdict = domain.VerdictError
+			report.ExitCode = domain.ExitInfraError
+			report.InfraError = telemetry.SafeError(errors.Join(infraErr, writeErr))
+			return report, errors.Join(infraErr, writeErr)
 		}
 		// Seed replay.yaml before WriteArtifacts so report.json records all 4 artifact paths.
 		report.Artifacts = []string{replayPath}
 		if _, err := reports.WriteArtifacts(outDir, report); err != nil {
-			return report, errors.Join(infraErr, fmt.Errorf("write artifacts: %w", err))
+			writeErr := fmt.Errorf("write artifacts: %w", err)
+			report.Verdict = domain.VerdictError
+			report.ExitCode = domain.ExitInfraError
+			report.InfraError = telemetry.SafeError(errors.Join(infraErr, writeErr))
+			return report, errors.Join(infraErr, writeErr)
 		}
 	}
 	return report, infraErr

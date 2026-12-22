@@ -2,10 +2,13 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -36,8 +39,14 @@ func main() {
 
 	var rules []pgproxy.FaultRule
 	if *rulesJSON != "" {
-		if err := json.Unmarshal([]byte(*rulesJSON), &rules); err != nil {
+		dec := json.NewDecoder(bytes.NewReader([]byte(*rulesJSON)))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&rules); err != nil {
 			log.Fatalf("invalid -rules JSON: %v", err)
+		}
+		var extra any
+		if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+			log.Fatal("invalid -rules JSON: trailing data")
 		}
 	}
 
@@ -102,9 +111,9 @@ func main() {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = ctrlSrv.Shutdown(ctx)
 	_ = ln.Close()
 	_ = proxy.Shutdown(ctx)
+	_ = ctrlSrv.Shutdown(ctx)
 	if runErr != nil {
 		log.Fatalf("server error: %v", runErr)
 	}

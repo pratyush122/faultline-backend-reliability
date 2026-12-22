@@ -94,8 +94,9 @@ func RunConcurrent(ctx context.Context, opts Options, items []RequestItem) Resul
 	}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{
-		Transport: transport,
-		Timeout:   timeout,
+		Transport:     transport,
+		Timeout:       timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 
 	emit := func(evType, corrID string, payload any) {

@@ -91,7 +91,8 @@ def run_psycopg_tests() -> None:
     events_json = json.dumps(events)
     assert "super_pw_check" not in events_json and "password" not in events_json.lower(), events_json
     proto_versions = sorted({e.get("payload", {}).get("protocol_version") for e in events if e.get("type") == "connection_opened"})
-    key_lens = sorted({e.get("payload", {}).get("secret_key_len") for e in events if e.get("type") == "backend_key_received"})
+    key_lens = sorted({e.get("payload", {}).get("key_bytes") for e in events if e.get("type") == "backend_key_received"})
+    assert key_lens and all(isinstance(k, int) and k >= 4 for k in key_lens), f"expected integer key_bytes in events, got {key_lens!r}"
     stats = _ctrl_get("/stats")
     assert stats["cancel_requests"] >= 1, f"expected cancel_requests >= 1, got {stats}"
     assert stats["commits_observed"] == 3, f"expected commits_observed == 3, got {stats}"

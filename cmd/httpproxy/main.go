@@ -2,10 +2,12 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -41,20 +43,32 @@ func main() {
 
 	var rules []httpproxy.FaultRule
 	if *rulesJSON != "" {
-		if err := json.Unmarshal([]byte(*rulesJSON), &rules); err != nil {
+		dec := json.NewDecoder(bytes.NewReader([]byte(*rulesJSON)))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&rules); err != nil {
 			log.Fatalf("invalid -rules JSON: %v", err)
+		}
+		var extra any
+		if err := dec.Decode(&extra); err != io.EOF {
+			log.Fatal("invalid -rules JSON: trailing data")
 		}
 	}
 
 	resolvedControl := *controlAddr
+	controlToken := os.Getenv("FAULTLINE_CONTROL_TOKEN")
 	if *bindMgmt {
-		if _, port, err := net.SplitHostPort(*controlAddr); err == nil {
-			if ip, ipErr := defaultRouteIPv4(); ipErr == nil {
-				resolvedControl = net.JoinHostPort(ip, port)
-			} else {
-				log.Fatalf("failed resolving management interface IP: %v", ipErr)
-			}
+		if controlToken == "" {
+			log.Fatal("FAULTLINE_CONTROL_TOKEN is required when -control-bind-mgmt is set")
 		}
+		_, port, err := net.SplitHostPort(*controlAddr)
+		if err != nil {
+			log.Fatalf("invalid -control address %q: %v", *controlAddr, err)
+		}
+		ip, ipErr := defaultRouteIPv4()
+		if ipErr != nil {
+			log.Fatalf("failed resolving management interface IP: %v", ipErr)
+		}
+		resolvedControl = net.JoinHostPort(ip, port)
 	}
 
 	proxy, err := httpproxy.New(httpproxy.Options{
@@ -63,7 +77,7 @@ func main() {
 		Upstream:     upstreamURL,
 		Seed:         *seed,
 		Timeout:      *timeout,
-		ControlToken: os.Getenv("FAULTLINE_CONTROL_TOKEN"),
+		ControlToken: controlToken,
 		Rules:        rules,
 	})
 	if err != nil {
@@ -104,6 +118,7 @@ func main() {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	proxy.Shutdown()
 	_ = ctrlSrv.Shutdown(ctx)
 	_ = dataSrv.Shutdown(ctx)
 	if runErr != nil {
@@ -124,10 +139,13 @@ func defaultRouteIPv4() (string, error) {
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		fields := strings.Fields(sc.Text())
-		if len(fields) >= 2 && fields[1] == "00000000" {
+		if len(fields) >= 8 && fields[1] == "00000000" && fields[7] == "00000000" {
 			ifaceName = fields[0]
 			break
 		}
+	}
+	if err := sc.Err(); err != nil {
+		return "", err
 	}
 	if ifaceName == "" {
 		return "", fmt.Errorf("no default IPv4 route found")

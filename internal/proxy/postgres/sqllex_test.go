@@ -44,6 +44,8 @@ func TestClassifySQLStatements(t *testing.T) {
 		{"with cte update is write", "WITH upd AS (UPDATE inventory SET stock = 9 RETURNING *) SELECT * FROM upd;", []StmtKind{StmtWrite}},
 		{"with cte read-only select", "WITH x AS (SELECT 1) SELECT * FROM x;", []StmtKind{StmtRead}},
 		{"with cte string literal insert stays read", "WITH x AS (SELECT 'INSERT INTO t') SELECT * FROM x;", []StmtKind{StmtRead}},
+		{"with cte top-level insert", "WITH c AS (SELECT 1) INSERT INTO u SELECT * FROM c;", []StmtKind{StmtWrite}},
+		{"create function begin atomic end", "CREATE FUNCTION f(x int) RETURNS int BEGIN ATOMIC SELECT x + 1; END;", []StmtKind{StmtWrite}},
 	}
 
 	for _, tc := range cases {

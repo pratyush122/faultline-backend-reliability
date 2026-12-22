@@ -42,6 +42,7 @@ func ClassifySQLDetailed(sql string) []StmtInfo {
 	var out []StmtInfo
 	var tokens []string
 	parenDepth := 0
+	beginAtomicDepth := 0
 	withHasDML := false
 	hasChain := false
 	prevToken := ""
@@ -57,6 +58,7 @@ func ClassifySQLDetailed(sql string) []StmtInfo {
 			tokens = tokens[:0]
 		}
 		parenDepth = 0
+		beginAtomicDepth = 0
 		withHasDML = false
 		hasChain = false
 		prevToken = ""
@@ -72,9 +74,11 @@ func ClassifySQLDetailed(sql string) []StmtInfo {
 			continue
 		}
 
-		// Statement separator
+		// Statement separator (suppressed inside BEGIN ATOMIC ... END; bodies)
 		if c == ';' {
-			flush()
+			if beginAtomicDepth == 0 {
+				flush()
+			}
 			i++
 			continue
 		}
@@ -220,13 +224,18 @@ func ClassifySQLDetailed(sql string) []StmtInfo {
 			if len(tokens) < 4 {
 				tokens = append(tokens, upper)
 			}
-			if parenDepth == 1 && len(tokens) > 0 && tokens[0] == "WITH" {
+			if (parenDepth == 0 || parenDepth == 1) && len(tokens) > 0 && tokens[0] == "WITH" {
 				switch upper {
 				case "INSERT", "UPDATE", "DELETE", "MERGE":
 					withHasDML = true
 				}
 			}
-			if prevToken == "AND" && upper == "CHAIN" && parenDepth == 0 {
+			if prevToken == "BEGIN" && upper == "ATOMIC" {
+				beginAtomicDepth++
+			} else if beginAtomicDepth > 0 && upper == "END" {
+				beginAtomicDepth--
+			}
+			if prevToken == "AND" && upper == "CHAIN" && parenDepth == 0 && beginAtomicDepth == 0 {
 				hasChain = true
 			}
 			prevToken = upper

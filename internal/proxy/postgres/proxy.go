@@ -130,22 +130,12 @@ type pendingCmd struct {
 	chain     bool
 }
 
-type pendingStmtOp struct {
-	syncEpoch uint64
-	name      string
-	stmts     []StmtInfo
-}
-
-type pendingPortalOp struct {
-	syncEpoch uint64
-	name      string
-	stmts     []StmtInfo
-}
-
-type pendingCloseOp struct {
+type pendingMetaOp struct {
+	opType     byte // 'P', 'B', or 'C'
 	syncEpoch  uint64
-	objectType byte
+	objectType byte // 'S' or 'P' for Close ('C')
 	name       string
+	stmts      []StmtInfo
 }
 
 type session struct {
@@ -165,9 +155,7 @@ type session struct {
 	inErrorEpoch  map[uint64]bool
 	preparedStmts map[string][]StmtInfo
 	portals       map[string][]StmtInfo
-	pendingParses []pendingStmtOp
-	pendingBinds  []pendingPortalOp
-	pendingCloses []pendingCloseOp
+	pendingOps    []pendingMetaOp
 	execFIFO      []pendingCmd
 }
 
@@ -187,15 +175,15 @@ func newSession(parent context.Context, id string, clientConn, upConn net.Conn) 
 }
 
 func (s *session) effectiveStmtLocked(name string) []StmtInfo {
-	for i := len(s.pendingCloses) - 1; i >= 0; i-- {
-		op := s.pendingCloses[i]
-		if !s.inErrorEpoch[op.syncEpoch] && op.objectType == 'S' && op.name == name {
+	for i := len(s.pendingOps) - 1; i >= 0; i-- {
+		op := s.pendingOps[i]
+		if s.inErrorEpoch[op.syncEpoch] {
+			continue
+		}
+		if op.opType == 'C' && op.objectType == 'S' && op.name == name {
 			return nil
 		}
-	}
-	for i := len(s.pendingParses) - 1; i >= 0; i-- {
-		op := s.pendingParses[i]
-		if !s.inErrorEpoch[op.syncEpoch] && op.name == name {
+		if op.opType == 'P' && op.name == name {
 			return op.stmts
 		}
 	}
@@ -203,51 +191,40 @@ func (s *session) effectiveStmtLocked(name string) []StmtInfo {
 }
 
 func (s *session) effectivePortalLocked(name string) []StmtInfo {
-	for i := len(s.pendingCloses) - 1; i >= 0; i-- {
-		op := s.pendingCloses[i]
-		if !s.inErrorEpoch[op.syncEpoch] && op.objectType == 'P' && op.name == name {
+	for i := len(s.pendingOps) - 1; i >= 0; i-- {
+		op := s.pendingOps[i]
+		if s.inErrorEpoch[op.syncEpoch] {
+			continue
+		}
+		if op.opType == 'C' && op.objectType == 'P' && op.name == name {
 			return nil
 		}
-	}
-	for i := len(s.pendingBinds) - 1; i >= 0; i-- {
-		op := s.pendingBinds[i]
-		if !s.inErrorEpoch[op.syncEpoch] && op.name == name {
+		if op.opType == 'B' && op.name == name {
 			return op.stmts
 		}
 	}
 	return s.portals[name]
 }
 
+func (s *session) popPendingOpLocked(opType byte) (pendingMetaOp, bool) {
+	for i, op := range s.pendingOps {
+		if op.opType == opType {
+			s.pendingOps = append(s.pendingOps[:i], s.pendingOps[i+1:]...)
+			return op, true
+		}
+	}
+	return pendingMetaOp{}, false
+}
+
 func (s *session) dropEpochOpsLocked(epoch uint64, upTo bool) {
-	keep := func(opEpoch uint64) bool {
-		if upTo {
-			return opEpoch > epoch
+	kept := s.pendingOps[:0]
+	for _, op := range s.pendingOps {
+		if (upTo && op.syncEpoch <= epoch) || (!upTo && op.syncEpoch == epoch) {
+			continue
 		}
-		return opEpoch != epoch
+		kept = append(kept, op)
 	}
-	parses := s.pendingParses[:0]
-	for _, op := range s.pendingParses {
-		if keep(op.syncEpoch) {
-			parses = append(parses, op)
-		}
-	}
-	s.pendingParses = parses
-
-	binds := s.pendingBinds[:0]
-	for _, op := range s.pendingBinds {
-		if keep(op.syncEpoch) {
-			binds = append(binds, op)
-		}
-	}
-	s.pendingBinds = binds
-
-	closes := s.pendingCloses[:0]
-	for _, op := range s.pendingCloses {
-		if keep(op.syncEpoch) {
-			closes = append(closes, op)
-		}
-	}
-	s.pendingCloses = closes
+	s.pendingOps = kept
 }
 
 // Proxy transparently forwards PostgreSQL v3.0/v3.2 wire traffic while observing transaction
@@ -543,9 +520,9 @@ func (p *Proxy) forwardCancelRequest(connID string, startup StartupFrame) {
 	}
 	// Never emit SecretKey bytes or hex.
 	meta := map[string]any{
-		"conn_id":        connID,
-		"process_id":     cr.ProcessID,
-		"secret_key_len": len(cr.SecretKey),
+		"conn_id":    connID,
+		"process_id": cr.ProcessID,
+		"key_bytes":  len(cr.SecretKey),
 	}
 	p.mu.Lock()
 	p.stats.CancelRequests++
@@ -619,7 +596,8 @@ func (p *Proxy) pumpClientToServer(sess *session, r *bufio.Reader) (resetClient 
 			infos := ClassifySQLDetailed(parse.Query)
 			sess.mu.Lock()
 			if !sess.inErrorEpoch[sess.sendSyncEpoch] {
-				sess.pendingParses = append(sess.pendingParses, pendingStmtOp{
+				sess.pendingOps = append(sess.pendingOps, pendingMetaOp{
+					opType:    'P',
 					syncEpoch: sess.sendSyncEpoch,
 					name:      parse.Name,
 					stmts:     infos,
@@ -637,7 +615,8 @@ func (p *Proxy) pumpClientToServer(sess *session, r *bufio.Reader) (resetClient 
 				src := sess.effectiveStmtLocked(bind.PreparedStatement)
 				cp := make([]StmtInfo, len(src))
 				copy(cp, src)
-				sess.pendingBinds = append(sess.pendingBinds, pendingPortalOp{
+				sess.pendingOps = append(sess.pendingOps, pendingMetaOp{
+					opType:    'B',
 					syncEpoch: sess.sendSyncEpoch,
 					name:      bind.DestinationPortal,
 					stmts:     cp,
@@ -652,7 +631,8 @@ func (p *Proxy) pumpClientToServer(sess *session, r *bufio.Reader) (resetClient 
 			}
 			sess.mu.Lock()
 			if !sess.inErrorEpoch[sess.sendSyncEpoch] {
-				sess.pendingCloses = append(sess.pendingCloses, pendingCloseOp{
+				sess.pendingOps = append(sess.pendingOps, pendingMetaOp{
+					opType:     'C',
 					syncEpoch:  sess.sendSyncEpoch,
 					objectType: cl.ObjectType,
 					name:       cl.Name,
@@ -735,32 +715,26 @@ func (p *Proxy) pumpServerToClient(sess *session, r *bufio.Reader) (resetClient 
 			var bkd pgproto3.BackendKeyData
 			if err := bkd.Decode(f.Body); err == nil {
 				p.recordEvent("backend_key_received", sess.id, map[string]any{
-					"conn_id":        sess.id,
-					"process_id":     bkd.ProcessID,
-					"secret_key_len": len(bkd.SecretKey),
+					"conn_id":    sess.id,
+					"process_id": bkd.ProcessID,
+					"key_bytes":  len(bkd.SecretKey),
 				})
 			}
 		case '1':
 			sess.mu.Lock()
-			if len(sess.pendingParses) > 0 {
-				op := sess.pendingParses[0]
-				sess.pendingParses = sess.pendingParses[1:]
+			if op, ok := sess.popPendingOpLocked('P'); ok {
 				sess.preparedStmts[op.name] = op.stmts
 			}
 			sess.mu.Unlock()
 		case '2':
 			sess.mu.Lock()
-			if len(sess.pendingBinds) > 0 {
-				op := sess.pendingBinds[0]
-				sess.pendingBinds = sess.pendingBinds[1:]
+			if op, ok := sess.popPendingOpLocked('B'); ok {
 				sess.portals[op.name] = op.stmts
 			}
 			sess.mu.Unlock()
 		case '3':
 			sess.mu.Lock()
-			if len(sess.pendingCloses) > 0 {
-				op := sess.pendingCloses[0]
-				sess.pendingCloses = sess.pendingCloses[1:]
+			if op, ok := sess.popPendingOpLocked('C'); ok {
 				switch op.objectType {
 				case 'S':
 					delete(sess.preparedStmts, op.name)
@@ -928,24 +902,26 @@ func (p *Proxy) matchRule(eventName string) (FaultRule, bool) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+
+	var fired FaultRule
+	didFire := false
 	for _, rs := range p.rules {
 		if rs.matched || rs.rule.Event != eventName {
 			continue
 		}
 		rs.hits++
-		if rs.hits < rs.rule.Occurrence {
+		if didFire || rs.hits != rs.rule.Occurrence {
 			continue
 		}
-		if rs.rule.Probability > 0 && rs.rule.Probability < 1 {
-			if rs.rng.Float64() > rs.rule.Probability {
-				continue
-			}
+		if rs.rule.Probability > 0 && rs.rule.Probability < 1 && rs.rng.Float64() >= rs.rule.Probability {
+			continue
 		}
 		rs.matched = true
 		p.stats.TriggeredFaults++
-		return rs.rule, true
+		fired = rs.rule
+		didFire = true
 	}
-	return FaultRule{}, false
+	return fired, didFire
 }
 
 func (p *Proxy) applyFault(sess *session, rule FaultRule, eventName string) (drop bool, resetClient bool) {

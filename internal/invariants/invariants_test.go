@@ -72,6 +72,15 @@ func TestValidateSingleStatement(t *testing.T) {
 	if err := ValidateSingleStatement("SELECT 1 -- comment;\n"); err != nil {
 		t.Fatalf("expected comment semicolon to be ignored, got %v", err)
 	}
+	if err := ValidateSingleStatement(`SELECT E'a\''; SELECT 2`); err == nil {
+		t.Fatal("expected E-string bypass multi-statement SQL to be rejected")
+	}
+	if err := ValidateSingleStatement(`SELECT "a$$" ; SELECT 2`); err == nil {
+		t.Fatal("expected double-quoted dollar-tag bypass multi-statement SQL to be rejected")
+	}
+	if err := ValidateSingleStatement(`SELECT /* /* */ $$ */ ; SELECT 2`); err == nil {
+		t.Fatal("expected nested block comment bypass multi-statement SQL to be rejected")
+	}
 	if err := ValidateSingleStatement("SELECT 1; DROP TABLE orders"); err == nil {
 		t.Fatal("expected multi-statement SQL to be rejected")
 	}

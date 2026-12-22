@@ -759,6 +759,42 @@ func TestProxyErroredEpochDoesNotFireExecuteAndKeepsStatements(t *testing.T) {
 	}
 }
 
+func TestProxyParseCloseReParsePreservesOrder(t *testing.T) {
+	fp := startFakePG(t)
+	p, addr := startTestProxy(t, fp.ln.Addr().String(), Options{
+		Rules: []FaultRule{{
+			ID:         "c05-reparse",
+			Event:      "before_commit",
+			Action:     "notify_only",
+			Occurrence: 1,
+		}},
+	})
+	c, br, _ := dialAndAuth(t, addr, false, false)
+	defer c.Close()
+
+	// Pipelined: Parse("s1", SELECT) -> Close("s1") -> Parse("s1", COMMIT) -> Bind("s1") -> Execute -> Sync.
+	var buf []byte
+	buf, _ = (&pgproto3.Parse{Name: "s1", Query: "SELECT 1"}).Encode(buf)
+	buf, _ = (&pgproto3.Close{ObjectType: 'S', Name: "s1"}).Encode(buf)
+	buf, _ = (&pgproto3.Parse{Name: "s1", Query: "COMMIT"}).Encode(buf)
+	buf, _ = (&pgproto3.Bind{PreparedStatement: "s1"}).Encode(buf)
+	buf, _ = (&pgproto3.Execute{}).Encode(buf)
+	buf, _ = (&pgproto3.Sync{}).Encode(buf)
+	_, _ = c.Write(buf)
+	for {
+		f, err := ReadTypedFrame(br, DefaultMaxMessageBytes)
+		if err != nil {
+			t.Fatalf("re-parse pipeline failed: %v", err)
+		}
+		if f.Type == 'Z' {
+			break
+		}
+	}
+	if p.Stats().TriggeredFaults != 1 {
+		t.Fatalf("expected re-parsed COMMIT after Close to trigger before_commit, got %+v", p.Stats())
+	}
+}
+
 func hasEventType(events []domain.Event, evType string) bool {
 	for _, ev := range events {
 		if ev.Type == evType {

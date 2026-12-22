@@ -110,9 +110,11 @@ jobs:
       - name: Verify zero leaked Faultline-managed Docker resources
         if: always()
         run: |
-          test -z "$(docker ps -aq --filter label=faultline.managed=true)"
-          test -z "$(docker network ls -q --filter label=faultline.managed=true)"
+          LEAKED_C="$(docker ps -aq --filter label=faultline.managed=true)"
+          LEAKED_N="$(docker network ls -q --filter label=faultline.managed=true)"
           ./bin/faultline cleanup
+          test -z "$LEAKED_C"
+          test -z "$LEAKED_N"
 
       - name: Upload Phase 5 artifacts and demo snapshot
         if: always()

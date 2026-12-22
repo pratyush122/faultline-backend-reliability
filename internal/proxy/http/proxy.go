@@ -165,6 +165,8 @@ type Proxy struct {
 	controlToken []byte
 	hook         FaultHook
 	start        time.Time
+	ctx          context.Context
+	cancel       context.CancelFunc
 
 	mu            sync.Mutex
 	rules         []FaultRule
@@ -224,23 +226,41 @@ func New(opts Options) (*Proxy, error) {
 		tok = []byte(opts.ControlToken)
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Proxy{
-		runID:        opts.RunID,
-		component:    component,
-		upstream:     opts.Upstream,
-		client:       &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
-		maxBodyBytes: maxBody,
-		maxEvents:    maxEvents,
-		controlToken: tok,
-		hook:         opts.Hook,
-		start:        start,
-		rules:        rulesCopy,
-		hits:         make([]int, len(rulesCopy)),
+		runID:         opts.RunID,
+		component:     component,
+		upstream:      opts.Upstream,
+		client:        &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		maxBodyBytes:  maxBody,
+		maxEvents:     maxEvents,
+		controlToken:  tok,
+		hook:          opts.Hook,
+		start:         start,
+		ctx:           ctx,
+		cancel:        cancel,
+		rules:         rulesCopy,
+		hits:          make([]int, len(rulesCopy)),
 		events:        make([]domain.Event, 0),
 		rng:           mrand.New(mrand.NewPCG(uint64(seed), uint64(seed)^0x9e3779b97f4a7c15)),
 		pendingByID:   make(map[string]*pendingHold),
 		triggerNotify: make(chan struct{}, 1),
 	}, nil
+}
+
+// Shutdown cancels long-polling control handlers and aborts any held requests.
+func (p *Proxy) Shutdown() {
+	p.cancel()
+	p.mu.Lock()
+	for _, h := range p.pendingQueue {
+		select {
+		case h.releaseCh <- true:
+		default:
+		}
+	}
+	p.pendingQueue = nil
+	p.pendingByID = make(map[string]*pendingHold)
+	p.mu.Unlock()
 }
 
 // ServeHTTP handles data-plane proxied requests.
@@ -440,6 +460,8 @@ func (p *Proxy) applyFault(w http.ResponseWriter, r *http.Request, rule FaultRul
 			drop = true
 		case <-r.Context().Done():
 			drop = true
+		case <-p.ctx.Done():
+			drop = true
 		}
 
 		p.mu.Lock()
@@ -538,9 +560,12 @@ func (p *Proxy) ControlHandler() http.Handler {
 	mux.HandleFunc("GET /trigger/wait", func(w http.ResponseWriter, r *http.Request) {
 		waitDur := 5 * time.Second
 		if raw := r.URL.Query().Get("timeout"); raw != "" {
-			if d, err := time.ParseDuration(raw); err == nil && d > 0 && d <= 30*time.Second {
-				waitDur = d
+			d, err := time.ParseDuration(raw)
+			if err != nil || d <= 0 || d > 30*time.Second {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid timeout"})
+				return
 			}
+			waitDur = d
 		}
 		nextPending := func() (TriggerEvent, bool) {
 			p.mu.Lock()
@@ -569,26 +594,35 @@ func (p *Proxy) ControlHandler() http.Handler {
 				return
 			case <-r.Context().Done():
 				return
+			case <-p.ctx.Done():
+				w.WriteHeader(http.StatusNoContent)
+				return
 			}
 		}
 	})
 	mux.HandleFunc("POST /trigger/release", func(w http.ResponseWriter, r *http.Request) {
-		body := struct {
+		var body struct {
 			TriggerID string `json:"trigger_id"`
-			Drop      bool   `json:"drop"`
-		}{Drop: true}
-		if r.Body != nil {
-			dec := json.NewDecoder(io.LimitReader(r.Body, 4096))
-			dec.DisallowUnknownFields()
-			if err := dec.Decode(&body); err != nil && !errors.Is(err, io.EOF) {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-				return
-			}
-			var trailing any
-			if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unexpected trailing JSON data"})
-				return
-			}
+			Drop      *bool  `json:"drop"`
+		}
+		if r.Body == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "drop field is required"})
+			return
+		}
+		dec := json.NewDecoder(io.LimitReader(r.Body, 4096))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		var trailing any
+		if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unexpected trailing JSON data"})
+			return
+		}
+		if body.Drop == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "drop field is required"})
+			return
 		}
 		p.mu.Lock()
 		var hold *pendingHold
@@ -612,10 +646,10 @@ func (p *Proxy) ControlHandler() http.Handler {
 			return
 		}
 		select {
-		case hold.releaseCh <- body.Drop:
+		case hold.releaseCh <- *body.Drop:
 		default:
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"released": true, "trigger_id": hold.event.TriggerID, "drop": body.Drop})
+		writeJSON(w, http.StatusOK, map[string]any{"released": true, "trigger_id": hold.event.TriggerID, "drop": *body.Drop})
 	})
 
 	if len(p.controlToken) == 0 {

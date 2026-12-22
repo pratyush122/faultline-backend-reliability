@@ -615,8 +615,8 @@ def checkout(
     idem_key = (idempotency_key or "").strip()
     if CHECKOUT_VARIANT != "buggy-idempotency" and not idem_key:
         raise HTTPException(status_code=400, detail="Idempotency-Key header is required")
-    if len(idem_key) > 256:
-        raise HTTPException(status_code=400, detail="Idempotency-Key exceeds maximum length of 256")
+    if len(idem_key) > 128:
+        raise HTTPException(status_code=400, detail="Idempotency-Key exceeds maximum length of 128")
 
     if CHECKOUT_VARIANT == "correct" or CHECKOUT_VARIANT == "buggy-shutdown":
         return _handle_correct(req, idem_key, response, fake_behavior)

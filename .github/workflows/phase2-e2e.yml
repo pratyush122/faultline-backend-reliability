@@ -84,12 +84,13 @@ jobs:
           jq -e '.invariants[] | select(.name == "one_charge_per_checkout") | .verdict == "FAIL"' artifacts/buggy-payment-run/report.json
 
       - name: Verify zero leaked Faultline-managed Docker resources
+        if: always()
         run: |
           LEAKED_C="$(docker ps -aq --filter label=faultline.managed=true)"
           LEAKED_N="$(docker network ls -q --filter label=faultline.managed=true)"
+          ./bin/faultline cleanup
           test -z "$LEAKED_C"
           test -z "$LEAKED_N"
-          ./bin/faultline cleanup
 
       - name: Upload Phase 2 artifacts
         if: always()
