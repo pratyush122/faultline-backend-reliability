@@ -118,7 +118,7 @@ Faultline is built to run and showcase completely free with zero credit card req
 | 3 | HTTP fault proxy & payment response suppression | **Done (E2E green)** |
 | 4 | Crash engine & monotonic event timeline | **Done (E2E green)** |
 | 5 | Duplicate-request engine (barrier concurrency) + static trace snapshot export | **Done (E2E green)** |
-| 6 | PostgreSQL 18 / Protocol 3.2 proxy & commit-ack suppression (`C05`/`C06`) | **Done (E2E pending re-run)** |
+| 6 | PostgreSQL 18 / Protocol 3.2 proxy & commit-ack suppression (`C05`/`C06`) | **Done (E2E green)** |
 | 7 | Digest-pinned replay & causal-preserving delta debugging (`ddmin`) | Planned |
 | 8 | Deploy & graceful-shutdown testing (`SIGTERM` vs `SIGKILL`) | Planned |
 | 9 | Control-plane REST API & PostgreSQL `SKIP LOCKED` job queue | Planned |
