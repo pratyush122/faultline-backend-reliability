@@ -1,0 +1,93 @@
+name: Phase 4 Crash Engine E2E
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "go.mod"
+      - "go.sum"
+      - "cmd/**"
+      - "internal/**"
+      - "configs/examples/crash-after-payment.yaml"
+      - "demo/**"
+      - ".github/workflows/phase4-e2e.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "go.mod"
+      - "go.sum"
+      - "cmd/**"
+      - "internal/**"
+      - "configs/examples/crash-after-payment.yaml"
+      - "demo/**"
+      - ".github/workflows/phase4-e2e.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phase4-e2e-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  crash-after-payment-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build CLI and sandbox images
+        run: |
+          go build -o bin/faultline ./cmd/faultline
+          docker build -t faultline/payment-provider:local ./demo/payment-provider
+          docker build -t faultline/checkout:correct ./demo/checkout
+          printf 'FROM faultline/checkout:correct\nENV CHECKOUT_VARIANT=buggy-payment\n' | docker build -t faultline/checkout:buggy-payment -
+          docker build -f cmd/netrelay/Dockerfile -t faultline/netrelay:local .
+          docker build -f cmd/httpproxy/Dockerfile -t faultline/httpproxy:local .
+
+      - name: Run crash-after-payment on buggy-payment (expect exit 1 duplicate charge)
+        run: |
+          set +e
+          ./bin/faultline run --out artifacts/crash-buggy configs/examples/crash-after-payment.yaml
+          BCODE=$?
+          set -e
+          echo "buggy-payment crash exit code: $BCODE"
+          test "$BCODE" -eq 1
+          jq -e '.verdict == "FAIL"' artifacts/crash-buggy/report.json
+          jq -e '.invariants[] | select(.name == "one_charge_per_checkout") | .verdict == "FAIL"' artifacts/crash-buggy/report.json
+          jq -e 'any(.events[]; .component == "payment_proxy" and .type == "fault_triggered")' artifacts/crash-buggy/report.json
+          jq -e 'any(.events[]; .component == "fault-engine" and .type == "crash_action_completed")' artifacts/crash-buggy/report.json
+          jq -e 'any(.events[]; .component == "fault-engine" and .type == "app_recovered")' artifacts/crash-buggy/report.json
+          test -s artifacts/crash-buggy/replay.yaml
+
+      - name: Run crash-after-payment on correct (expect exit 0 and full recovery)
+        run: |
+          ./bin/faultline run --out artifacts/crash-correct --image faultline/checkout:correct configs/examples/crash-after-payment.yaml
+          jq -e '.verdict == "PASS" and (.invariants | length == 3) and all(.invariants[]; .verdict == "PASS")' artifacts/crash-correct/report.json
+          jq -e 'any(.events[]; .component == "fault-engine" and .type == "crash_action_completed")' artifacts/crash-correct/report.json
+          jq -e 'any(.events[]; .component == "fault-engine" and .type == "app_recovered")' artifacts/crash-correct/report.json
+          test -s artifacts/crash-correct/replay.yaml
+
+      - name: Verify zero leaked Faultline-managed Docker resources
+        run: |
+          test -z "$(docker ps -aq --filter label=faultline.managed=true)"
+          test -z "$(docker network ls -q --filter label=faultline.managed=true)"
+          ./bin/faultline cleanup
+
+      - name: Upload Phase 4 artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: phase4-reports
+          path: artifacts/
+          retention-days: 7

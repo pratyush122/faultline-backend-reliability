@@ -271,3 +271,139 @@ func TestOverlappingRulesAdvanceHitCountersAndPathCleaned(t *testing.T) {
 	}
 	_ = r2.Body.Close()
 }
+
+func TestHoldForTriggerBlocksUntilReleasedAndAborts(t *testing.T) {
+	var committed atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		committed.Add(1)
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"status":"succeeded"}`))
+	}))
+	defer upstream.Close()
+
+	p, err := New(Options{
+		RunID:        "run-hold",
+		Component:    "payment_proxy",
+		Upstream:     mustParseURL(t, upstream.URL),
+		ControlToken: "hold-secret",
+		Rules: []FaultRule{{
+			ID:          "crash-after-pay",
+			Event:       "response_received",
+			Match:       FaultMatch{Method: "POST", Path: "/charges", Status: 201},
+			Action:      "hold_for_trigger",
+			HoldTimeout: "5s",
+			Occurrence:  1,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxySrv := httptest.NewServer(p)
+	defer proxySrv.Close()
+	ctrlSrv := httptest.NewServer(p.ControlHandler())
+	defer ctrlSrv.Close()
+
+	reqDone := make(chan error, 1)
+	go func() {
+		resp, reqErr := http.Post(proxySrv.URL+"/charges", "application/json", strings.NewReader(`{}`))
+		if reqErr == nil {
+			_ = resp.Body.Close()
+		}
+		reqDone <- reqErr
+	}()
+
+	waitReq, _ := http.NewRequest(http.MethodGet, ctrlSrv.URL+"/trigger/wait?timeout=3s", nil)
+	waitReq.Header.Set("Authorization", "Bearer hold-secret")
+	waitResp, err := http.DefaultClient.Do(waitReq)
+	if err != nil || waitResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from /trigger/wait, got resp=%v err=%v", waitResp, err)
+	}
+	var trig TriggerEvent
+	if err := json.NewDecoder(waitResp.Body).Decode(&trig); err != nil {
+		t.Fatalf("decode trigger event: %v", err)
+	}
+	_ = waitResp.Body.Close()
+	if trig.Rule.ID != "crash-after-pay" || committed.Load() != 1 {
+		t.Fatalf("unexpected trigger=%+v committed=%d", trig, committed.Load())
+	}
+
+	// Held request must still be blocked prior to release.
+	select {
+	case err := <-reqDone:
+		t.Fatalf("request finished before release: %v", err)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	relReq, _ := http.NewRequest(http.MethodPost, ctrlSrv.URL+"/trigger/release", strings.NewReader(`{"drop":true}`))
+	relReq.Header.Set("Authorization", "Bearer hold-secret")
+	relReq.Header.Set("Content-Type", "application/json")
+	relResp, err := http.DefaultClient.Do(relReq)
+	if err != nil || relResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from /trigger/release, got resp=%v err=%v", relResp, err)
+	}
+	_ = relResp.Body.Close()
+
+	select {
+	case err := <-reqDone:
+		if err == nil {
+			t.Fatal("expected dropped held response to error on client")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("held request did not unblock after release")
+	}
+}
+
+func TestHoldForTriggerUnblocksOnTimeout(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer upstream.Close()
+
+	p, err := New(Options{
+		RunID:     "run-timeout",
+		Component: "payment_proxy",
+		Upstream:  mustParseURL(t, upstream.URL),
+		Rules: []FaultRule{{
+			ID:          "hold-short",
+			Event:       "response_received",
+			Action:      "hold_for_trigger",
+			HoldTimeout: "60ms",
+			Occurrence:  1,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxySrv := httptest.NewServer(p)
+	defer proxySrv.Close()
+
+	start := time.Now()
+	resp, err := http.Post(proxySrv.URL+"/charges", "application/json", nil)
+	if err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("expected hold timeout to abort response cleanly")
+	}
+	if time.Since(start) < 50*time.Millisecond {
+		t.Fatalf("returned too early: %s", time.Since(start))
+	}
+}
+
+func TestTriggerWaitRequiresBearerToken(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	p, err := New(Options{RunID: "run-tok", Upstream: mustParseURL(t, upstream.URL), ControlToken: "tok"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrlSrv := httptest.NewServer(p.ControlHandler())
+	defer ctrlSrv.Close()
+
+	resp, err := http.Get(ctrlSrv.URL + "/trigger/wait?timeout=1s")
+	if err != nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got resp=%v err=%v", resp, err)
+	}
+	_ = resp.Body.Close()
+}

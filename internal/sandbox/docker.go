@@ -464,6 +464,23 @@ func (m *Manager) startHTTPProxy(ctx context.Context, ref, alias, component, ups
 	return m.hostPort(ctx, resp.ID, ctrlPort)
 }
 
+// PaymentProxyToken returns the per-run bearer token protecting the proxy control port.
+func (m *Manager) PaymentProxyToken() string {
+	return m.paymentProxyToken
+}
+
+// AppImageDigest returns the immutable repo digest (or image ID) of the running target image.
+func (m *Manager) AppImageDigest(ctx context.Context, imageRef string) string {
+	info, err := m.cli.ImageInspect(ctx, imageRef)
+	if err != nil {
+		return ""
+	}
+	if len(info.RepoDigests) > 0 {
+		return info.RepoDigests[0]
+	}
+	return info.ID
+}
+
 // FetchPaymentProxyEvents retrieves redacted monotonic events from the payment proxy control port.
 func (m *Manager) FetchPaymentProxyEvents(ctx context.Context) ([]domain.Event, error) {
 	if m.PaymentProxyControlURL == "" {

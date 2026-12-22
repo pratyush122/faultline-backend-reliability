@@ -26,11 +26,18 @@ import (
 const (
 	DefaultMaxBodyBytes   = 1 << 20 // 1 MiB
 	DefaultMaxEvents      = 10_000
+	DefaultHoldTimeout    = 10 * time.Second
 	MaxRules              = 100
 	MaxCorrelationIDBytes = 128
 	MaxDelayDuration      = 60 * time.Second
 	CorrelationHeader     = "X-Faultline-Correlation-ID"
 )
+
+// TriggerEvent carries the rule and event payload emitted when hold_for_trigger fires.
+type TriggerEvent struct {
+	Rule  FaultRule    `json:"rule"`
+	Event domain.Event `json:"event"`
+}
 
 // FaultMatch specifies optional HTTP predicates for matching a fault rule.
 type FaultMatch struct {
@@ -50,6 +57,7 @@ type FaultRule struct {
 	Action      string     `json:"action"`
 	Occurrence  int        `json:"occurrence"`
 	Delay       string     `json:"delay,omitempty"`
+	HoldTimeout string     `json:"hold_timeout,omitempty"`
 	HTTPStatus  int        `json:"http_status,omitempty"`
 	Probability float64    `json:"probability,omitempty"` // 0 or 1 means always when occurrence matches.
 }
@@ -66,7 +74,7 @@ func (r *FaultRule) Validate() error {
 		return fmt.Errorf("unsupported http proxy event %q", r.Event)
 	}
 	switch r.Action {
-	case "delay_response", "drop_response", "close_connection", "synthetic_http_error", "notify_only":
+	case "delay_response", "drop_response", "close_connection", "synthetic_http_error", "notify_only", "hold_for_trigger":
 	default:
 		return fmt.Errorf("unsupported http proxy action %q", r.Action)
 	}
@@ -77,6 +85,12 @@ func (r *FaultRule) Validate() error {
 		d, err := time.ParseDuration(r.Delay)
 		if err != nil || d <= 0 || d > MaxDelayDuration {
 			return fmt.Errorf("delay must be in (0, %s], got %q", MaxDelayDuration, r.Delay)
+		}
+	}
+	if r.Action == "hold_for_trigger" && r.HoldTimeout != "" {
+		d, err := time.ParseDuration(r.HoldTimeout)
+		if err != nil || d <= 0 || d > MaxDelayDuration {
+			return fmt.Errorf("hold_timeout must be in (0, %s], got %q", MaxDelayDuration, r.HoldTimeout)
 		}
 	}
 	if r.Action == "synthetic_http_error" {
@@ -146,13 +160,16 @@ type Proxy struct {
 	hook         FaultHook
 	start        time.Time
 
-	mu     sync.Mutex
-	rules  []FaultRule
-	hits   []int
-	rng    *mrand.Rand
-	seq    uint64
-	events []domain.Event
-	stats  Stats
+	mu             sync.Mutex
+	rules          []FaultRule
+	hits           []int
+	rng            *mrand.Rand
+	seq            uint64
+	events         []domain.Event
+	stats          Stats
+	pendingTrigger *TriggerEvent
+	pendingRelease chan bool
+	triggerNotify  chan struct{}
 }
 
 // New constructs a validated HTTP fault proxy.
@@ -213,8 +230,9 @@ func New(opts Options) (*Proxy, error) {
 		start:        start,
 		rules:        rulesCopy,
 		hits:         make([]int, len(rulesCopy)),
-		events:       make([]domain.Event, 0),
-		rng:          mrand.New(mrand.NewPCG(uint64(seed), uint64(seed)^0x9e3779b97f4a7c15)),
+		events:        make([]domain.Event, 0),
+		rng:           mrand.New(mrand.NewPCG(uint64(seed), uint64(seed)^0x9e3779b97f4a7c15)),
+		triggerNotify: make(chan struct{}, 1),
 	}, nil
 }
 
@@ -382,6 +400,46 @@ func (p *Proxy) applyFault(w http.ResponseWriter, r *http.Request, rule FaultRul
 	switch rule.Action {
 	case "notify_only":
 		return false
+	case "hold_for_trigger":
+		holdDur := DefaultHoldTimeout
+		if rule.HoldTimeout != "" {
+			if d, err := time.ParseDuration(rule.HoldTimeout); err == nil && d > 0 {
+				holdDur = d
+			}
+		}
+		releaseCh := make(chan bool, 1)
+		p.mu.Lock()
+		p.pendingTrigger = &TriggerEvent{Rule: rule, Event: ev}
+		p.pendingRelease = releaseCh
+		p.mu.Unlock()
+		select {
+		case p.triggerNotify <- struct{}{}:
+		default:
+		}
+
+		drop := true
+		timer := time.NewTimer(holdDur)
+		defer timer.Stop()
+		select {
+		case relDrop := <-releaseCh:
+			drop = relDrop
+		case <-timer.C:
+			drop = true
+		case <-r.Context().Done():
+			drop = true
+		}
+
+		p.mu.Lock()
+		if p.pendingRelease == releaseCh {
+			p.pendingRelease = nil
+			p.pendingTrigger = nil
+		}
+		p.mu.Unlock()
+		if drop {
+			abruptClose(w)
+			return true
+		}
+		return false
 	case "delay_response":
 		d, err := time.ParseDuration(rule.Delay)
 		if err != nil {
@@ -460,6 +518,66 @@ func (p *Proxy) ControlHandler() http.Handler {
 	mux.HandleFunc("DELETE /rules", func(w http.ResponseWriter, _ *http.Request) {
 		_ = p.SetRules(nil)
 		writeJSON(w, http.StatusOK, map[string]any{"armed": 0})
+	})
+	mux.HandleFunc("GET /trigger/wait", func(w http.ResponseWriter, r *http.Request) {
+		waitDur := 5 * time.Second
+		if raw := r.URL.Query().Get("timeout"); raw != "" {
+			if d, err := time.ParseDuration(raw); err == nil && d > 0 && d <= 30*time.Second {
+				waitDur = d
+			}
+		}
+		p.mu.Lock()
+		if p.pendingTrigger != nil {
+			trig := *p.pendingTrigger
+			p.mu.Unlock()
+			writeJSON(w, http.StatusOK, trig)
+			return
+		}
+		p.mu.Unlock()
+
+		timer := time.NewTimer(waitDur)
+		defer timer.Stop()
+		for {
+			select {
+			case <-p.triggerNotify:
+				p.mu.Lock()
+				if p.pendingTrigger != nil {
+					trig := *p.pendingTrigger
+					p.mu.Unlock()
+					writeJSON(w, http.StatusOK, trig)
+					return
+				}
+				p.mu.Unlock()
+			case <-timer.C:
+				w.WriteHeader(http.StatusNoContent)
+				return
+			case <-r.Context().Done():
+				return
+			}
+		}
+	})
+	mux.HandleFunc("POST /trigger/release", func(w http.ResponseWriter, r *http.Request) {
+		body := struct {
+			Drop bool `json:"drop"`
+		}{Drop: true}
+		if r.Body != nil {
+			dec := json.NewDecoder(io.LimitReader(r.Body, 4096))
+			if err := dec.Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+		}
+		p.mu.Lock()
+		ch := p.pendingRelease
+		p.pendingRelease = nil
+		p.pendingTrigger = nil
+		p.mu.Unlock()
+		if ch == nil {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "no pending trigger"})
+			return
+		}
+		ch <- body.Drop
+		writeJSON(w, http.StatusOK, map[string]any{"released": true, "drop": body.Drop})
 	})
 
 	if len(p.controlToken) == 0 {

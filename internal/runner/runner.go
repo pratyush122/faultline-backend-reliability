@@ -14,8 +14,10 @@ import (
 
 	"github.com/pratyush122/faultline-backend-reliability/internal/config"
 	"github.com/pratyush122/faultline-backend-reliability/internal/domain"
+	"github.com/pratyush122/faultline-backend-reliability/internal/faults"
 	"github.com/pratyush122/faultline-backend-reliability/internal/invariants"
 	httpproxy "github.com/pratyush122/faultline-backend-reliability/internal/proxy/http"
+	"github.com/pratyush122/faultline-backend-reliability/internal/replay"
 	"github.com/pratyush122/faultline-backend-reliability/internal/reports"
 	"github.com/pratyush122/faultline-backend-reliability/internal/sandbox"
 	"github.com/pratyush122/faultline-backend-reliability/internal/telemetry"
@@ -148,14 +150,22 @@ func ValidateExecutionSupport(cfg *config.Config) error {
 
 func buildPaymentRule(cfg *config.Config) httpproxy.FaultRule {
 	f := cfg.Scenario.Fault
+	action := f.Action
+	holdTimeout := ""
+	if faults.IsLifecycleAction(action) {
+		// Hold response in proxy while host runner executes Docker lifecycle action (no docker.sock in proxy).
+		action = "hold_for_trigger"
+		holdTimeout = "10s"
+	}
 	rule := httpproxy.FaultRule{
-		ID:         cfg.Scenario.Name,
-		Component:  f.Component,
-		Event:      f.Event,
-		Action:     f.Action,
-		Occurrence: f.Occurrence,
-		Delay:      f.Delay,
-		HTTPStatus: f.HTTPStatus,
+		ID:          cfg.Scenario.Name,
+		Component:   f.Component,
+		Event:       f.Event,
+		Action:      action,
+		Occurrence:  f.Occurrence,
+		Delay:       f.Delay,
+		HoldTimeout: holdTimeout,
+		HTTPStatus:  f.HTTPStatus,
 	}
 	if f.Match != nil {
 		rule.Match = httpproxy.FaultMatch{
@@ -214,14 +224,14 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 
 	sandboxTimeout, err := time.ParseDuration(cfg.Sandbox.Timeout)
 	if err != nil {
-		return finalizeReport(ctx, report, rec, opts, fmt.Errorf("parse sandbox.timeout: %w", err))
+		return finalizeReport(ctx, cfg, report, rec, opts, "", fmt.Errorf("parse sandbox.timeout: %w", err))
 	}
 	runCtx, cancel := context.WithTimeout(ctx, sandboxTimeout)
 	defer cancel()
 
 	cli, err := sandbox.NewDockerClient()
 	if err != nil {
-		return finalizeReport(runCtx, report, rec, opts, err)
+		return finalizeReport(runCtx, cfg, report, rec, opts, "", err)
 	}
 	defer cli.Close()
 
@@ -271,15 +281,16 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 	}); err != nil {
 		rec.Record("runner", "sandbox_failed", "", map[string]any{"error": telemetry.SafeError(err)})
 		collectAndCleanup()
-		return finalizeReport(runCtx, report, rec, opts, err)
+		return finalizeReport(runCtx, cfg, report, rec, opts, "", err)
 	}
 	rec.Record("runner", "sandbox_ready", "", map[string]any{"app_url": mgr.AppBaseURL})
+	imageDigest := mgr.AppImageDigest(runCtx, appImage)
 
 	initialInv, err := invariants.SnapshotInventory(runCtx, mgr.CheckoutROURL)
 	if err != nil {
 		rec.Record("checker", "inventory_snapshot_failed", "", map[string]any{"error": telemetry.SafeError(err)})
 		collectAndCleanup()
-		return finalizeReport(runCtx, report, rec, opts, err)
+		return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, err)
 	}
 	rec.Record("checker", "inventory_snapshotted", "", map[string]any{"products": initialInv})
 
@@ -287,6 +298,26 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 	totalRequests := repeat
 	if retryMode {
 		totalRequests = 1 + cfg.Scenario.Recovery.MaxRetries
+	}
+
+	lifecycleFault := cfg.Scenario.Fault != nil && cfg.Scenario.Fault.Component == "payment_proxy" && faults.IsLifecycleAction(cfg.Scenario.Fault.Action)
+	restartAfterCrash := cfg.Scenario.Recovery != nil && cfg.Scenario.Recovery.RestartApplication
+	var crashDone chan error
+	var crashApplied bool
+	var crashCancel context.CancelFunc
+	if lifecycleFault {
+		var watchCtx context.Context
+		watchCtx, crashCancel = context.WithCancel(runCtx)
+		crashDone = make(chan error, 1)
+		ctrl := faults.NewController(mgr)
+		faultAction := cfg.Scenario.Fault.Action
+		go func() {
+			applied, wErr := ctrl.WatchAndApply(watchCtx, mgr.PaymentProxyControlURL, mgr.PaymentProxyToken(), faultAction, restartAfterCrash, func(comp, evType, corrID string, payload any) {
+				rec.Record(comp, evType, corrID, payload)
+			})
+			crashApplied = applied
+			crashDone <- wErr
+		}()
 	}
 
 	httpClient := &http.Client{Timeout: 15 * time.Second}
@@ -311,8 +342,11 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 		if cfg.Scenario.Request.Body != nil {
 			b, err := json.Marshal(cfg.Scenario.Request.Body)
 			if err != nil {
+				if crashCancel != nil {
+					crashCancel()
+				}
 				collectAndCleanup()
-				return finalizeReport(runCtx, report, rec, opts, fmt.Errorf("marshal request body: %w", err))
+				return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, fmt.Errorf("marshal request body: %w", err))
 			}
 			bodyReader = bytes.NewReader(b)
 		}
@@ -320,8 +354,11 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 		reqURL := mgr.AppBaseURL + cfg.Scenario.Request.Path
 		req, err := http.NewRequestWithContext(runCtx, cfg.Scenario.Request.Method, reqURL, bodyReader)
 		if err != nil {
+			if crashCancel != nil {
+				crashCancel()
+			}
 			collectAndCleanup()
-			return finalizeReport(runCtx, report, rec, opts, fmt.Errorf("build request: %w", err))
+			return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, fmt.Errorf("build request: %w", err))
 		}
 		if cfg.Scenario.Request.Body != nil {
 			req.Header.Set("Content-Type", "application/json")
@@ -358,15 +395,49 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 		}
 		report.Requests = append(report.Requests, rr)
 
+		// Synchronize with crash controller after attempt 1 so the app finishes crashing,
+		// restarting, and passing /ready before retry attempt 2 fires.
+		if lifecycleFault && i == 1 && crashDone != nil {
+			select {
+			case cErr := <-crashDone:
+				crashDone = nil
+				if crashCancel != nil {
+					crashCancel()
+				}
+				if cErr != nil {
+					collectAndCleanup()
+					return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, fmt.Errorf("crash controller failed: %w", cErr))
+				}
+			case <-time.After(35 * time.Second):
+				if crashCancel != nil {
+					crashCancel()
+				}
+				collectAndCleanup()
+				return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, fmt.Errorf("crash controller timed out waiting for recovery"))
+			}
+			if crashApplied && !restartAfterCrash {
+				break
+			}
+		}
+
 		if retryMode && reqErr == nil && rr.StatusCode < 500 && rr.StatusCode != http.StatusTooManyRequests {
 			break
+		}
+	}
+	if crashCancel != nil {
+		crashCancel()
+	}
+	if crashDone != nil {
+		if cErr := <-crashDone; cErr != nil {
+			collectAndCleanup()
+			return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, fmt.Errorf("crash controller failed: %w", cErr))
 		}
 	}
 
 	settleTimeout, err := time.ParseDuration(cfg.Scenario.Verification.SettleTimeout)
 	if err != nil {
 		collectAndCleanup()
-		return finalizeReport(runCtx, report, rec, opts, fmt.Errorf("parse settle_timeout: %w", err))
+		return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, fmt.Errorf("parse settle_timeout: %w", err))
 	}
 	ev := domain.Evidence{
 		RunID:              runID,
@@ -385,10 +456,10 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 	rec.Record("checker", "verification_finished", "", map[string]any{"verdict": report.Verdict})
 
 	collectAndCleanup()
-	return finalizeReport(runCtx, report, rec, opts, nil)
+	return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, nil)
 }
 
-func finalizeReport(ctx context.Context, report *domain.RunReport, rec *EventRecorder, opts Options, infraErr error) (*domain.RunReport, error) {
+func finalizeReport(ctx context.Context, cfg *config.Config, report *domain.RunReport, rec *EventRecorder, opts Options, imageDigest string, infraErr error) (*domain.RunReport, error) {
 	if infraErr != nil {
 		report.Verdict = domain.VerdictError
 		report.ExitCode = domain.ExitInfraError
@@ -411,9 +482,16 @@ func finalizeReport(ctx context.Context, report *domain.RunReport, rec *EventRec
 		outDir = filepath.Join("artifacts", report.RunID)
 	}
 	if opts.KeepArtifacts {
-		if _, err := reports.WriteArtifacts(outDir, report); err != nil {
+		files, err := reports.WriteArtifacts(outDir, report)
+		if err != nil {
 			return report, fmt.Errorf("write artifacts: %w", err)
 		}
+		replayPath := filepath.Join(outDir, "replay.yaml")
+		art := replay.BuildArtifact(cfg, report, imageDigest)
+		if err := replay.WriteYAML(replayPath, art); err != nil {
+			return report, fmt.Errorf("write replay artifact: %w", err)
+		}
+		report.Artifacts = append(files, replayPath)
 	}
 	return report, infraErr
 }

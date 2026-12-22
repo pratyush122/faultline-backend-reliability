@@ -22,7 +22,7 @@ import (
 	"github.com/pratyush122/faultline-backend-reliability/internal/sandbox"
 )
 
-const Version = "0.3.0-phase3"
+const Version = "0.4.0-phase4"
 
 const defaultConfigTemplate = `version: "1"
 project:
@@ -298,7 +298,7 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 		checks = append(checks, probeCommand("wsl", false, "wsl", "--status"))
 	}
 
-	fmt.Fprintln(stdout, "Faultline Doctor (Phase 3)")
+	fmt.Fprintln(stdout, "Faultline Doctor (Phase 4)")
 	fmt.Fprintln(stdout, "--------------------------")
 	failedRequired := false
 	for _, c := range checks {

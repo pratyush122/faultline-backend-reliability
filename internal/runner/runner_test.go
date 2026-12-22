@@ -77,3 +77,17 @@ func TestValidateExecutionSupportRejectsUnsupported(t *testing.T) {
 		t.Fatal("expected Execute to fail fast on unsupported config")
 	}
 }
+
+func TestValidateExecutionSupportAcceptsCrashLifecycleAndTranslates(t *testing.T) {
+	crashCfg, err := config.LoadFile("../../configs/examples/crash-after-payment.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateExecutionSupport(crashCfg); err != nil {
+		t.Fatalf("expected crash-after-payment.yaml to be supported in Phase 4, got %v", err)
+	}
+	rule := buildPaymentRule(crashCfg)
+	if rule.Action != "hold_for_trigger" || rule.HoldTimeout == "" {
+		t.Fatalf("expected kill_application translated to hold_for_trigger with timeout, got %+v", rule)
+	}
+}
