@@ -1,0 +1,166 @@
+name: Phase 7 Replay & Minimize E2E
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "go.mod"
+      - "go.sum"
+      - "cmd/faultline/**"
+      - "cmd/httpproxy/**"
+      - "cmd/netrelay/**"
+      - "cmd/pgproxy/**"
+      - "internal/config/**"
+      - "internal/domain/**"
+      - "internal/driver/**"
+      - "internal/faults/**"
+      - "internal/invariants/**"
+      - "internal/minimize/**"
+      - "internal/proxy/http/**"
+      - "internal/proxy/postgres/**"
+      - "internal/replay/**"
+      - "internal/reports/**"
+      - "internal/runner/**"
+      - "internal/sandbox/**"
+      - "internal/telemetry/**"
+      - "configs/schemas/**"
+      - "configs/examples/duplicate-checkout.yaml"
+      - "configs/examples/crash-after-payment.yaml"
+      - "demo/**"
+      - ".github/workflows/phase7-e2e.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "go.mod"
+      - "go.sum"
+      - "cmd/faultline/**"
+      - "cmd/httpproxy/**"
+      - "cmd/netrelay/**"
+      - "cmd/pgproxy/**"
+      - "internal/config/**"
+      - "internal/domain/**"
+      - "internal/driver/**"
+      - "internal/faults/**"
+      - "internal/invariants/**"
+      - "internal/minimize/**"
+      - "internal/proxy/http/**"
+      - "internal/proxy/postgres/**"
+      - "internal/replay/**"
+      - "internal/reports/**"
+      - "internal/runner/**"
+      - "internal/sandbox/**"
+      - "internal/telemetry/**"
+      - "configs/schemas/**"
+      - "configs/examples/duplicate-checkout.yaml"
+      - "configs/examples/crash-after-payment.yaml"
+      - "demo/**"
+      - ".github/workflows/phase7-e2e.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phase7-e2e-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  replay-and-minimize-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build CLI and sandbox images
+        run: |
+          go build -o bin/faultline ./cmd/faultline
+          docker build -t faultline/payment-provider:local ./demo/payment-provider
+          docker build -t faultline/checkout:correct ./demo/checkout
+          printf 'FROM faultline/checkout:correct\nENV CHECKOUT_VARIANT=buggy-race\n' | docker build -t faultline/checkout:buggy-race -
+          printf 'FROM faultline/checkout:correct\nENV CHECKOUT_VARIANT=buggy-payment\n' | docker build -t faultline/checkout:buggy-payment -
+          docker build -f cmd/netrelay/Dockerfile -t faultline/netrelay:local .
+          docker build -f cmd/httpproxy/Dockerfile -t faultline/httpproxy:local .
+
+      - name: Capture 10-request buggy-race replay artifact (expect exit 1)
+        run: |
+          set +e
+          ./bin/faultline run --out artifacts/dup-buggy --image faultline/checkout:buggy-race configs/examples/duplicate-checkout.yaml
+          CODE=$?
+          set -e
+          echo "initial buggy-race exit: $CODE"
+          test "$CODE" -eq 1
+          test -s artifacts/dup-buggy/replay.yaml
+          grep -q "failure_signature: one_charge_per_checkout+one_order_per_checkout" artifacts/dup-buggy/replay.yaml
+
+      - name: Replay buggy-race artifact 2x (expect exit 1 and 2/2 reproduced)
+        run: |
+          set +e
+          ./bin/faultline replay --repeat 2 --format json artifacts/dup-buggy/replay.yaml > artifacts/replay-dup-buggy.json
+          RCODE=$?
+          set -e
+          echo "replay buggy-race exit: $RCODE"
+          test "$RCODE" -eq 1
+          jq -e '.classification == "reproduced" and .attempts == 2 and .reproduced == 2 and .flakiness_rate == 1 and .replay_mode == "best_effort"' artifacts/replay-dup-buggy.json
+
+      - name: Minimize 10-request buggy-race artifact via ddmin (expect 10 -> 2)
+        run: |
+          ./bin/faultline minimize --max-attempts 20 --max-duration 5m --confirm 2 --format json --out artifacts/minimized/replay.yaml artifacts/dup-buggy/replay.yaml > artifacts/minimize-result.json
+          jq -e '.status == "minimized" and .original_requests == 10 and .minimized_requests == 2 and .confirmed >= 1 and .confirm_attempts == 2' artifacts/minimize-result.json
+          test -s artifacts/minimized/replay.yaml
+          grep -q "failure_signature: one_charge_per_checkout+one_order_per_checkout" artifacts/minimized/replay.yaml
+          ! grep -Eqi 'local_dev_only|Bearer |password=['\''"]?[^["'\''[:space:]]|authorization:[[:space:]]*['\''"]?[^["'\''[:space:]]' artifacts/minimized/replay.yaml
+
+      - name: Replay minimized 2-request artifact (expect exit 1) and verify --image correct (expect exit 0)
+        run: |
+          set +e
+          ./bin/faultline replay --repeat 1 --format json artifacts/minimized/replay.yaml > artifacts/replay-minimized-buggy.json
+          MCODE=$?
+          set -e
+          echo "replay minimized buggy exit: $MCODE"
+          test "$MCODE" -eq 1
+          jq -e '.classification == "reproduced" and .reproduced == 1' artifacts/replay-minimized-buggy.json
+
+          ./bin/faultline replay --repeat 1 --image faultline/checkout:correct --format json artifacts/minimized/replay.yaml > artifacts/replay-minimized-correct.json
+          jq -e '.classification == "not_reproduced" and .reproduced == 0 and .digest_pinned == false' artifacts/replay-minimized-correct.json
+
+      - name: Capture and replay crash-after-payment artifact (exact_boundary)
+        run: |
+          set +e
+          ./bin/faultline run --out artifacts/crash-buggy configs/examples/crash-after-payment.yaml
+          CCODE=$?
+          set -e
+          test "$CCODE" -eq 1
+          test -s artifacts/crash-buggy/replay.yaml
+
+          set +e
+          ./bin/faultline replay --repeat 1 --format json artifacts/crash-buggy/replay.yaml > artifacts/replay-crash-buggy.json
+          CRCODE=$?
+          set -e
+          test "$CRCODE" -eq 1
+          jq -e '.classification == "reproduced" and .replay_mode == "exact_boundary" and .original_signature == "one_charge_per_checkout"' artifacts/replay-crash-buggy.json
+
+      - name: Verify zero leaked Faultline-managed Docker resources
+        if: always()
+        run: |
+          LEAKED_C="$(docker ps -aq --filter label=faultline.managed=true)"
+          LEAKED_N="$(docker network ls -q --filter label=faultline.managed=true)"
+          ./bin/faultline cleanup
+          test -z "$LEAKED_C"
+          test -z "$LEAKED_N"
+
+      - name: Upload Phase 7 artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: phase7-replay-and-minimize
+          path: artifacts/
+          retention-days: 14

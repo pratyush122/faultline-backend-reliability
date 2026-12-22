@@ -2,7 +2,7 @@
 
 This document records **every step taken, command executed, verified output, environment change, and pending action** so any developer, IDE, or coding agent opening `d:\projects\swe project` has complete context without guessing.
 
-> **Status:** Phases 0–4 **complete, hardened after independent code reviews, pushed, and CI/E2E-verified green** (`ci.yml`, `demo-integration.yml`, `phase2-e2e.yml`, `phase3-e2e.yml`, `phase4-e2e.yml`). Public GitHub repo live at `https://github.com/pratyush122/faultline-backend-reliability` with sole contributor `pratyush122` (`Pratyush Mishra`). Ready for Phase 5 approval.
+> **Status:** Phases 0–6 **complete, hardened after independent code reviews, pushed, and CI/E2E-verified green** (`ci.yml`, `demo-integration.yml`, `phase2-e2e.yml` through `phase6-e2e.yml`). Phase 7 (`replay` + `minimize`) implemented and under verification. Public GitHub repo live at `https://github.com/pratyush122/faultline-backend-reliability` with sole contributor `pratyush122` (`Pratyush Mishra`).
 
 ---
 
@@ -211,9 +211,14 @@ Verified via `git config --local --list`.
   - Closed `E'...'`, `"..."`, and nested `/* /* */ */` bypasses in `internal/invariants/db.go` `ValidateSingleStatement`, and wrapped multi-query reads in `OneOrderPerCheckout` and `InventoryConsistent` inside `REPEATABLE READ READ ONLY` transactions.
   - Forced `VerdictError`/`ExitInfraError` (`3`) in `finalizeReport` when `replay.WriteYAML` or `reports.WriteArtifacts` fails; rejected `--repeat > 1` with `retry_same_request`; added `15s` outer timeout in `stopCrashWatcher` and `RedactDSN` on runner `CorrelationID`/`IdempotencyKey`.
   - Renamed `secret_key_len` → `key_bytes` in `pgproxy` (asserted integer in `test_pgproxy_compat.py`), replaced separate `pendingParses`/`pendingBinds`/`pendingCloses` with ordered `pendingOps`, aligned `pgproxy` `matchRule` probability/hit-counting with `httpproxy`, fixed `BEGIN ATOMIC ... END;` and top-level `WITH ... INSERT/UPDATE/DELETE/MERGE` in `sqllex.go`, enforced explicit `*bool` `drop` and strict `timeout` validation in `httpproxy`, capped `demo/checkout` `Idempotency-Key` at `128` chars to match `payment-provider` `reference_id`, and tightened `paths:`, `if: always()`, and cleanup ordering in `phase{2,3,4,5,6}-e2e.yml`.
+- Verified all 7 workflows green on `a62c68d`: `CI` (`51097554190`, 21s), `Demo Integration` (`51097554091`), `Phase 2 Sandbox E2E` (`51097554049`), `Phase 3 HTTP Proxy E2E` (`51097554453`, verified `:19001` unreachable), `Phase 4 Crash Engine E2E` (`51097554218`), `Phase 5 Duplicate Engine E2E` (`51097554119`, 1m40s), `Phase 6 PostgreSQL Proxy E2E` (`51097553959`, `key_lens=[4]`, `:19002` unreachable).
+
+### Step 17 — Implemented Phase 7 (Digest-Pinned Replay & Causal-Preserving `ddmin`) via Swarm
+- Planned in `docs/superpowers/plans/2026-12-22-phase-7-replay-minimize.md`, froze `internal/replay/artifact.go` (`RunFunc`, `ComputeFailureSignature`, `MaxArtifactBytes`, `ErrArtifactIO`), and ran two disjoint parallel Swarm workers (`replay-eng` for `internal/replay/`, `minimize-eng` for `internal/minimize/`).
+- Wired `Options.RequestsOverride` (skipping literal `"[REDACTED]"` headers) in `internal/runner/runner.go`, added `faultline replay` and `faultline minimize` (`0.7.0-phase7`) in `cmd/faultline/main.go`, added `docs/phases/phase-7.md` and `.github/workflows/phase7-e2e.yml`.
 
 ---
 
-## 4. Next Steps (Starting Phase 7 When Approved)
+## 4. Next Steps (Starting Phase 8 When Approved)
 
-1. Implement **Phase 7 — Digest-Pinned Replay & Causal-Preserving Delta Debugging (`ddmin`)**.
+1. Implement **Phase 8 — Deploy & Graceful-Shutdown Testing** (`SIGTERM` vs `SIGKILL`, readiness gaps, `OOMKilled` detection, request outcome classification).

@@ -8,7 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pratyush122/faultline-backend-reliability/internal/config"
 	"github.com/pratyush122/faultline-backend-reliability/internal/domain"
+	"github.com/pratyush122/faultline-backend-reliability/internal/replay"
 )
 
 func TestCLIVersionAndValidate(t *testing.T) {
@@ -96,5 +98,82 @@ func TestCmdSnapshot(t *testing.T) {
 	stderr.Reset()
 	if code := run([]string{"snapshot", "--out", dirOut, validPath}, &stdout, &stderr); code != domain.ExitInfraError {
 		t.Fatalf("expected exit %d for write failure, got %d (%s)", domain.ExitInfraError, code, stderr.String())
+	}
+}
+
+func TestCmdReplayAndMinimizeValidation(t *testing.T) {
+	dir := t.TempDir()
+	var stdout, stderr bytes.Buffer
+
+	if code := run([]string{"replay"}, &stdout, &stderr); code != domain.ExitInvalidInput {
+		t.Fatalf("expected exit 2 for replay with 0 args, got %d", code)
+	}
+	if code := run([]string{"minimize"}, &stdout, &stderr); code != domain.ExitInvalidInput {
+		t.Fatalf("expected exit 2 for minimize with 0 args, got %d", code)
+	}
+	if code := run([]string{"replay", filepath.Join(dir, "missing.yaml")}, &stdout, &stderr); code != domain.ExitInfraError {
+		t.Fatalf("expected exit 3 for missing replay.yaml, got %d (%s)", code, stderr.String())
+	}
+
+	cfg, err := config.LoadFile(filepath.Join("..", "..", "configs", "examples", "basic-checkout.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	passingPath := filepath.Join(dir, "pass-replay.yaml")
+	passArt := &replay.Artifact{
+		SchemaVersion:    "1",
+		RunID:            "run-pass",
+		AppImage:         "faultline/checkout:correct",
+		ReplayMode:       "best_effort",
+		Verdict:          domain.VerdictPass,
+		FailureSignature: "none",
+		Config:           *cfg,
+		Requests:         []replay.ReplayRequest{{Index: 1, Method: "POST", Path: "/checkout"}},
+	}
+	if err := replay.WriteYAML(passingPath, passArt); err != nil {
+		t.Fatal(err)
+	}
+	stderr.Reset()
+	if code := run([]string{"minimize", "--out", filepath.Join(dir, "min.yaml"), passingPath}, &stdout, &stderr); code != domain.ExitInvalidInput {
+		t.Fatalf("expected exit 2 minimizing passing artifact, got %d (%s)", code, stderr.String())
+	}
+
+	localPath := filepath.Join(dir, "local-id-replay.yaml")
+	localArt := *passArt
+	localArt.AppImageDigest = "sha256:localonlyid"
+	localArt.Verdict = domain.VerdictFail
+	localArt.FailureSignature = "one_charge_per_checkout"
+	if err := replay.WriteYAML(localPath, &localArt); err != nil {
+		t.Fatal(err)
+	}
+
+	existingDir := filepath.Join(dir, "out-dir")
+	if err := os.Mkdir(existingDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	flagCases := []struct {
+		name string
+		args []string
+		want int
+	}{
+		{"replay_repeat_zero", []string{"replay", "--repeat", "0", localPath}, domain.ExitInvalidInput},
+		{"replay_bad_format", []string{"replay", "--format", "xml", localPath}, domain.ExitInvalidInput},
+		{"replay_require_digest_local_id", []string{"replay", "--require-digest", localPath}, domain.ExitInvalidInput},
+		{"minimize_max_attempts_zero", []string{"minimize", "--max-attempts", "0", "--out", filepath.Join(dir, "m.yaml"), localPath}, domain.ExitInvalidInput},
+		{"minimize_max_duration_zero", []string{"minimize", "--max-duration", "0s", "--out", filepath.Join(dir, "m.yaml"), localPath}, domain.ExitInvalidInput},
+		{"minimize_confirm_too_high", []string{"minimize", "--confirm", "11", "--out", filepath.Join(dir, "m.yaml"), localPath}, domain.ExitInvalidInput},
+		{"minimize_bad_format", []string{"minimize", "--format", "xml", "--out", filepath.Join(dir, "m.yaml"), localPath}, domain.ExitInvalidInput},
+		{"minimize_empty_out", []string{"minimize", "--out", "   ", localPath}, domain.ExitInvalidInput},
+		{"minimize_out_is_dir", []string{"minimize", "--out", existingDir, localPath}, domain.ExitInfraError},
+	}
+	for _, tc := range flagCases {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout.Reset()
+			stderr.Reset()
+			if got := run(tc.args, &stdout, &stderr); got != tc.want {
+				t.Fatalf("%s: got exit %d, want %d (stderr=%s)", tc.name, got, tc.want, stderr.String())
+			}
+		})
 	}
 }

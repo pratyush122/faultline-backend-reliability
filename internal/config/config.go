@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"regexp"
 	"strconv"
@@ -227,6 +228,44 @@ func ParseAndValidate(data []byte) (*Config, error) {
 	return &cfg, nil
 }
 
+// Validate checks a typed Config struct against Draft 2020-12 JSON Schema and semantic/security bounds.
+func Validate(cfg *Config) error {
+	if cfg == nil {
+		return errors.New("config is nil")
+	}
+	schema, err := compiledSchemaV1()
+	if err != nil {
+		return fmt.Errorf("compile schema: %w", err)
+	}
+	jsonBytes, err := json.Marshal(cfg)
+	if err != nil {
+		return fmt.Errorf("normalize config: %w", err)
+	}
+	inst, err := jsonschema.UnmarshalJSON(bytes.NewReader(jsonBytes))
+	if err != nil {
+		return fmt.Errorf("decode normalized config: %w", err)
+	}
+	if err := schema.Validate(inst); err != nil {
+		return fmt.Errorf("schema validation failed: %w", err)
+	}
+	return validateSemantics(cfg)
+}
+
+// ValidateSafePath verifies a URL path begins with a single '/', contains no traversal or
+// control sequences, and cannot alter the target URL host when appended to http://127.0.0.1:port.
+func ValidateSafePath(field, p string) error {
+	if !strings.HasPrefix(p, "/") {
+		return fmt.Errorf("%s must start with '/': %q", field, p)
+	}
+	if err := checkSafePath(field, p); err != nil {
+		return err
+	}
+	if u, err := url.Parse("http://127.0.0.1:8000" + p); err != nil || u.Host != "127.0.0.1:8000" {
+		return fmt.Errorf("%s alters target host or is invalid: %q", field, p)
+	}
+	return nil
+}
+
 func compiledSchemaV1() (*jsonschema.Schema, error) {
 	schemaOnce.Do(func() {
 		doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(schemas.FaultlineV1))
@@ -246,13 +285,13 @@ func compiledSchemaV1() (*jsonschema.Schema, error) {
 }
 
 func validateSemantics(cfg *Config) error {
-	if err := checkSafePath("project.application.health_path", cfg.Project.Application.HealthPath); err != nil {
+	if err := ValidateSafePath("project.application.health_path", cfg.Project.Application.HealthPath); err != nil {
 		return err
 	}
-	if err := checkSafePath("project.application.readiness_path", cfg.Project.Application.ReadinessPath); err != nil {
+	if err := ValidateSafePath("project.application.readiness_path", cfg.Project.Application.ReadinessPath); err != nil {
 		return err
 	}
-	if err := checkSafePath("scenario.request.path", cfg.Scenario.Request.Path); err != nil {
+	if err := ValidateSafePath("scenario.request.path", cfg.Scenario.Request.Path); err != nil {
 		return err
 	}
 

@@ -11,6 +11,8 @@ import (
 
 	"github.com/pratyush122/faultline-backend-reliability/internal/config"
 	"github.com/pratyush122/faultline-backend-reliability/internal/domain"
+	"github.com/pratyush122/faultline-backend-reliability/internal/replay"
+	"github.com/pratyush122/faultline-backend-reliability/internal/telemetry"
 )
 
 func TestRenderHeaders(t *testing.T) {
@@ -229,6 +231,49 @@ func TestExecuteRejectsRepeatWithRetrySameRequest(t *testing.T) {
 	}
 }
 
+func TestBuildDuplicateItemsFromReplaySkipsRedactedHeaders(t *testing.T) {
+	cfg := &config.Config{
+		Scenario: config.Scenario{
+			Type:        "duplicate",
+			Concurrency: &config.Concurrency{Requests: 10, Workers: 10, UseBarrier: true},
+			Request:     config.RequestSpec{Method: "POST", Path: "/checkout"},
+		},
+	}
+	reqs := []replay.ReplayRequest{
+		{
+			Index:          1,
+			CorrelationID:  "dup-1",
+			IdempotencyKey: "dup-1",
+			Headers: map[string]string{
+				"Authorization":   telemetry.RedactedValue,
+				"Idempotency-Key": "dup-1",
+				"X-Trace":         "ok",
+			},
+		},
+		{
+			Index:          2,
+			CorrelationID:  "dup-1",
+			IdempotencyKey: "dup-1",
+			Headers:        map[string]string{"Authorization": telemetry.RedactedValue},
+		},
+	}
+	items, distinct, workers, err := buildDuplicateItemsFromReplay(cfg, "http://app", "run-r", reqs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 2 || distinct != 1 || workers != 2 {
+		t.Fatalf("unexpected replay build result: len=%d distinct=%d workers=%d", len(items), distinct, workers)
+	}
+	for _, it := range items {
+		if _, leaked := it.Headers["Authorization"]; leaked {
+			t.Fatalf("literal [REDACTED] Authorization header must not be sent: %+v", it.Headers)
+		}
+		if it.Headers["Idempotency-Key"] != "dup-1" {
+			t.Fatalf("expected Idempotency-Key restored, got %+v", it.Headers)
+		}
+	}
+}
+
 func TestValidateExecutionSupportAcceptsCrashLifecycleAndTranslates(t *testing.T) {
 	crashCfg, err := config.LoadFile("../../configs/examples/crash-after-payment.yaml")
 	if err != nil {
@@ -261,5 +306,51 @@ func TestEventRecorderConcurrentSafety(t *testing.T) {
 	wg.Wait()
 	if got := len(rec.Events()); got != 400 {
 		t.Fatalf("expected 400 events, got %d", got)
+	}
+}
+
+func TestExecuteRejectsEmptyNonNilRequestsOverride(t *testing.T) {
+	cfg, err := config.LoadFile("../../configs/examples/basic-checkout.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = Execute(context.Background(), cfg, Options{RequestsOverride: []replay.ReplayRequest{}})
+	if err == nil || !strings.Contains(err.Error(), "requests override") {
+		t.Fatalf("expected empty non-nil RequestsOverride rejection, got %v", err)
+	}
+}
+
+func TestBuildDuplicateItemsFromReplayRejectsSSRFPath(t *testing.T) {
+	cfg := &config.Config{
+		Scenario: config.Scenario{
+			Type:        "duplicate",
+			Concurrency: &config.Concurrency{Requests: 2, Workers: 2},
+			Request:     config.RequestSpec{Method: "POST", Path: "/checkout"},
+		},
+	}
+	_, _, _, err := buildDuplicateItemsFromReplay(cfg, "http://app", "run-ssrf", []replay.ReplayRequest{
+		{Index: 1, Method: "POST", Path: "@evil.example/hook"},
+	})
+	if err == nil {
+		t.Fatal("expected SSRF path rejection in buildDuplicateItemsFromReplay")
+	}
+}
+
+func TestBuildReplayHeadersSkipsPartialRedactedDSN(t *testing.T) {
+	got := buildReplayHeaders(replay.ReplayRequest{
+		IdempotencyKey: "k-" + telemetry.RedactedValue,
+		Headers: map[string]string{
+			"X-DSN":   "postgres://u:" + telemetry.RedactedValue + "@db/app",
+			"X-Valid": "ok",
+		},
+	})
+	if _, leaked := got["X-DSN"]; leaked {
+		t.Fatalf("partial redacted DSN header must be skipped: %+v", got)
+	}
+	if _, leaked := got["Idempotency-Key"]; leaked {
+		t.Fatalf("partial redacted Idempotency-Key must not be restored: %+v", got)
+	}
+	if got["X-Valid"] != "ok" {
+		t.Fatalf("expected valid header preserved, got %+v", got)
 	}
 }

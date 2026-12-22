@@ -18,12 +18,14 @@ import (
 
 	"github.com/pratyush122/faultline-backend-reliability/internal/config"
 	"github.com/pratyush122/faultline-backend-reliability/internal/domain"
+	"github.com/pratyush122/faultline-backend-reliability/internal/minimize"
+	"github.com/pratyush122/faultline-backend-reliability/internal/replay"
 	"github.com/pratyush122/faultline-backend-reliability/internal/reports"
 	"github.com/pratyush122/faultline-backend-reliability/internal/runner"
 	"github.com/pratyush122/faultline-backend-reliability/internal/sandbox"
 )
 
-const Version = "0.6.0-phase6"
+const Version = "0.7.0-phase7"
 
 const defaultConfigTemplate = `version: "1"
 project:
@@ -87,6 +89,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdDoctor(args[1:], stdout, stderr)
 	case "run":
 		return cmdRun(args[1:], stdout, stderr)
+	case "replay":
+		return cmdReplay(args[1:], stdout, stderr)
+	case "minimize":
+		return cmdMinimize(args[1:], stdout, stderr)
 	case "snapshot":
 		return cmdSnapshot(args[1:], stdout, stderr)
 	case "cleanup":
@@ -106,6 +112,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  faultline init [--out path]        Generate a starter faultline.yaml")
 	fmt.Fprintln(w, "  faultline validate <file>          Validate config against JSON Schema and security bounds")
 	fmt.Fprintln(w, "  faultline run [flags] <file>       Execute scenario in isolated Docker sandbox")
+	fmt.Fprintln(w, "  faultline replay [flags] <yaml>    Reproduce a recorded failure artifact (m/k rate)")
+	fmt.Fprintln(w, "  faultline minimize [flags] <yaml>  Shrink a failing replay artifact via causal ddmin")
 	fmt.Fprintln(w, "  faultline snapshot --out <f> <r..> Export redacted snapshot.json for static dashboard")
 	fmt.Fprintln(w, "  faultline doctor [--strict]        Check local toolchain and prerequisites")
 	fmt.Fprintln(w, "  faultline cleanup [--run id]       Remove Faultline-managed Docker resources")
@@ -235,6 +243,221 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	return domain.ExitInvalidInput
 }
 
+func cmdReplay(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("replay", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	repeat := fs.Int("repeat", 1, "Number of reproduction attempts (1..50)")
+	imageFlag := fs.String("image", "", "Override application image (disables digest pinning)")
+	requireDigest := fs.Bool("require-digest", false, "Fail if artifact lacks a pullable @sha256: repo digest")
+	format := fs.String("format", "terminal", "Output format: terminal|json")
+	relayImage := fs.String("relay-image", sandbox.RelayImageDefault, "Image for isolated loopback netrelay")
+	proxyImage := fs.String("proxy-image", sandbox.ProxyImageDefault, "Image for HTTP/payment fault proxy")
+	pgProxyImage := fs.String("pgproxy-image", sandbox.PGProxyImageDefault, "Image for PostgreSQL 18 wire fault proxy")
+	demoMode := fs.Bool("demo-mode", false, "Explicitly pass FAULTLINE_DEMO_MODE=true to the target app container")
+	if err := fs.Parse(args); err != nil {
+		return domain.ExitInvalidInput
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(stderr, "usage: faultline replay [flags] <replay.yaml>")
+		return domain.ExitInvalidInput
+	}
+	if *repeat < 1 || *repeat > replay.MaxReplayRepeat {
+		fmt.Fprintf(stderr, "--repeat must be between 1 and %d\n", replay.MaxReplayRepeat)
+		return domain.ExitInvalidInput
+	}
+	fmtLower := strings.ToLower(*format)
+	if fmtLower != "terminal" && fmtLower != "json" {
+		fmt.Fprintf(stderr, "unsupported --format %q (expected terminal or json)\n", *format)
+		return domain.ExitInvalidInput
+	}
+
+	artPath := fs.Arg(0)
+	art, err := replay.LoadYAML(artPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "load replay %q failed: %v\n", artPath, err)
+		if errors.Is(err, replay.ErrArtifactIO) {
+			return domain.ExitInfraError
+		}
+		return domain.ExitInvalidInput
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	runFn := func(rCtx context.Context, cfg *config.Config, imgOverride string, seed int64, reqs []replay.ReplayRequest) (*domain.RunReport, error) {
+		s := seed
+		return runner.Execute(rCtx, cfg, runner.Options{
+			FaultlineVersion: Version,
+			SeedOverride:     &s,
+			ImageOverride:    imgOverride,
+			RelayImage:       *relayImage,
+			ProxyImage:       *proxyImage,
+			PGProxyImage:     *pgProxyImage,
+			KeepArtifacts:    false,
+			EnableDemoMode:   *demoMode,
+			RequestsOverride: reqs,
+		})
+	}
+
+	res, err := replay.Reproduce(ctx, art, replay.ReplayOptions{
+		Repeat:        *repeat,
+		ImageOverride: *imageFlag,
+		RequireDigest: *requireDigest,
+	}, runFn)
+	if res != nil {
+		res.ArtifactPath = artPath
+		if fmtLower == "json" {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			if encErr := enc.Encode(res); encErr != nil {
+				fmt.Fprintf(stderr, "failed encoding replay JSON: %v\n", encErr)
+				return domain.ExitInfraError
+			}
+		} else {
+			replay.FormatReplayTerminal(stdout, res)
+		}
+	}
+	if ctx.Err() != nil {
+		return domain.ExitCancelled
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "replay failed: %v\n", err)
+		return domain.ExitInvalidInput
+	}
+	switch res.Classification {
+	case "passed", "not_reproduced":
+		return domain.ExitPass
+	case "reproduced", "flaky", "regressed":
+		return domain.ExitInvariant
+	case "inconclusive":
+		return domain.ExitInconclusive
+	default:
+		return domain.ExitInfraError
+	}
+}
+
+func cmdMinimize(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("minimize", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	outPath := fs.String("out", "minimized-replay.yaml", "Output path for minimized replay.yaml")
+	maxAttempts := fs.Int("max-attempts", minimize.DefaultMaxAttempts, "Maximum ddmin + confirm attempts (1..200)")
+	maxDuration := fs.Duration("max-duration", minimize.DefaultMaxDuration, "Maximum minimization duration (up to 30m)")
+	confirmRuns := fs.Int("confirm", minimize.DefaultConfirmRuns, "Confirmation attempts on minimized sequence (0..10)")
+	imageFlag := fs.String("image", "", "Override application image (disables digest pinning)")
+	requireDigest := fs.Bool("require-digest", false, "Fail if artifact lacks a pullable @sha256: repo digest")
+	format := fs.String("format", "terminal", "Output format: terminal|json")
+	relayImage := fs.String("relay-image", sandbox.RelayImageDefault, "Image for isolated loopback netrelay")
+	proxyImage := fs.String("proxy-image", sandbox.ProxyImageDefault, "Image for HTTP/payment fault proxy")
+	pgProxyImage := fs.String("pgproxy-image", sandbox.PGProxyImageDefault, "Image for PostgreSQL 18 wire fault proxy")
+	demoMode := fs.Bool("demo-mode", false, "Explicitly pass FAULTLINE_DEMO_MODE=true to the target app container")
+	if err := fs.Parse(args); err != nil {
+		return domain.ExitInvalidInput
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(stderr, "usage: faultline minimize [flags] <replay.yaml>")
+		return domain.ExitInvalidInput
+	}
+	if *maxAttempts < 1 || *maxAttempts > minimize.MaxAllowedAttempts {
+		fmt.Fprintf(stderr, "--max-attempts must be between 1 and %d\n", minimize.MaxAllowedAttempts)
+		return domain.ExitInvalidInput
+	}
+	if *maxDuration <= 0 || *maxDuration > minimize.MaxAllowedDuration {
+		fmt.Fprintf(stderr, "--max-duration must be in (0, %s]\n", minimize.MaxAllowedDuration)
+		return domain.ExitInvalidInput
+	}
+	if *confirmRuns < 0 || *confirmRuns > minimize.MaxConfirmRuns {
+		fmt.Fprintf(stderr, "--confirm must be between 0 and %d\n", minimize.MaxConfirmRuns)
+		return domain.ExitInvalidInput
+	}
+	fmtLower := strings.ToLower(*format)
+	if fmtLower != "terminal" && fmtLower != "json" {
+		fmt.Fprintf(stderr, "unsupported --format %q (expected terminal or json)\n", *format)
+		return domain.ExitInvalidInput
+	}
+	cleanedOut := strings.TrimSpace(*outPath)
+	if cleanedOut == "" {
+		fmt.Fprintln(stderr, "--out path must not be empty")
+		return domain.ExitInvalidInput
+	}
+	if fi, statErr := os.Stat(filepath.Clean(cleanedOut)); statErr == nil && fi.IsDir() {
+		fmt.Fprintf(stderr, "--out path %q is a directory\n", cleanedOut)
+		return domain.ExitInfraError
+	}
+
+	artPath := fs.Arg(0)
+	art, err := replay.LoadYAML(artPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "load replay %q failed: %v\n", artPath, err)
+		if errors.Is(err, replay.ErrArtifactIO) {
+			return domain.ExitInfraError
+		}
+		return domain.ExitInvalidInput
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	runFn := func(rCtx context.Context, cfg *config.Config, imgOverride string, seed int64, reqs []replay.ReplayRequest) (*domain.RunReport, error) {
+		s := seed
+		return runner.Execute(rCtx, cfg, runner.Options{
+			FaultlineVersion: Version,
+			SeedOverride:     &s,
+			ImageOverride:    imgOverride,
+			RelayImage:       *relayImage,
+			ProxyImage:       *proxyImage,
+			PGProxyImage:     *pgProxyImage,
+			KeepArtifacts:    false,
+			EnableDemoMode:   *demoMode,
+			RequestsOverride: reqs,
+		})
+	}
+
+	res, err := minimize.Minimize(ctx, art, minimize.Options{
+		MaxAttempts:   *maxAttempts,
+		MaxDuration:   *maxDuration,
+		ConfirmRuns:   *confirmRuns,
+		ImageOverride: *imageFlag,
+		RequireDigest: *requireDigest,
+	}, runFn)
+	if res != nil && res.Minimized != nil {
+		if wErr := replay.WriteYAML(cleanedOut, res.Minimized); wErr != nil {
+			fmt.Fprintf(stderr, "write minimized replay failed: %v\n", wErr)
+			return domain.ExitInfraError
+		}
+	}
+	if res != nil {
+		if fmtLower == "json" {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			if encErr := enc.Encode(res); encErr != nil {
+				fmt.Fprintf(stderr, "failed encoding minimize JSON: %v\n", encErr)
+				return domain.ExitInfraError
+			}
+			if res.Minimized != nil {
+				fmt.Fprintf(stderr, "wrote minimized replay to %s\n", cleanedOut)
+			}
+		} else {
+			minimize.FormatMinimizeTerminal(stdout, res)
+			if res.Minimized != nil {
+				fmt.Fprintf(stdout, "Wrote minimized replay: %s\n", cleanedOut)
+			}
+		}
+	}
+	if ctx.Err() != nil {
+		return domain.ExitCancelled
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "minimize failed: %v\n", err)
+		return domain.ExitInvalidInput
+	}
+	switch res.Status {
+	case "minimized", "already_minimal":
+		return domain.ExitPass
+	default:
+		return domain.ExitInconclusive
+	}
+}
+
 func cmdSnapshot(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("snapshot", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -327,7 +550,7 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 		checks = append(checks, probeCommand("wsl", false, "wsl", "--status"))
 	}
 
-	fmt.Fprintln(stdout, "Faultline Doctor (Phase 6)")
+	fmt.Fprintln(stdout, "Faultline Doctor (Phase 7)")
 	fmt.Fprintln(stdout, "--------------------------")
 	failedRequired := false
 	for _, c := range checks {

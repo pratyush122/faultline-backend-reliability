@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -40,6 +41,7 @@ type Options struct {
 	RepeatCount      int
 	KeepArtifacts    bool
 	EnableDemoMode   bool
+	RequestsOverride []replay.ReplayRequest
 }
 
 // EventRecorder collects events safely across concurrent goroutines anchored to one monotonic clock.
@@ -233,6 +235,77 @@ func buildPaymentRule(cfg *config.Config) httpproxy.FaultRule {
 	return rule
 }
 
+func buildReplayHeaders(req replay.ReplayRequest) map[string]string {
+	out := make(map[string]string, len(req.Headers)+1)
+	for k, v := range req.Headers {
+		if strings.Contains(v, telemetry.RedactedValue) {
+			continue
+		}
+		out[k] = v
+	}
+	if req.IdempotencyKey != "" && !strings.Contains(req.IdempotencyKey, telemetry.RedactedValue) && driver.HeaderValue(out, "Idempotency-Key") == "" {
+		out["Idempotency-Key"] = req.IdempotencyKey
+	}
+	return out
+}
+
+func buildDuplicateItemsFromReplay(cfg *config.Config, appBaseURL, runID string, reqs []replay.ReplayRequest) ([]driver.RequestItem, int, int, error) {
+	var bodyBytes []byte
+	if cfg.Scenario.Request.Body != nil {
+		b, err := json.Marshal(cfg.Scenario.Request.Body)
+		if err != nil {
+			return nil, 0, 0, fmt.Errorf("marshal request body: %w", err)
+		}
+		bodyBytes = b
+	}
+	items := make([]driver.RequestItem, len(reqs))
+	distinctKeys := make(map[string]struct{}, len(reqs))
+	for i, r := range reqs {
+		idx := i + 1
+		method := r.Method
+		if method == "" {
+			method = cfg.Scenario.Request.Method
+		}
+		reqPath := r.Path
+		if reqPath == "" {
+			reqPath = cfg.Scenario.Request.Path
+		}
+		if err := config.ValidateSafePath(fmt.Sprintf("requests_override[%d].path", i), reqPath); err != nil {
+			return nil, 0, 0, err
+		}
+		headers := buildReplayHeaders(r)
+		corrID := r.CorrelationID
+		if corrID == "" {
+			corrID = driver.HeaderValue(headers, "Idempotency-Key")
+		}
+		if corrID == "" {
+			corrID = fmt.Sprintf("%s-req-%d", runID, idx)
+		}
+		key := driver.HeaderValue(headers, "Idempotency-Key")
+		if key == "" {
+			key = corrID
+		}
+		distinctKeys[key] = struct{}{}
+		items[i] = driver.RequestItem{
+			Index:         idx,
+			CorrelationID: corrID,
+			Method:        method,
+			URL:           appBaseURL + reqPath,
+			Path:          reqPath,
+			Headers:       headers,
+			Body:          bodyBytes,
+		}
+	}
+	workers := 1
+	if cfg.Scenario.Concurrency != nil && cfg.Scenario.Concurrency.Workers > 0 {
+		workers = cfg.Scenario.Concurrency.Workers
+	}
+	if workers > len(items) {
+		workers = len(items)
+	}
+	return items, len(distinctKeys), workers, nil
+}
+
 func buildDuplicateItems(cfg *config.Config, appBaseURL, runID string) ([]driver.RequestItem, int, error) {
 	var bodyBytes []byte
 	if cfg.Scenario.Request.Body != nil {
@@ -275,6 +348,9 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 	}
 	if opts.RepeatCount > 1 && cfg.Scenario.Recovery != nil && cfg.Scenario.Recovery.RetrySameRequest {
 		return nil, errors.New("--repeat > 1 cannot be combined with recovery.retry_same_request")
+	}
+	if opts.RequestsOverride != nil && len(opts.RequestsOverride) == 0 {
+		return nil, errors.New("requests override slice must not be empty")
 	}
 
 	runID, err := sandbox.NewRunID()
@@ -415,7 +491,9 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 
 	retryMode := cfg.Scenario.Recovery != nil && cfg.Scenario.Recovery.RetrySameRequest && cfg.Scenario.Recovery.MaxRetries > 0 && repeat == 1
 	totalRequests := repeat
-	if retryMode {
+	if len(opts.RequestsOverride) > 0 {
+		totalRequests = len(opts.RequestsOverride)
+	} else if retryMode {
 		totalRequests = 1 + cfg.Scenario.Recovery.MaxRetries
 	}
 
@@ -474,7 +552,17 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 	var succeededCount int
 	expectedCheckouts := repeat
 	if cfg.Scenario.Type == "duplicate" {
-		items, distinctCount, err := buildDuplicateItems(cfg, mgr.AppBaseURL, runID)
+		var (
+			items         []driver.RequestItem
+			distinctCount int
+			workers       = cfg.Scenario.Concurrency.Workers
+			err           error
+		)
+		if len(opts.RequestsOverride) > 0 {
+			items, distinctCount, workers, err = buildDuplicateItemsFromReplay(cfg, mgr.AppBaseURL, runID, opts.RequestsOverride)
+		} else {
+			items, distinctCount, err = buildDuplicateItems(cfg, mgr.AppBaseURL, runID)
+		}
 		if err != nil {
 			_ = stopCrashWatcher()
 			collectAndCleanup()
@@ -482,7 +570,7 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 		}
 		expectedCheckouts = distinctCount
 		dRes := driver.RunConcurrent(runCtx, driver.Options{
-			Workers:    cfg.Scenario.Concurrency.Workers,
+			Workers:    workers,
 			UseBarrier: cfg.Scenario.Concurrency.UseBarrier,
 			Timeout:    15 * time.Second,
 			OnEvent: func(comp, evType, corrID string, payload any) {
@@ -498,19 +586,46 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 		}
 		var stickyHeaders map[string]string
 		for i := 1; i <= totalRequests; i++ {
+			method := cfg.Scenario.Request.Method
+			reqPath := cfg.Scenario.Request.Path
 			var headers map[string]string
-			if retryMode && i > 1 && stickyHeaders != nil {
-				headers = stickyHeaders
-			} else {
-				headers = RenderHeaders(cfg.Scenario.Request.Headers, runID, i)
-				if retryMode && i == 1 {
-					stickyHeaders = headers
+			var idemKey, corrID string
+			if len(opts.RequestsOverride) > 0 {
+				ov := opts.RequestsOverride[i-1]
+				if ov.Method != "" {
+					method = ov.Method
 				}
-			}
-			idemKey := driver.HeaderValue(headers, "Idempotency-Key")
-			corrID := idemKey
-			if corrID == "" {
-				corrID = fmt.Sprintf("%s-req-%d", runID, i)
+				if ov.Path != "" {
+					if err := config.ValidateSafePath(fmt.Sprintf("requests_override[%d].path", i-1), ov.Path); err != nil {
+						_ = stopCrashWatcher()
+						collectAndCleanup()
+						return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, err)
+					}
+					reqPath = ov.Path
+				}
+				headers = buildReplayHeaders(ov)
+				idemKey = driver.HeaderValue(headers, "Idempotency-Key")
+				corrID = ov.CorrelationID
+				if corrID == "" {
+					corrID = idemKey
+				}
+				if corrID == "" {
+					corrID = fmt.Sprintf("%s-req-%d", runID, i)
+				}
+			} else {
+				if retryMode && i > 1 && stickyHeaders != nil {
+					headers = stickyHeaders
+				} else {
+					headers = RenderHeaders(cfg.Scenario.Request.Headers, runID, i)
+					if retryMode && i == 1 {
+						stickyHeaders = headers
+					}
+				}
+				idemKey = driver.HeaderValue(headers, "Idempotency-Key")
+				corrID = idemKey
+				if corrID == "" {
+					corrID = fmt.Sprintf("%s-req-%d", runID, i)
+				}
 			}
 
 			var bodyReader io.Reader
@@ -524,8 +639,8 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 				bodyReader = bytes.NewReader(b)
 			}
 
-			reqURL := mgr.AppBaseURL + cfg.Scenario.Request.Path
-			req, err := http.NewRequestWithContext(runCtx, cfg.Scenario.Request.Method, reqURL, bodyReader)
+			reqURL := mgr.AppBaseURL + reqPath
+			req, err := http.NewRequestWithContext(runCtx, method, reqURL, bodyReader)
 			if err != nil {
 				_ = stopCrashWatcher()
 				collectAndCleanup()
@@ -538,7 +653,7 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 				req.Header.Set(k, v)
 			}
 
-			safePath := telemetry.SanitizePath(cfg.Scenario.Request.Path)
+			safePath := telemetry.SanitizePath(reqPath)
 			rec.Record("driver", "request_sent", corrID, map[string]any{"index": i, "method": req.Method, "path": safePath})
 			reqStart := time.Now()
 			resp, reqErr := httpClient.Do(req)
@@ -600,7 +715,7 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 				}
 			}
 
-			if retryMode && reqErr == nil && rr.StatusCode < 500 && rr.StatusCode != http.StatusTooManyRequests {
+			if len(opts.RequestsOverride) == 0 && retryMode && reqErr == nil && rr.StatusCode < 500 && rr.StatusCode != http.StatusTooManyRequests {
 				break
 			}
 		}
