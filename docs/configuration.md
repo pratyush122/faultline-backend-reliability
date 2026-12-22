@@ -25,6 +25,8 @@ All v1 configurations are validated against [`configs/schemas/faultline-v1.schem
 - [`configs/examples/crash-after-payment.yaml`](../configs/examples/crash-after-payment.yaml)
 - [`configs/examples/duplicate-checkout.yaml`](../configs/examples/duplicate-checkout.yaml)
 - [`configs/examples/concurrent-last-item.yaml`](../configs/examples/concurrent-last-item.yaml)
+- [`configs/examples/commit-ack-dropped.yaml`](../configs/examples/commit-ack-dropped.yaml)
+- [`configs/examples/before-commit-dropped.yaml`](../configs/examples/before-commit-dropped.yaml)
 
 Validate any file with:
 

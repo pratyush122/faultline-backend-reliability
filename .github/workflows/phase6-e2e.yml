@@ -1,0 +1,199 @@
+name: Phase 6 PostgreSQL Proxy E2E
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "go.mod"
+      - "go.sum"
+      - "cmd/faultline/**"
+      - "cmd/pgproxy/**"
+      - "cmd/netrelay/**"
+      - "internal/config/**"
+      - "internal/domain/**"
+      - "internal/faults/**"
+      - "internal/invariants/**"
+      - "internal/proxy/postgres/**"
+      - "internal/replay/**"
+      - "internal/reports/**"
+      - "internal/runner/**"
+      - "internal/sandbox/**"
+      - "internal/telemetry/**"
+      - "configs/schemas/**"
+      - "configs/examples/commit-ack-dropped.yaml"
+      - "configs/examples/before-commit-dropped.yaml"
+      - "demo/**"
+      - "tests/protocol/**"
+      - ".github/workflows/phase6-e2e.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "go.mod"
+      - "go.sum"
+      - "cmd/faultline/**"
+      - "cmd/pgproxy/**"
+      - "cmd/netrelay/**"
+      - "internal/config/**"
+      - "internal/domain/**"
+      - "internal/faults/**"
+      - "internal/invariants/**"
+      - "internal/proxy/postgres/**"
+      - "internal/replay/**"
+      - "internal/reports/**"
+      - "internal/runner/**"
+      - "internal/sandbox/**"
+      - "internal/telemetry/**"
+      - "configs/schemas/**"
+      - "configs/examples/commit-ack-dropped.yaml"
+      - "configs/examples/before-commit-dropped.yaml"
+      - "demo/**"
+      - "tests/protocol/**"
+      - ".github/workflows/phase6-e2e.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phase6-e2e-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  postgres-proxy-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Build CLI, pgproxy, and sandbox images
+        run: |
+          go build -o bin/faultline ./cmd/faultline
+          go build -o bin/pgproxy ./cmd/pgproxy
+          docker build -t faultline/payment-provider:local ./demo/payment-provider
+          docker build -t faultline/checkout:correct ./demo/checkout
+          printf 'FROM faultline/checkout:correct\nENV CHECKOUT_VARIANT=buggy-commit\n' | docker build -t faultline/checkout:buggy-commit -
+          docker build -f cmd/netrelay/Dockerfile -t faultline/netrelay:local .
+          docker build -f cmd/pgproxy/Dockerfile -t faultline/pgproxy:local .
+
+      - name: Test psycopg v3 + asyncpg Protocol 3.2 compatibility against PG 18
+        run: |
+          python -m pip install --upgrade "psycopg[binary]" asyncpg
+          docker run -d --name pg18-compat -p 127.0.0.1:15432:5432 \
+            -e POSTGRES_USER=compat \
+            -e POSTGRES_PASSWORD=super_pw_check \
+            -e POSTGRES_DB=compat_db \
+            postgres:18-alpine
+          for i in $(seq 1 40); do
+            docker exec pg18-compat pg_isready -U compat -d compat_db && break
+            sleep 0.5
+          done
+          FAULTLINE_CONTROL_TOKEN=compat-tok-1 ./bin/pgproxy \
+            -listen 127.0.0.1:15433 -control 127.0.0.1:19102 \
+            -upstream 127.0.0.1:15432 -run-id compat-transparent &
+          PGP1=$!
+          FAULTLINE_CONTROL_TOKEN=compat-tok-2 ./bin/pgproxy \
+            -listen 127.0.0.1:15434 -control 127.0.0.1:19103 \
+            -upstream 127.0.0.1:15432 -run-id compat-c06 \
+            -rules '[{"id":"apg-c06","event":"after_commit_before_ack","action":"close_connection","occurrence":1}]' &
+          PGP2=$!
+          trap 'kill $PGP1 $PGP2 2>/dev/null || true; docker rm -f pg18-compat 2>/dev/null || true' EXIT
+          for i in $(seq 1 20); do
+            curl -sf -H "Authorization: Bearer compat-tok-1" http://127.0.0.1:19102/health >/dev/null && \
+            curl -sf -H "Authorization: Bearer compat-tok-2" http://127.0.0.1:19103/health >/dev/null && break
+            sleep 0.25
+          done
+          DIRECT_PG_DSN="postgresql://compat:super_pw_check@127.0.0.1:15432/compat_db" \
+          PROXY_PG_DSN="postgresql://compat:super_pw_check@127.0.0.1:15433/compat_db" \
+          PROXY_CTRL_URL="http://127.0.0.1:19102" \
+          PROXY_CTRL_TOKEN="compat-tok-1" \
+          C06_PROXY_DSN="postgresql://compat:super_pw_check@127.0.0.1:15434/compat_db" \
+          python tests/protocol/test_pgproxy_compat.py
+
+      - name: Test C06 commit ack dropped + kill_application on correct (expect exit 0)
+        run: |
+          ./bin/faultline run --out artifacts/c06-kill-correct configs/examples/commit-ack-dropped.yaml
+          jq -e '.verdict == "PASS" and (.invariants | length == 4) and all(.invariants[]; .verdict == "PASS")' artifacts/c06-kill-correct/report.json
+          jq -e 'any(.events[]; .type == "postgres_proxy_armed")' artifacts/c06-kill-correct/report.json
+          jq -e 'any(.events[]; .component == "postgres_proxy" and .type == "fault_triggered" and .payload.boundary == "after_commit_before_ack")' artifacts/c06-kill-correct/report.json
+          jq -e 'any(.events[]; .component == "fault-engine" and .type == "app_recovered")' artifacts/c06-kill-correct/report.json
+
+      - name: Test C06 commit ack dropped + kill_application on buggy-commit (expect exit 1)
+        run: |
+          set +e
+          ./bin/faultline run --out artifacts/c06-kill-buggy --image faultline/checkout:buggy-commit configs/examples/commit-ack-dropped.yaml
+          CODE=$?
+          set -e
+          echo "buggy-commit C06 kill exit code: $CODE"
+          test "$CODE" -eq 1
+          jq -e '.verdict == "FAIL"' artifacts/c06-kill-buggy/report.json
+          jq -e '.invariants[] | select(.name == "one_charge_per_checkout") | .verdict == "FAIL"' artifacts/c06-kill-buggy/report.json
+          jq -e '.invariants[] | select(.name == "payment_order_reconciled") | .verdict == "FAIL"' artifacts/c06-kill-buggy/report.json
+          jq -e 'any(.events[]; .component == "postgres_proxy" and .type == "fault_triggered" and .payload.boundary == "after_commit_before_ack")' artifacts/c06-kill-buggy/report.json
+
+      - name: Test C06 close_connection on buggy-commit (exit 1) and correct occurrence 3 (exit 0)
+        run: |
+          sed 's/action: kill_application/action: close_connection/; s/restart_application: true/restart_application: false/' configs/examples/commit-ack-dropped.yaml > /tmp/c06-close-buggy.yaml
+          ./bin/faultline validate /tmp/c06-close-buggy.yaml
+          set +e
+          ./bin/faultline run --out artifacts/c06-close-buggy --image faultline/checkout:buggy-commit /tmp/c06-close-buggy.yaml
+          BCODE=$?
+          set -e
+          echo "buggy-commit C06 close exit code: $BCODE"
+          test "$BCODE" -eq 1
+          jq -e '.verdict == "FAIL"' artifacts/c06-close-buggy/report.json
+
+          sed 's/occurrence: 1/occurrence: 3/' /tmp/c06-close-buggy.yaml > /tmp/c06-close-correct.yaml
+          ./bin/faultline run --out artifacts/c06-close-correct /tmp/c06-close-correct.yaml
+          jq -e '.verdict == "PASS" and all(.invariants[]; .verdict == "PASS")' artifacts/c06-close-correct/report.json
+          jq -e 'any(.events[]; .component == "postgres_proxy" and .type == "fault_triggered" and .payload.occurrence == 3)' artifacts/c06-close-correct/report.json
+
+      - name: Test C05 before_commit rolls back uncommitted transaction (expect exit 0, 0 orders)
+        run: |
+          ./bin/faultline run --out artifacts/c05-rollback configs/examples/before-commit-dropped.yaml
+          jq -e '.verdict == "PASS" and all(.invariants[]; .verdict == "PASS")' artifacts/c05-rollback/report.json
+          jq -e '.invariants[] | select(.name == "one_order_per_checkout") | .evidence.total_orders == 0' artifacts/c05-rollback/report.json
+          jq -e 'any(.events[]; .component == "postgres_proxy" and .type == "fault_triggered" and .payload.boundary == "before_commit")' artifacts/c05-rollback/report.json
+
+      - name: Verify pgproxy control port :19002 is unreachable from target app network
+        run: |
+          docker network create --internal test-pg-iso
+          docker network create test-pg-mgmt
+          docker run -d --name test-pgproxy --network test-pg-iso --network-alias postgres-proxy \
+            -e FAULTLINE_CONTROL_TOKEN=tok-check \
+            faultline/pgproxy:local -listen :5432 -control :19002 -control-bind-mgmt -upstream 127.0.0.1:5432
+          docker network connect test-pg-mgmt test-pgproxy
+          trap 'docker rm -f test-pgproxy 2>/dev/null || true; docker network rm test-pg-iso test-pg-mgmt 2>/dev/null || true' EXIT
+          sleep 1
+          if docker run --rm --network test-pg-iso python:3.12-slim python -c "import urllib.request; urllib.request.urlopen('http://postgres-proxy:19002/events', timeout=2)"; then
+            echo "ERROR: target app reached pgproxy control port 19002!"
+            exit 1
+          fi
+
+      - name: Verify zero leaked Faultline-managed Docker resources
+        if: always()
+        run: |
+          test -z "$(docker ps -aq --filter label=faultline.managed=true)"
+          test -z "$(docker network ls -q --filter label=faultline.managed=true)"
+          ./bin/faultline cleanup
+
+      - name: Upload Phase 6 artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: phase6-reports
+          path: artifacts/
+          retention-days: 14

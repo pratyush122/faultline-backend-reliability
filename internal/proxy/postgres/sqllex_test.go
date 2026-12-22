@@ -1,0 +1,50 @@
+package postgres
+
+import (
+	"reflect"
+	"testing"
+)
+
+func TestClassifySQLStatements(t *testing.T) {
+	cases := []struct {
+		name string
+		sql  string
+		want []StmtKind
+	}{
+		{"empty", "   \n\t  ", nil},
+		{"comments only", "-- BEGIN; COMMIT;\n/* nested /* COMMIT */ still comment */", nil},
+		{"simple begin", "BEGIN", []StmtKind{StmtBegin}},
+		{"start transaction", "start /* inline */ transaction isolation level serializable;", []StmtKind{StmtBegin}},
+		{"commit and chain", "COMMIT AND CHAIN;", []StmtKind{StmtCommit}},
+		{"end tx", "END;", []StmtKind{StmtCommit}},
+		{"rollback tx", "ROLLBACK;", []StmtKind{StmtRollback}},
+		{"rollback to savepoint is not tx rollback", "ROLLBACK TO SAVEPOINT sp1;", []StmtKind{StmtOther}},
+		{"rollback to shorthand", "rollback to sp_a;", []StmtKind{StmtOther}},
+		{"multi statement batch", "BEGIN; INSERT INTO orders VALUES (1); UPDATE inventory SET stock = 9; COMMIT;", []StmtKind{StmtBegin, StmtWrite, StmtWrite, StmtCommit}},
+		{"string literal containing commit", "SELECT 'BEGIN; COMMIT; ROLLBACK';", []StmtKind{StmtRead}},
+		{"escaped quote string", "SELECT 'it''s; COMMIT; still string';", []StmtKind{StmtRead}},
+		{"E-string backslash escape", `SELECT E'foo\'; COMMIT; bar';`, []StmtKind{StmtRead}},
+		{"double quoted identifier", `SELECT "COMMIT" FROM "BEGIN";`, []StmtKind{StmtRead}},
+		{"dollar quoted string", "SELECT $$BEGIN; INSERT INTO x VALUES (1); COMMIT;$$;", []StmtKind{StmtRead}},
+		{"tagged dollar quote", "SELECT $tag$COMMIT; $$nested$$; ROLLBACK;$tag$;", []StmtKind{StmtRead}},
+		{"nested block comment with commit", "/* outer /* COMMIT */ still outer */ SELECT 1;", []StmtKind{StmtRead}},
+		{"line comment before commit", "-- skip this SELECT\nCOMMIT", []StmtKind{StmtCommit}},
+		{"insert with string commit", "INSERT INTO logs(msg) VALUES ('COMMIT');", []StmtKind{StmtWrite}},
+		{"unterminated comment fails safely to non-commit", "/* COMMIT", nil},
+		{"savepoint", "SAVEPOINT sp1;", []StmtKind{StmtOther}},
+		{"release savepoint", "RELEASE SAVEPOINT sp1;", []StmtKind{StmtOther}},
+		{"delete write", "DELETE FROM orders WHERE id = $1", []StmtKind{StmtWrite}},
+		{"merge write", "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE", []StmtKind{StmtWrite}},
+		{"prepare transaction is other", "PREPARE TRANSACTION 'tx1'", []StmtKind{StmtOther}},
+		{"commit prepared is commit", "COMMIT PREPARED 'tx1'", []StmtKind{StmtCommit}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ClassifySQL(tc.sql)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("ClassifySQL(%q) = %v, want %v", tc.sql, got, tc.want)
+			}
+		})
+	}
+}

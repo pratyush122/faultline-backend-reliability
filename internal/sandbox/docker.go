@@ -23,6 +23,7 @@ import (
 	"github.com/pratyush122/faultline-backend-reliability/internal/config"
 	"github.com/pratyush122/faultline-backend-reliability/internal/domain"
 	httpproxy "github.com/pratyush122/faultline-backend-reliability/internal/proxy/http"
+	pgproxy "github.com/pratyush122/faultline-backend-reliability/internal/proxy/postgres"
 )
 
 const (
@@ -30,8 +31,9 @@ const (
 	LabelRunID   = "faultline.run_id"
 	LabelRole    = "faultline.role"
 
-	RelayImageDefault = "faultline/netrelay:local"
-	ProxyImageDefault = "faultline/httpproxy:local"
+	RelayImageDefault   = "faultline/netrelay:local"
+	ProxyImageDefault   = "faultline/httpproxy:local"
+	PGProxyImageDefault = "faultline/pgproxy:local"
 
 	pgAdminUser    = "faultline"
 	pgAdminPass    = "faultline_local_dev_only"
@@ -102,19 +104,22 @@ type Manager struct {
 	mgmtNetID       string
 	mgmtNetName     string
 
-	pgContainerID           string
-	paymentContainerID      string
-	paymentProxyContainerID string
-	appContainerID          string
-	relayContainerID        string
+	pgContainerID            string
+	paymentContainerID       string
+	paymentProxyContainerID  string
+	postgresProxyContainerID string
+	appContainerID           string
+	relayContainerID         string
 
-	AppBaseURL             string
-	PaymentBaseURL         string
-	PaymentProxyControlURL string
-	paymentProxyToken      string
-	CheckoutROURL          string
-	PaymentROURL           string
-	PostgresHostURL        string
+	AppBaseURL              string
+	PaymentBaseURL          string
+	PaymentProxyControlURL  string
+	paymentProxyToken       string
+	PostgresProxyControlURL string
+	postgresProxyToken      string
+	CheckoutROURL           string
+	PaymentROURL            string
+	PostgresHostURL         string
 
 	appPort       int
 	readinessPath string
@@ -125,8 +130,10 @@ type Manager struct {
 type StartOptions struct {
 	RelayImage     string
 	ProxyImage     string
+	PGProxyImage   string
 	Seed           int64
 	PaymentRules   []httpproxy.FaultRule
+	PostgresRules  []pgproxy.FaultRule
 	EnableDemoMode bool
 }
 
@@ -159,6 +166,10 @@ func (m *Manager) Start(ctx context.Context, cfg *config.Config, opts StartOptio
 	proxyImage := opts.ProxyImage
 	if proxyImage == "" {
 		proxyImage = ProxyImageDefault
+	}
+	pgProxyImage := opts.PGProxyImage
+	if pgProxyImage == "" {
+		pgProxyImage = PGProxyImageDefault
 	}
 	m.appPort = cfg.Project.Application.Port
 	m.readinessPath = cfg.Project.Application.ReadinessPath
@@ -209,9 +220,28 @@ func (m *Manager) Start(ctx context.Context, cfg *config.Config, opts StartOptio
 		return err
 	}
 
-	// 4. Optional fake payment provider with independent ledger DB (and optional HTTP fault proxy).
+	// 4. Optional PostgreSQL wire proxy (intercepts target app only; invariant checker stays direct on postgres:5432).
+	appDBHost := "postgres:5432"
+	if len(opts.PostgresRules) > 0 {
+		token, err := newRandomToken()
+		if err != nil {
+			return fmt.Errorf("generate pgproxy control token: %w", err)
+		}
+		m.postgresProxyToken = token
+		ctrlPort, err := m.startPGProxy(ctx, pgProxyImage, "postgres-proxy", "postgres_proxy", "postgres:5432", opts.Seed, token, opts.PostgresRules)
+		if err != nil {
+			return err
+		}
+		m.PostgresProxyControlURL = fmt.Sprintf("http://127.0.0.1:%s", ctrlPort)
+		if err := waitHTTPReady(ctx, m.PostgresProxyControlURL+"/health", m.postgresProxyToken, m.startupLimit); err != nil {
+			return fmt.Errorf("postgres-proxy readiness: %w", err)
+		}
+		appDBHost = "postgres-proxy:5432"
+	}
+
+	// 5. Optional fake payment provider with independent ledger DB (and optional HTTP fault proxy).
 	appEnv := []string{
-		fmt.Sprintf("%s=postgresql://%s:%s@postgres:5432/checkout_db", cfg.Dependencies.Database.EnvVar, pgCheckoutUser, pgCheckoutPass),
+		fmt.Sprintf("%s=postgresql://%s:%s@%s/checkout_db", cfg.Dependencies.Database.EnvVar, pgCheckoutUser, pgCheckoutPass, appDBHost),
 	}
 	if opts.EnableDemoMode {
 		appEnv = append(appEnv, "FAULTLINE_DEMO_MODE=true")
@@ -464,9 +494,85 @@ func (m *Manager) startHTTPProxy(ctx context.Context, ref, alias, component, ups
 	return m.hostPort(ctx, resp.ID, ctrlPort)
 }
 
-// PaymentProxyToken returns the per-run bearer token protecting the proxy control port.
+// PaymentProxyToken returns the per-run bearer token protecting the payment proxy control port.
 func (m *Manager) PaymentProxyToken() string {
 	return m.paymentProxyToken
+}
+
+// PostgresProxyToken returns the per-run bearer token protecting the postgres proxy control port.
+func (m *Manager) PostgresProxyToken() string {
+	return m.postgresProxyToken
+}
+
+func (m *Manager) startPGProxy(ctx context.Context, ref, alias, component, upstream string, seed int64, controlToken string, rules []pgproxy.FaultRule) (string, error) {
+	if err := m.ensureImage(ctx, ref); err != nil {
+		return "", err
+	}
+	rulesBytes, err := json.Marshal(rules)
+	if err != nil {
+		return "", fmt.Errorf("marshal pgproxy rules: %w", err)
+	}
+	ctrlPort := nat.Port("19002/tcp")
+	hc := BuildHardenedHostConfig(0.5, 128<<20, 128, true, nat.PortMap{
+		ctrlPort: {{HostIP: "127.0.0.1", HostPort: ""}},
+	})
+	resp, err := m.cli.ContainerCreate(ctx, &container.Config{
+		Image: ref,
+		Env:   []string{"FAULTLINE_CONTROL_TOKEN=" + controlToken},
+		Cmd: []string{
+			"-listen", ":5432",
+			"-control", ":19002",
+			"-control-bind-mgmt",
+			"-start-disarmed",
+			"-upstream", upstream,
+			"-component", component,
+			"-run-id", m.runID,
+			"-seed", fmt.Sprintf("%d", seed),
+			"-rules", string(rulesBytes),
+		},
+		ExposedPorts: nat.PortSet{ctrlPort: {}},
+		Labels:       ResourceLabels(m.runID, component),
+	}, hc, &network.NetworkingConfig{
+		EndpointsConfig: map[string]*network.EndpointSettings{
+			m.internalNetName: {NetworkID: m.internalNetID, Aliases: []string{alias}},
+		},
+	}, nil, "faultline-"+m.runID+"-"+alias)
+	if err != nil {
+		return "", fmt.Errorf("create %s container: %w", alias, err)
+	}
+	m.postgresProxyContainerID = resp.ID
+
+	if err := m.cli.NetworkConnect(ctx, m.mgmtNetID, resp.ID, &network.EndpointSettings{}); err != nil {
+		return "", fmt.Errorf("connect %s to mgmt network: %w", alias, err)
+	}
+	if err := m.cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
+		return "", fmt.Errorf("start %s container: %w", alias, err)
+	}
+	return m.hostPort(ctx, resp.ID, ctrlPort)
+}
+
+// ArmPostgresProxy enables fault matching on the PostgreSQL proxy strictly after app startup/readiness.
+func (m *Manager) ArmPostgresProxy(ctx context.Context) error {
+	if m.PostgresProxyControlURL == "" {
+		return nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, m.PostgresProxyControlURL+"/arm", nil)
+	if err != nil {
+		return err
+	}
+	if m.postgresProxyToken != "" {
+		req.Header.Set("Authorization", "Bearer "+m.postgresProxyToken)
+	}
+	hc := &http.Client{Timeout: 5 * time.Second}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return fmt.Errorf("arm postgres proxy: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("arm postgres proxy: status %d", resp.StatusCode)
+	}
+	return nil
 }
 
 // AppImageDigest returns the immutable repo digest (or image ID) of the running target image.
@@ -483,15 +589,24 @@ func (m *Manager) AppImageDigest(ctx context.Context, imageRef string) string {
 
 // FetchPaymentProxyEvents retrieves redacted monotonic events from the payment proxy control port.
 func (m *Manager) FetchPaymentProxyEvents(ctx context.Context) ([]domain.Event, error) {
-	if m.PaymentProxyControlURL == "" {
+	return fetchProxyEvents(ctx, m.PaymentProxyControlURL, m.paymentProxyToken)
+}
+
+// FetchPostgresProxyEvents retrieves redacted monotonic events from the postgres proxy control port.
+func (m *Manager) FetchPostgresProxyEvents(ctx context.Context) ([]domain.Event, error) {
+	return fetchProxyEvents(ctx, m.PostgresProxyControlURL, m.postgresProxyToken)
+}
+
+func fetchProxyEvents(ctx context.Context, baseURL, token string) ([]domain.Event, error) {
+	if baseURL == "" {
 		return nil, nil
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.PaymentProxyControlURL+"/events", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/events", nil)
 	if err != nil {
 		return nil, err
 	}
-	if m.paymentProxyToken != "" {
-		req.Header.Set("Authorization", "Bearer "+m.paymentProxyToken)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	hc := &http.Client{Timeout: 5 * time.Second}
 	resp, err := hc.Do(req)
@@ -625,6 +740,7 @@ func (m *Manager) InspectContainers(ctx context.Context) []domain.ContainerState
 		role string
 	}{
 		{m.pgContainerID, "postgres"},
+		{m.postgresProxyContainerID, "postgres-proxy"},
 		{m.paymentContainerID, "payment-provider"},
 		{m.paymentProxyContainerID, "payment-proxy"},
 		{m.appContainerID, "app"},

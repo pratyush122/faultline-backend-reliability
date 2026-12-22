@@ -18,6 +18,8 @@ validate-examples:
 	go run ./cmd/faultline validate configs/examples/crash-after-payment.yaml
 	go run ./cmd/faultline validate configs/examples/duplicate-checkout.yaml
 	go run ./cmd/faultline validate configs/examples/concurrent-last-item.yaml
+	go run ./cmd/faultline validate configs/examples/commit-ack-dropped.yaml
+	go run ./cmd/faultline validate configs/examples/before-commit-dropped.yaml
 
 doctor:
 	go run ./cmd/faultline doctor

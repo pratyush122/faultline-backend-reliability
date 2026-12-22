@@ -13,6 +13,8 @@ func TestExampleConfigsValid(t *testing.T) {
 		filepath.Join("..", "..", "configs", "examples", "crash-after-payment.yaml"),
 		filepath.Join("..", "..", "configs", "examples", "duplicate-checkout.yaml"),
 		filepath.Join("..", "..", "configs", "examples", "concurrent-last-item.yaml"),
+		filepath.Join("..", "..", "configs", "examples", "commit-ack-dropped.yaml"),
+		filepath.Join("..", "..", "configs", "examples", "before-commit-dropped.yaml"),
 	}
 	for _, p := range examples {
 		cfg, err := LoadFile(p)

@@ -23,7 +23,7 @@ import (
 	"github.com/pratyush122/faultline-backend-reliability/internal/sandbox"
 )
 
-const Version = "0.5.0-phase5"
+const Version = "0.6.0-phase6"
 
 const defaultConfigTemplate = `version: "1"
 project:
@@ -162,6 +162,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	imageFlag := fs.String("image", "", "Override target application image")
 	relayImage := fs.String("relay-image", sandbox.RelayImageDefault, "Image for isolated loopback netrelay")
 	proxyImage := fs.String("proxy-image", sandbox.ProxyImageDefault, "Image for HTTP/payment fault proxy")
+	pgProxyImage := fs.String("pgproxy-image", sandbox.PGProxyImageDefault, "Image for PostgreSQL 18 wire fault proxy")
 	repeat := fs.Int("repeat", 1, "Number of sequential requests to send")
 	demoMode := fs.Bool("demo-mode", false, "Explicitly pass FAULTLINE_DEMO_MODE=true to the target app container")
 	if err := fs.Parse(args); err != nil {
@@ -193,6 +194,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		ImageOverride:    *imageFlag,
 		RelayImage:       *relayImage,
 		ProxyImage:       *proxyImage,
+		PGProxyImage:     *pgProxyImage,
 		RepeatCount:      *repeat,
 		KeepArtifacts:    true,
 		EnableDemoMode:   *demoMode,
@@ -325,7 +327,7 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 		checks = append(checks, probeCommand("wsl", false, "wsl", "--status"))
 	}
 
-	fmt.Fprintln(stdout, "Faultline Doctor (Phase 5)")
+	fmt.Fprintln(stdout, "Faultline Doctor (Phase 6)")
 	fmt.Fprintln(stdout, "--------------------------")
 	failedRequired := false
 	for _, c := range checks {

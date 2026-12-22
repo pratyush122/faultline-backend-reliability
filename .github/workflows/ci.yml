@@ -46,4 +46,6 @@ jobs:
           ./bin/faultline validate configs/examples/crash-after-payment.yaml
           ./bin/faultline validate configs/examples/duplicate-checkout.yaml
           ./bin/faultline validate configs/examples/concurrent-last-item.yaml
+          ./bin/faultline validate configs/examples/commit-ack-dropped.yaml
+          ./bin/faultline validate configs/examples/before-commit-dropped.yaml
           ./bin/faultline doctor

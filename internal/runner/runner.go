@@ -19,6 +19,7 @@ import (
 	"github.com/pratyush122/faultline-backend-reliability/internal/faults"
 	"github.com/pratyush122/faultline-backend-reliability/internal/invariants"
 	httpproxy "github.com/pratyush122/faultline-backend-reliability/internal/proxy/http"
+	pgproxy "github.com/pratyush122/faultline-backend-reliability/internal/proxy/postgres"
 	"github.com/pratyush122/faultline-backend-reliability/internal/replay"
 	"github.com/pratyush122/faultline-backend-reliability/internal/reports"
 	"github.com/pratyush122/faultline-backend-reliability/internal/sandbox"
@@ -35,6 +36,7 @@ type Options struct {
 	ImageOverride    string
 	RelayImage       string
 	ProxyImage       string
+	PGProxyImage     string
 	RepeatCount      int
 	KeepArtifacts    bool
 	EnableDemoMode   bool
@@ -165,15 +167,41 @@ func ValidateExecutionSupport(cfg *config.Config) error {
 		return fmt.Errorf("scenario.type %q is not yet supported by this runner build", cfg.Scenario.Type)
 	}
 	if f := cfg.Scenario.Fault; f != nil {
-		if f.Component != "payment_proxy" {
+		switch f.Component {
+		case "payment_proxy":
+			rule := buildPaymentRule(cfg)
+			if err := rule.Validate(); err != nil {
+				return fmt.Errorf("fault rule unsupported or invalid for payment_proxy: %w", err)
+			}
+		case "postgres_proxy":
+			rule := buildPostgresRule(cfg)
+			if err := rule.Validate(); err != nil {
+				return fmt.Errorf("fault rule unsupported or invalid for postgres_proxy: %w", err)
+			}
+		default:
 			return fmt.Errorf("fault.component %q is not yet supported by this runner build", f.Component)
-		}
-		rule := buildPaymentRule(cfg)
-		if err := rule.Validate(); err != nil {
-			return fmt.Errorf("fault rule unsupported or invalid for payment_proxy: %w", err)
 		}
 	}
 	return nil
+}
+
+func buildPostgresRule(cfg *config.Config) pgproxy.FaultRule {
+	f := cfg.Scenario.Fault
+	action := f.Action
+	holdTimeout := ""
+	if faults.IsLifecycleAction(action) {
+		action = "hold_for_trigger"
+		holdTimeout = "10s"
+	}
+	return pgproxy.FaultRule{
+		ID:          cfg.Scenario.Name,
+		Component:   f.Component,
+		Event:       f.Event,
+		Action:      action,
+		Occurrence:  f.Occurrence,
+		Delay:       f.Delay,
+		HoldTimeout: holdTimeout,
+	}
 }
 
 func buildPaymentRule(cfg *config.Config) httpproxy.FaultRule {
@@ -299,8 +327,14 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 	defer cli.Close()
 
 	var paymentRules []httpproxy.FaultRule
-	if cfg.Scenario.Fault != nil && cfg.Scenario.Fault.Component == "payment_proxy" {
-		paymentRules = append(paymentRules, buildPaymentRule(cfg))
+	var postgresRules []pgproxy.FaultRule
+	if cfg.Scenario.Fault != nil {
+		switch cfg.Scenario.Fault.Component {
+		case "payment_proxy":
+			paymentRules = append(paymentRules, buildPaymentRule(cfg))
+		case "postgres_proxy":
+			postgresRules = append(postgresRules, buildPostgresRule(cfg))
+		}
 	}
 
 	cleanedUp := false
@@ -323,9 +357,16 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 		defer cleanupCancel()
 		if mgr.PaymentProxyControlURL != "" {
 			if proxyEvents, pErr := mgr.FetchPaymentProxyEvents(cleanupCtx); pErr != nil {
-				rec.Record("runner", "proxy_events_fetch_failed", "", map[string]any{"error": telemetry.SafeError(pErr)})
+				rec.Record("runner", "proxy_events_fetch_failed", "", map[string]any{"component": "payment_proxy", "error": telemetry.SafeError(pErr)})
 			} else {
 				rec.Merge(proxyEvents)
+			}
+		}
+		if mgr.PostgresProxyControlURL != "" {
+			if pgEvents, pErr := mgr.FetchPostgresProxyEvents(cleanupCtx); pErr != nil {
+				rec.Record("runner", "proxy_events_fetch_failed", "", map[string]any{"component": "postgres_proxy", "error": telemetry.SafeError(pErr)})
+			} else {
+				rec.Merge(pgEvents)
 			}
 		}
 		report.Containers = mgr.InspectContainers(cleanupCtx)
@@ -334,12 +375,14 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 		}
 	}
 
-	rec.Record("runner", "sandbox_starting", "", map[string]any{"image": appImage, "network": "internal", "payment_proxy": len(paymentRules) > 0})
+	rec.Record("runner", "sandbox_starting", "", map[string]any{"image": appImage, "network": "internal", "payment_proxy": len(paymentRules) > 0, "postgres_proxy": len(postgresRules) > 0})
 	if err := mgr.Start(runCtx, cfg, sandbox.StartOptions{
 		RelayImage:     opts.RelayImage,
 		ProxyImage:     opts.ProxyImage,
+		PGProxyImage:   opts.PGProxyImage,
 		Seed:           seed,
 		PaymentRules:   paymentRules,
+		PostgresRules:  postgresRules,
 		EnableDemoMode: opts.EnableDemoMode,
 	}); err != nil {
 		rec.Record("runner", "sandbox_failed", "", map[string]any{"error": telemetry.SafeError(err)})
@@ -357,25 +400,43 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 	}
 	rec.Record("checker", "inventory_snapshotted", "", map[string]any{"products": initialInv})
 
+	// Arm PostgreSQL proxy strictly after startup migrations and readiness checks complete.
+	if mgr.PostgresProxyControlURL != "" {
+		if err := mgr.ArmPostgresProxy(runCtx); err != nil {
+			rec.Record("runner", "postgres_proxy_arm_failed", "", map[string]any{"error": telemetry.SafeError(err)})
+			collectAndCleanup()
+			return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, err)
+		}
+		rec.Record("runner", "postgres_proxy_armed", "", nil)
+	}
+
 	retryMode := cfg.Scenario.Recovery != nil && cfg.Scenario.Recovery.RetrySameRequest && cfg.Scenario.Recovery.MaxRetries > 0 && repeat == 1
 	totalRequests := repeat
 	if retryMode {
 		totalRequests = 1 + cfg.Scenario.Recovery.MaxRetries
 	}
 
-	lifecycleFault := cfg.Scenario.Fault != nil && cfg.Scenario.Fault.Component == "payment_proxy" && faults.IsLifecycleAction(cfg.Scenario.Fault.Action)
+	lifecycleFault := cfg.Scenario.Fault != nil &&
+		(cfg.Scenario.Fault.Component == "payment_proxy" || cfg.Scenario.Fault.Component == "postgres_proxy") &&
+		faults.IsLifecycleAction(cfg.Scenario.Fault.Action)
 	restartAfterCrash := cfg.Scenario.Recovery != nil && cfg.Scenario.Recovery.RestartApplication
 	var crashDone chan error
 	var crashApplied bool
 	var crashCancel context.CancelFunc
 	if lifecycleFault {
+		watchURL := mgr.PaymentProxyControlURL
+		watchToken := mgr.PaymentProxyToken()
+		if cfg.Scenario.Fault.Component == "postgres_proxy" {
+			watchURL = mgr.PostgresProxyControlURL
+			watchToken = mgr.PostgresProxyToken()
+		}
 		var watchCtx context.Context
 		watchCtx, crashCancel = context.WithCancel(runCtx)
 		crashDone = make(chan error, 1)
 		ctrl := faults.NewController(mgr)
 		faultAction := cfg.Scenario.Fault.Action
 		go func() {
-			applied, wErr := ctrl.WatchAndApply(watchCtx, mgr.PaymentProxyControlURL, mgr.PaymentProxyToken(), faultAction, restartAfterCrash, func(comp, evType, corrID string, payload any) {
+			applied, wErr := ctrl.WatchAndApply(watchCtx, watchURL, watchToken, faultAction, restartAfterCrash, func(comp, evType, corrID string, payload any) {
 				rec.Record(comp, evType, corrID, payload)
 			})
 			crashApplied = applied
@@ -493,9 +554,14 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 			}
 			report.Requests = append(report.Requests, rr)
 
-			// Wait for the crash controller once the configured occurrence attempt finishes,
+			// For postgres_proxy, DB commit occurrences happen within the first HTTP request.
+			triggerReqIdx := 1
+			if cfg.Scenario.Fault != nil && cfg.Scenario.Fault.Component == "payment_proxy" {
+				triggerReqIdx = cfg.Scenario.Fault.Occurrence
+			}
+			// Wait for the crash controller once the target attempt finishes,
 			// so the app crashes, restarts, and passes /ready before the retry request fires.
-			if lifecycleFault && i == cfg.Scenario.Fault.Occurrence && crashDone != nil {
+			if lifecycleFault && i == triggerReqIdx && crashDone != nil {
 				timer := time.NewTimer(crashWaitTimeout)
 				select {
 				case cErr := <-crashDone:

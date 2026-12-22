@@ -69,13 +69,37 @@ func TestValidateExecutionSupportRejectsUnsupported(t *testing.T) {
 	if err := ValidateExecutionSupport(deployCfg); err == nil || !strings.Contains(err.Error(), "deploy") {
 		t.Fatalf("expected rejection for deploy scenario type, got %v", err)
 	}
-	pgCfg := &config.Config{Scenario: config.Scenario{Name: "pg", Type: "crash", Fault: &config.FaultSpec{Component: "postgres_proxy", Event: "before_commit", Action: "close_connection", Occurrence: 1}}}
-	if err := ValidateExecutionSupport(pgCfg); err == nil || !strings.Contains(err.Error(), "postgres_proxy") {
-		t.Fatalf("expected rejection for postgres_proxy, got %v", err)
+	httpCfg := &config.Config{Scenario: config.Scenario{Name: "hp", Type: "crash", Fault: &config.FaultSpec{Component: "http_proxy", Event: "before_request", Action: "close_connection", Occurrence: 1}}}
+	if err := ValidateExecutionSupport(httpCfg); err == nil || !strings.Contains(err.Error(), "http_proxy") {
+		t.Fatalf("expected rejection for http_proxy, got %v", err)
+	}
+	pgBadCfg := &config.Config{Scenario: config.Scenario{Name: "pgbad", Type: "crash", Fault: &config.FaultSpec{Component: "postgres_proxy", Event: "before_request", Action: "close_connection", Occurrence: 1}}}
+	if err := ValidateExecutionSupport(pgBadCfg); err == nil {
+		t.Fatal("expected rejection for invalid postgres_proxy event")
 	}
 	_, err := Execute(context.Background(), deployCfg, Options{FaultlineVersion: "test"})
 	if err == nil {
 		t.Fatal("expected Execute to fail fast on unsupported config")
+	}
+}
+
+func TestValidateExecutionSupportAcceptsPostgresProxyExamples(t *testing.T) {
+	for _, path := range []string{
+		"../../configs/examples/commit-ack-dropped.yaml",
+		"../../configs/examples/before-commit-dropped.yaml",
+	} {
+		pgCfg, err := config.LoadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ValidateExecutionSupport(pgCfg); err != nil {
+			t.Fatalf("expected %s to be supported in Phase 6, got %v", path, err)
+		}
+	}
+	c06Cfg, _ := config.LoadFile("../../configs/examples/commit-ack-dropped.yaml")
+	rule := buildPostgresRule(c06Cfg)
+	if rule.Action != "hold_for_trigger" || rule.HoldTimeout == "" {
+		t.Fatalf("expected kill_application translated to hold_for_trigger with timeout, got %+v", rule)
 	}
 }
 
