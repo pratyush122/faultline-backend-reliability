@@ -2,7 +2,7 @@
 
 This document records **every step taken, command executed, verified output, environment change, and pending action** so any developer, IDE, or coding agent opening `d:\projects\swe project` has complete context without guessing.
 
-> **Status:** Phases 0–6 **complete, hardened after independent code reviews, pushed, and CI/E2E-verified green** (`ci.yml`, `demo-integration.yml`, `phase2-e2e.yml` through `phase6-e2e.yml`). Phase 7 (`replay` + `minimize`) implemented and under verification. Public GitHub repo live at `https://github.com/pratyush122/faultline-backend-reliability` with sole contributor `pratyush122` (`Pratyush Mishra`).
+> **Status:** Phases 0–8 **complete, hardened after independent code reviews, pushed, and CI/E2E-verified green** (`ci.yml`, `demo-integration.yml`, `phase2-e2e.yml` through `phase8-e2e.yml`). Ready for Phase 9 (Control-plane REST API & PostgreSQL `SKIP LOCKED` job queue). Public GitHub repo live at `https://github.com/pratyush122/faultline-backend-reliability` with sole contributor `pratyush122` (`Pratyush Mishra`).
 
 ---
 
@@ -220,8 +220,18 @@ Verified via `git config --local --list`.
 - Local verification passed (`gofmt -l cmd internal`, `go vet ./...`, `go test -count=1 ./...`, all 4 binary builds, and all 7 example YAML configs validated).
 - Pushed `71a778a` as sole contributor `pratyush122` (`Pratyush Mishra <135117986+pratyush122@users.noreply.github.com>`); all 7 triggered GitHub Actions workflows passed on the first push: `CI` (`51126001939`, 55s), `Phase 2 Sandbox E2E` (`51126001962`, 1m29s), `Phase 3 HTTP Proxy E2E` (`51126001958`, 1m40s), `Phase 4 Crash Engine E2E` (`51126001768`, 1m49s), `Phase 5 Duplicate Engine E2E` (`51126001929`, 2m41s), `Phase 6 PostgreSQL Proxy E2E` (`51126002018`, 2m13s), `Phase 7 Replay & Minimize E2E` (`51126001784`, 4m37s — `buggy-race` 10-req replay `2/2` exit `1`, `ddmin` shrunk `10 -> 2` with zero secret matches, minimized replay exit `1`, `--image faultline/checkout:correct` exit `0`, `crash-after-payment` `exact_boundary` replay exit `1`, zero leaked Docker resources). `Demo Integration` was skipped by `paths:` because `demo/**` was unchanged.
 
+### Step 18 — Implemented & Verified Phase 8 (Deploy & Graceful-Shutdown Testing)
+- Planned in `docs/superpowers/plans/2026-12-23-phase-8-deploy-shutdown.md` and documented in `docs/phases/phase-8.md`.
+- Extended `configs/schemas/faultline-v1.schema.json` and `internal/config/config.go` (`DeploySpec`, `ValidateDeployConfig`, `MinDrainTimeout = 1s`, rejecting `app_container` / `during_shutdown` outside `deploy` and rejecting `fault.delay`/`http_status`/`match` on `deploy`).
+- Extended `internal/domain/types.go` (`DeploySummary` with `AppStateObserved` and `ReadinessUnrestored`, plus `RequestRecord.Outcome` and `InFlightAtShutdown`) and `internal/sandbox/docker.go` (`StopAppWithTimeout`, `InspectAppState` pre-restart, `CheckReady` reusing a per-manager `http.Client`).
+- Implemented `internal/driver/deploy.go` (continuous multi-worker traffic, `req.GetBody = nil` preventing silent keep-alive POST retries, `httptrace.ClientTrace` `WroteRequest` monotonic pointer tracking, `>=` same-tick kill boundary handling, `30ms` readiness-gap polling guarded against post-recovery probes, whole-second Docker drain-timeout detection, `OOMKilled` vs `drain_timeout_exceeded` separation, honest `OutcomeUnknown` classification).
+- Wired `scenario.type == "deploy"` in `internal/runner/runner.go`, `Deploy` deep-copy in `internal/replay/runner.go`, terminal/HTML `Deploy Summary` in `internal/reports/render.go`, bumped CLI/doctor to `0.8.0-phase8`, and added `configs/examples/deploy-{sigterm-graceful,sigterm-buggy,sigkill}.yaml` + `.github/workflows/phase8-e2e.yml`.
+- Fixed all 8 Important + key Minor findings from independent read-only Phase 8 Code Reviewer (including a `sync.WaitGroup` race in `deploy_test.go`, stalled post-recovery readiness probe guard, `MinDrainTimeout = 1s`, `AppStateObserved`, default `RequestTimeout = max(10s, DrainTimeout+2s)`, shared `ValidateDeployConfig`, stock-safe `duration: 5s`/`request_interval: 500ms`, and `internal/replay/**` CI trigger).
+- Local verification passed (`gofmt -l cmd internal`, `go vet ./...`, `go test -count=1 ./...`, all 4 binary builds, all 10 example YAML configs validated on `0.8.0-phase8`).
+- Pushed `077a8ca` as sole contributor `pratyush122` (`Pratyush Mishra <135117986+pratyush122@users.noreply.github.com>`); all 8 triggered GitHub Actions workflows passed on the first push: `CI` (`51143798732`, 29s), `Phase 2 Sandbox E2E` (`51143798617`, 1m35s), `Phase 3 HTTP Proxy E2E` (`51143798899`, 1m33s), `Phase 4 Crash Engine E2E` (`51143798753`, 1m47s), `Phase 5 Duplicate Engine E2E` (`51143798876`, 1m53s), `Phase 6 PostgreSQL Proxy E2E` (`51143798751`, 1m56s), `Phase 7 Replay & Minimize E2E` (`51143798723`, 4m53s), `Phase 8 Deploy & Shutdown E2E` (`51143798752`, 1m57s — graceful `SIGTERM` exit `0`, `in_flight=2` interrupted `0`, `readiness_gap=2081ms`, 4/4 `PASS`; `buggy-shutdown` `SIGTERM` exit `1`, `app_exit_code=1`, `in_flight=2` interrupted `2`, `data_violations=2`; `correct` `SIGKILL` exit `1`, `app_exit_code=137`, `in_flight=2` interrupted `2`, `data_violations=2`; zero leaked Docker containers/networks). `Demo Integration` skipped by `paths:` because `demo/**` was unchanged.
+
 ---
 
-## 4. Next Steps (Starting Phase 8 When Approved)
+## 4. Next Steps (Starting Phase 9 When Approved)
 
-1. Implement **Phase 8 — Deploy & Graceful-Shutdown Testing** (`SIGTERM` vs `SIGKILL`, readiness gaps, `OOMKilled` detection, request outcome classification).
+1. Implement **Phase 9 — Control-Plane REST API & PostgreSQL Job Queue** (`pressly/goose` v3 migrations with `embed.FS`, `FOR UPDATE SKIP LOCKED`, lease-expiry reaper, monotonic `BIGINT` fence token + UUID lease token, partial index, `LISTEN/NOTIFY` wake-up hint, `idempotency_key` on runs).

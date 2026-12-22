@@ -122,7 +122,7 @@ Faultline is built to run and showcase completely free with zero credit card req
 | 5 | Duplicate-request engine (barrier concurrency) + static trace snapshot export | **Done (E2E green)** |
 | 6 | PostgreSQL 18 / Protocol 3.2 proxy & commit-ack suppression (`C05`/`C06`) | **Done (E2E green)** |
 | 7 | Digest-pinned replay & causal-preserving delta debugging (`ddmin`) | **Done (E2E green)** |
-| 8 | Deploy & graceful-shutdown testing (`SIGTERM` vs `SIGKILL`) | **Done (E2E pending)** |
+| 8 | Deploy & graceful-shutdown testing (`SIGTERM` vs `SIGKILL`) | **Done (E2E green)** |
 | 9 | Control-plane REST API & PostgreSQL `SKIP LOCKED` job queue | Planned |
 | 10 | React dashboard (`live` API + `static-demo` GitHub Pages mode) | Planned |
 | 11 | GitHub PR integration & `.devcontainer` | Planned |
