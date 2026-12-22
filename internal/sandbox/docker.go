@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,9 +18,10 @@ import (
 	"github.com/docker/docker/api/types/network"
 	"github.com/docker/docker/client"
 	"github.com/docker/go-connections/nat"
+	"github.com/jackc/pgx/v5"
 	"github.com/pratyush122/faultline-backend-reliability/internal/config"
 	"github.com/pratyush122/faultline-backend-reliability/internal/domain"
-	"github.com/jackc/pgx/v5"
+	httpproxy "github.com/pratyush122/faultline-backend-reliability/internal/proxy/http"
 )
 
 const (
@@ -28,6 +30,7 @@ const (
 	LabelRole    = "faultline.role"
 
 	RelayImageDefault = "faultline/netrelay:local"
+	ProxyImageDefault = "faultline/httpproxy:local"
 
 	pgAdminUser    = "faultline"
 	pgAdminPass    = "faultline_local_dev_only"
@@ -93,20 +96,30 @@ type Manager struct {
 	mgmtNetID       string
 	mgmtNetName     string
 
-	pgContainerID      string
-	paymentContainerID string
-	appContainerID     string
-	relayContainerID   string
+	pgContainerID           string
+	paymentContainerID      string
+	paymentProxyContainerID string
+	appContainerID          string
+	relayContainerID        string
 
-	AppBaseURL      string
-	PaymentBaseURL  string
-	CheckoutROURL   string
-	PaymentROURL    string
-	PostgresHostURL string
+	AppBaseURL             string
+	PaymentBaseURL         string
+	PaymentProxyControlURL string
+	CheckoutROURL          string
+	PaymentROURL           string
+	PostgresHostURL        string
 
 	appPort       int
 	readinessPath string
 	startupLimit  time.Duration
+}
+
+// StartOptions configures optional proxy containers attached to the sandbox.
+type StartOptions struct {
+	RelayImage   string
+	ProxyImage   string
+	Seed         int64
+	PaymentRules []httpproxy.FaultRule
 }
 
 // NewDockerClient creates a Docker Engine SDK client using environment defaults and API negotiation.
@@ -128,11 +141,16 @@ func NewManager(cli *client.Client, runID string) *Manager {
 	}
 }
 
-// Start provisions isolated networks, PostgreSQL 18, optional fake payment provider,
+// Start provisions isolated networks, PostgreSQL 18, optional fake payment provider & payment proxy,
 // target application (attached ONLY to internal: true network), and loopback netrelay.
-func (m *Manager) Start(ctx context.Context, cfg *config.Config, relayImage string) error {
+func (m *Manager) Start(ctx context.Context, cfg *config.Config, opts StartOptions) error {
+	relayImage := opts.RelayImage
 	if relayImage == "" {
 		relayImage = RelayImageDefault
+	}
+	proxyImage := opts.ProxyImage
+	if proxyImage == "" {
+		proxyImage = ProxyImageDefault
 	}
 	m.appPort = cfg.Project.Application.Port
 	m.readinessPath = cfg.Project.Application.ReadinessPath
@@ -158,7 +176,7 @@ func (m *Manager) Start(ctx context.Context, cfg *config.Config, relayImage stri
 	}
 	m.internalNetID = intNet.ID
 
-	// 2. Create management network strictly for loopback port bindings on DB/payment/relay.
+	// 2. Create management network strictly for loopback port bindings on DB/payment/proxy/relay.
 	mgmtNet, err := m.cli.NetworkCreate(ctx, m.mgmtNetName, network.CreateOptions{
 		Driver:   "bridge",
 		Internal: false,
@@ -183,7 +201,7 @@ func (m *Manager) Start(ctx context.Context, cfg *config.Config, relayImage stri
 		return err
 	}
 
-	// 4. Optional fake payment provider with independent ledger DB.
+	// 4. Optional fake payment provider with independent ledger DB (and optional HTTP fault proxy).
 	appEnv := []string{
 		fmt.Sprintf("%s=postgresql://%s:%s@postgres:5432/checkout_db", cfg.Dependencies.Database.EnvVar, pgCheckoutUser, pgCheckoutPass),
 		"FAULTLINE_DEMO_MODE=true",
@@ -197,7 +215,20 @@ func (m *Manager) Start(ctx context.Context, cfg *config.Config, relayImage stri
 		if err := waitHTTPReady(ctx, m.PaymentBaseURL+"/ready", m.startupLimit); err != nil {
 			return fmt.Errorf("payment-provider readiness: %w", err)
 		}
-		appEnv = append(appEnv, fmt.Sprintf("%s=http://payment-provider:8001", cfg.Dependencies.Payment.EnvVar))
+
+		paymentTarget := "http://payment-provider:8001"
+		if len(opts.PaymentRules) > 0 {
+			ctrlPort, err := m.startHTTPProxy(ctx, proxyImage, "payment-proxy", "payment_proxy", paymentTarget, opts.Seed, opts.PaymentRules)
+			if err != nil {
+				return err
+			}
+			m.PaymentProxyControlURL = fmt.Sprintf("http://127.0.0.1:%s", ctrlPort)
+			if err := waitHTTPReady(ctx, m.PaymentProxyControlURL+"/health", m.startupLimit); err != nil {
+				return fmt.Errorf("payment-proxy readiness: %w", err)
+			}
+			paymentTarget = "http://payment-proxy:8080"
+		}
+		appEnv = append(appEnv, fmt.Sprintf("%s=%s", cfg.Dependencies.Payment.EnvVar, paymentTarget))
 	}
 
 	// 5. Start target application STRICTLY on the internal: true network (zero internet egress).
@@ -366,6 +397,75 @@ func (m *Manager) startPaymentProvider(ctx context.Context, ref string) (string,
 	return m.hostPort(ctx, resp.ID, payPort)
 }
 
+func (m *Manager) startHTTPProxy(ctx context.Context, ref, alias, component, upstream string, seed int64, rules []httpproxy.FaultRule) (string, error) {
+	if err := m.ensureImage(ctx, ref); err != nil {
+		return "", err
+	}
+	rulesBytes, err := json.Marshal(rules)
+	if err != nil {
+		return "", fmt.Errorf("marshal proxy rules: %w", err)
+	}
+	ctrlPort := nat.Port("19001/tcp")
+	hc := BuildHardenedHostConfig(0.5, 128<<20, 128, true, nat.PortMap{
+		ctrlPort: {{HostIP: "127.0.0.1", HostPort: ""}},
+	})
+	resp, err := m.cli.ContainerCreate(ctx, &container.Config{
+		Image: ref,
+		Cmd: []string{
+			"-listen", ":8080",
+			"-control", ":19001",
+			"-upstream", upstream,
+			"-component", component,
+			"-run-id", m.runID,
+			"-seed", fmt.Sprintf("%d", seed),
+			"-rules", string(rulesBytes),
+		},
+		ExposedPorts: nat.PortSet{ctrlPort: {}},
+		Labels:       ResourceLabels(m.runID, component),
+	}, hc, &network.NetworkingConfig{
+		EndpointsConfig: map[string]*network.EndpointSettings{
+			m.internalNetName: {NetworkID: m.internalNetID, Aliases: []string{alias}},
+		},
+	}, nil, "faultline-"+m.runID+"-"+alias)
+	if err != nil {
+		return "", fmt.Errorf("create %s container: %w", alias, err)
+	}
+	m.paymentProxyContainerID = resp.ID
+
+	if err := m.cli.NetworkConnect(ctx, m.mgmtNetID, resp.ID, &network.EndpointSettings{}); err != nil {
+		return "", fmt.Errorf("connect %s to mgmt network: %w", alias, err)
+	}
+	if err := m.cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
+		return "", fmt.Errorf("start %s container: %w", alias, err)
+	}
+	return m.hostPort(ctx, resp.ID, ctrlPort)
+}
+
+// FetchPaymentProxyEvents retrieves redacted monotonic events from the payment proxy control port.
+func (m *Manager) FetchPaymentProxyEvents(ctx context.Context) ([]domain.Event, error) {
+	if m.PaymentProxyControlURL == "" {
+		return nil, nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.PaymentProxyControlURL+"/events", nil)
+	if err != nil {
+		return nil, err
+	}
+	hc := &http.Client{Timeout: 5 * time.Second}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("fetch proxy events: status %d", resp.StatusCode)
+	}
+	var events []domain.Event
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&events); err != nil {
+		return nil, err
+	}
+	return events, nil
+}
+
 func (m *Manager) startApp(ctx context.Context, cfg *config.Config, env []string, memBytes int64) error {
 	if err := m.ensureImage(ctx, cfg.Project.Application.Image); err != nil {
 		return err
@@ -466,6 +566,7 @@ func (m *Manager) InspectContainers(ctx context.Context) []domain.ContainerState
 	}{
 		{m.pgContainerID, "postgres"},
 		{m.paymentContainerID, "payment-provider"},
+		{m.paymentProxyContainerID, "payment-proxy"},
 		{m.appContainerID, "app"},
 		{m.relayContainerID, "relay"},
 	}

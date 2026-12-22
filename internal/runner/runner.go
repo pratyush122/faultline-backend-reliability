@@ -8,11 +8,13 @@ import (
 	"io"
 	"net/http"
 	"path/filepath"
+	"sort"
 	"time"
 
 	"github.com/pratyush122/faultline-backend-reliability/internal/config"
 	"github.com/pratyush122/faultline-backend-reliability/internal/domain"
 	"github.com/pratyush122/faultline-backend-reliability/internal/invariants"
+	httpproxy "github.com/pratyush122/faultline-backend-reliability/internal/proxy/http"
 	"github.com/pratyush122/faultline-backend-reliability/internal/reports"
 	"github.com/pratyush122/faultline-backend-reliability/internal/sandbox"
 	"github.com/pratyush122/faultline-backend-reliability/internal/telemetry"
@@ -27,6 +29,7 @@ type Options struct {
 	SeedOverride     *int64
 	ImageOverride    string
 	RelayImage       string
+	ProxyImage       string
 	RepeatCount      int
 	KeepArtifacts    bool
 }
@@ -62,6 +65,21 @@ func (e *EventRecorder) Record(component, eventType, correlationID string, paylo
 		Payload:       raw,
 	})
 	return e.seq
+}
+
+func (e *EventRecorder) Merge(extra []domain.Event) {
+	if len(extra) == 0 {
+		return
+	}
+	e.list = append(e.list, extra...)
+	sort.SliceStable(e.list, func(i, j int) bool {
+		return e.list[i].OccurredAt.Before(e.list[j].OccurredAt)
+	})
+	for i := range e.list {
+		e.list[i].Sequence = uint64(i + 1)
+		e.list[i].OffsetNS = e.list[i].OccurredAt.Sub(e.list[0].OccurredAt).Nanoseconds()
+	}
+	e.seq = uint64(len(e.list))
 }
 
 func (e *EventRecorder) Events() []domain.Event {
@@ -124,17 +142,63 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 	}
 	defer cli.Close()
 
+	var paymentRules []httpproxy.FaultRule
+	if f := cfg.Scenario.Fault; f != nil && f.Component == "payment_proxy" {
+		rule := httpproxy.FaultRule{
+			ID:         cfg.Scenario.Name,
+			Component:  f.Component,
+			Event:      f.Event,
+			Action:     f.Action,
+			Occurrence: f.Occurrence,
+			Delay:      f.Delay,
+			HTTPStatus: f.HTTPStatus,
+		}
+		if f.Match != nil {
+			rule.Match = httpproxy.FaultMatch{
+				Method: f.Match.Method,
+				Path:   f.Match.Path,
+				Status: f.Match.Status,
+			}
+		}
+		paymentRules = append(paymentRules, rule)
+	}
+
+	cleanedUp := false
 	mgr := sandbox.NewManager(cli, runID)
 	defer func() {
+		if cleanedUp {
+			return
+		}
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cleanupCancel()
-		report.Containers = mgr.InspectContainers(cleanupCtx)
 		_ = sandbox.CleanupRun(cleanupCtx, cli, runID)
 	}()
 
-	rec.Record("runner", "sandbox_starting", "", map[string]any{"image": appImage, "network": "internal"})
-	if err := mgr.Start(runCtx, cfg, opts.RelayImage); err != nil {
+	collectAndCleanup := func() {
+		if cleanedUp {
+			return
+		}
+		cleanedUp = true
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cleanupCancel()
+		if mgr.PaymentProxyControlURL != "" {
+			if proxyEvents, pErr := mgr.FetchPaymentProxyEvents(cleanupCtx); pErr == nil {
+				rec.Merge(proxyEvents)
+			}
+		}
+		report.Containers = mgr.InspectContainers(cleanupCtx)
+		_ = sandbox.CleanupRun(cleanupCtx, cli, runID)
+	}
+
+	rec.Record("runner", "sandbox_starting", "", map[string]any{"image": appImage, "network": "internal", "payment_proxy": len(paymentRules) > 0})
+	if err := mgr.Start(runCtx, cfg, sandbox.StartOptions{
+		RelayImage:   opts.RelayImage,
+		ProxyImage:   opts.ProxyImage,
+		Seed:         seed,
+		PaymentRules: paymentRules,
+	}); err != nil {
 		rec.Record("runner", "sandbox_failed", "", map[string]any{"error": telemetry.SafeError(err)})
+		collectAndCleanup()
 		return finalizeReport(report, rec, opts, err)
 	}
 	rec.Record("runner", "sandbox_ready", "", map[string]any{"app_url": mgr.AppBaseURL})
@@ -142,13 +206,19 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 	initialInv, err := invariants.SnapshotInventory(runCtx, mgr.CheckoutROURL)
 	if err != nil {
 		rec.Record("checker", "inventory_snapshot_failed", "", map[string]any{"error": telemetry.SafeError(err)})
+		collectAndCleanup()
 		return finalizeReport(report, rec, opts, err)
 	}
 	rec.Record("checker", "inventory_snapshotted", "", map[string]any{"products": initialInv})
 
+	totalRequests := repeat
+	if cfg.Scenario.Recovery != nil && cfg.Scenario.Recovery.RetrySameRequest && cfg.Scenario.Recovery.MaxRetries > 0 && repeat == 1 {
+		totalRequests = 1 + cfg.Scenario.Recovery.MaxRetries
+	}
+
 	httpClient := &http.Client{Timeout: 15 * time.Second}
 	var succeededCount int
-	for i := 1; i <= repeat; i++ {
+	for i := 1; i <= totalRequests; i++ {
 		headers := RenderHeaders(cfg.Scenario.Request.Headers, runID, i)
 		corrID := headers["Idempotency-Key"]
 		if corrID == "" {
@@ -159,6 +229,7 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 		if cfg.Scenario.Request.Body != nil {
 			b, err := json.Marshal(cfg.Scenario.Request.Body)
 			if err != nil {
+				collectAndCleanup()
 				return finalizeReport(report, rec, opts, fmt.Errorf("marshal request body: %w", err))
 			}
 			bodyReader = bytes.NewReader(b)
@@ -167,6 +238,7 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 		reqURL := mgr.AppBaseURL + cfg.Scenario.Request.Path
 		req, err := http.NewRequestWithContext(runCtx, cfg.Scenario.Request.Method, reqURL, bodyReader)
 		if err != nil {
+			collectAndCleanup()
 			return finalizeReport(report, rec, opts, fmt.Errorf("build request: %w", err))
 		}
 		if cfg.Scenario.Request.Body != nil {
@@ -207,6 +279,7 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 
 	settleTimeout, err := time.ParseDuration(cfg.Scenario.Verification.SettleTimeout)
 	if err != nil {
+		collectAndCleanup()
 		return finalizeReport(report, rec, opts, fmt.Errorf("parse settle_timeout: %w", err))
 	}
 	ev := domain.Evidence{
@@ -214,7 +287,7 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 		CheckoutDBURL:      mgr.CheckoutROURL,
 		PaymentDBURL:       mgr.PaymentROURL,
 		PaymentAPIURL:      mgr.PaymentBaseURL,
-		ExpectedCheckouts:  repeat,
+		ExpectedCheckouts:  totalRequests,
 		InitialInventory:   initialInv,
 		Requests:           report.Requests,
 		SucceededHTTPCount: succeededCount,
@@ -228,6 +301,7 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 	if runCtx.Err() != nil && report.Verdict == domain.VerdictError {
 		report.ExitCode = domain.ExitCancelled
 	}
+	collectAndCleanup()
 	return finalizeReport(report, rec, opts, nil)
 }
 

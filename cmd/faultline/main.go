@@ -22,7 +22,7 @@ import (
 	"github.com/pratyush122/faultline-backend-reliability/internal/sandbox"
 )
 
-const Version = "0.2.0-phase2"
+const Version = "0.3.0-phase3"
 
 const defaultConfigTemplate = `version: "1"
 project:
@@ -153,6 +153,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	seedFlag := fs.Int64("seed", -1, "Override scenario random seed")
 	imageFlag := fs.String("image", "", "Override target application image")
 	relayImage := fs.String("relay-image", sandbox.RelayImageDefault, "Image for isolated loopback netrelay")
+	proxyImage := fs.String("proxy-image", sandbox.ProxyImageDefault, "Image for HTTP/payment fault proxy")
 	repeat := fs.Int("repeat", 1, "Number of sequential requests to send")
 	if err := fs.Parse(args); err != nil {
 		return domain.ExitInvalidInput
@@ -177,6 +178,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		OutDir:           *outDir,
 		ImageOverride:    *imageFlag,
 		RelayImage:       *relayImage,
+		ProxyImage:       *proxyImage,
 		RepeatCount:      *repeat,
 		KeepArtifacts:    true,
 	}

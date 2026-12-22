@@ -1,0 +1,200 @@
+package httpproxy
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func mustParseURL(t *testing.T, raw string) *url.URL {
+	t.Helper()
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u
+}
+
+func TestPassThroughAndHeaderRedaction(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Set-Cookie", "sid=supersecret")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	p, err := New(Options{RunID: "run-1", Component: "payment_proxy", Upstream: mustParseURL(t, upstream.URL), Seed: 42})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxySrv := httptest.NewServer(p)
+	defer proxySrv.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, proxySrv.URL+"/charges", strings.NewReader(`{}`))
+	req.Header.Set("Authorization", "Bearer topsecret")
+	req.Header.Set("Idempotency-Key", "pay-1")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201, got %d", resp.StatusCode)
+	}
+	if resp.Header.Get(CorrelationHeader) != "pay-1" {
+		t.Fatalf("expected correlation header pay-1, got %q", resp.Header.Get(CorrelationHeader))
+	}
+
+	evs := p.Events()
+	raw, _ := json.Marshal(evs)
+	if strings.Contains(string(raw), "topsecret") || strings.Contains(string(raw), "supersecret") {
+		t.Fatalf("secret leaked in proxy events: %s", raw)
+	}
+	if p.Stats().ForwardedRequests != 1 || p.Stats().TriggeredFaults != 0 {
+		t.Fatalf("unexpected stats: %+v", p.Stats())
+	}
+}
+
+func TestDropResponseAfterUpstreamCommits(t *testing.T) {
+	var charges atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		charges.Add(1)
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"status":"succeeded"}`))
+	}))
+	defer upstream.Close()
+
+	p, err := New(Options{
+		RunID:     "run-c09",
+		Component: "payment_proxy",
+		Upstream:  mustParseURL(t, upstream.URL),
+		Rules: []FaultRule{{
+			ID:         "drop-first-charge",
+			Component:  "payment_proxy",
+			Event:      "response_received",
+			Match:      FaultMatch{Method: "POST", Path: "/charges", Status: 201},
+			Action:     "drop_response",
+			Occurrence: 1,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxySrv := httptest.NewServer(p)
+	defer proxySrv.Close()
+
+	// First request commits on upstream, then proxy drops response abruptly.
+	resp, err := http.Post(proxySrv.URL+"/charges", "application/json", strings.NewReader(`{}`))
+	if err == nil {
+		_ = resp.Body.Close()
+		t.Fatalf("expected transport error on dropped response, got HTTP %d", resp.StatusCode)
+	}
+	if charges.Load() != 1 {
+		t.Fatalf("expected upstream to have committed charge #1, got %d", charges.Load())
+	}
+
+	// Second request (occurrence 2) passes through normally.
+	resp2, err := http.Post(proxySrv.URL+"/charges", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("expected second request to pass through, got %v", err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 on second request, got %d", resp2.StatusCode)
+	}
+	if charges.Load() != 2 || p.Stats().TriggeredFaults != 1 {
+		t.Fatalf("unexpected charges=%d stats=%+v", charges.Load(), p.Stats())
+	}
+}
+
+func TestSyntheticErrorAndDelayAndOccurrence(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	p, err := New(Options{
+		RunID:     "run-syn",
+		Component: "payment_proxy",
+		Upstream:  mustParseURL(t, upstream.URL),
+		Rules: []FaultRule{
+			{
+				ID:         "syn-504",
+				Event:      "response_received",
+				Match:      FaultMatch{Method: "POST", Path: "/charges", Status: 200},
+				Action:     "synthetic_http_error",
+				HTTPStatus: 504,
+				Occurrence: 2,
+			},
+			{
+				ID:         "delay-first",
+				Event:      "before_request",
+				Match:      FaultMatch{Method: "GET", Path: "/slow"},
+				Action:     "delay_response",
+				Delay:      "40ms",
+				Occurrence: 1,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxySrv := httptest.NewServer(p)
+	defer proxySrv.Close()
+
+	// Occurrence 1 passes through.
+	r1, err := http.Post(proxySrv.URL+"/charges", "application/json", nil)
+	if err != nil || r1.StatusCode != 200 {
+		t.Fatalf("expected 200 on occurrence 1, got resp=%v err=%v", r1, err)
+	}
+	_ = r1.Body.Close()
+
+	// Occurrence 2 gets synthetic 504.
+	r2, err := http.Post(proxySrv.URL+"/charges", "application/json", nil)
+	if err != nil || r2.StatusCode != 504 {
+		t.Fatalf("expected 504 on occurrence 2, got resp=%v err=%v", r2, err)
+	}
+	_ = r2.Body.Close()
+
+	// Delay rule adds >= 35ms.
+	start := time.Now()
+	r3, err := http.Get(proxySrv.URL + "/slow")
+	if err != nil || r3.StatusCode != 200 {
+		t.Fatalf("expected 200 on /slow, got resp=%v err=%v", r3, err)
+	}
+	_ = r3.Body.Close()
+	if time.Since(start) < 35*time.Millisecond {
+		t.Fatalf("expected delay >= 35ms, got %s", time.Since(start))
+	}
+}
+
+func TestControlPlaneArmAndRejectInvalid(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	p, err := New(Options{RunID: "run-ctrl", Upstream: mustParseURL(t, upstream.URL)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl := httptest.NewServer(p.ControlHandler())
+	defer ctrl.Close()
+
+	badResp, err := http.Post(ctrl.URL+"/rules", "application/json", strings.NewReader(`[{"event":"bad","action":"drop_response","occurrence":1}]`))
+	if err != nil || badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid rule, got resp=%v err=%v", badResp, err)
+	}
+	_ = badResp.Body.Close()
+
+	goodResp, err := http.Post(ctrl.URL+"/rules", "application/json", strings.NewReader(`[{"id":"r1","event":"before_request","action":"synthetic_http_error","http_status":429,"occurrence":1}]`))
+	if err != nil || goodResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on valid rule, got resp=%v err=%v", goodResp, err)
+	}
+	_ = goodResp.Body.Close()
+}

@@ -1,0 +1,95 @@
+name: Phase 3 HTTP Proxy E2E
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "cmd/httpproxy/**"
+      - "internal/proxy/http/**"
+      - "internal/sandbox/**"
+      - "internal/runner/**"
+      - "configs/examples/payment-response-dropped.yaml"
+      - ".github/workflows/phase3-e2e.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "cmd/httpproxy/**"
+      - "internal/proxy/http/**"
+      - "internal/sandbox/**"
+      - "internal/runner/**"
+      - "configs/examples/payment-response-dropped.yaml"
+      - ".github/workflows/phase3-e2e.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phase3-e2e-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  http-proxy-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build CLI and sandbox images (including httpproxy)
+        run: |
+          go build -o bin/faultline ./cmd/faultline
+          docker build -t faultline/payment-provider:local ./demo/payment-provider
+          docker build -t faultline/checkout:correct ./demo/checkout
+          printf 'FROM faultline/checkout:correct\nENV CHECKOUT_VARIANT=buggy-payment\n' | docker build -t faultline/checkout:buggy-payment -
+          docker build -f cmd/netrelay/Dockerfile -t faultline/netrelay:local .
+          docker build -f cmd/httpproxy/Dockerfile -t faultline/httpproxy:local .
+
+      - name: Test C09 payment response dropped on correct checkout (expect exit 0)
+        run: |
+          ./bin/faultline run --out artifacts/c09-correct configs/examples/payment-response-dropped.yaml
+          jq -e '.verdict == "PASS" and (.invariants | length == 4) and all(.invariants[]; .verdict == "PASS")' artifacts/c09-correct/report.json
+          jq -e 'any(.events[]; .component == "payment_proxy" and .type == "fault_triggered")' artifacts/c09-correct/report.json
+          jq -e '(.containers | length) >= 5' artifacts/c09-correct/report.json
+
+      - name: Test C09 payment response dropped on buggy-payment (expect exit 1 duplicate charge)
+        run: |
+          set +e
+          ./bin/faultline run --out artifacts/c09-buggy --image faultline/checkout:buggy-payment configs/examples/payment-response-dropped.yaml
+          BCODE=$?
+          set -e
+          echo "buggy-payment C09 exit code: $BCODE"
+          test "$BCODE" -eq 1
+          jq -e '.verdict == "FAIL"' artifacts/c09-buggy/report.json
+          jq -e '.invariants[] | select(.name == "one_charge_per_checkout") | .verdict == "FAIL"' artifacts/c09-buggy/report.json
+          jq -e 'any(.events[]; .component == "payment_proxy" and .type == "fault_triggered")' artifacts/c09-buggy/report.json
+
+      - name: Test synthetic 504 on payment response with correct checkout (expect exit 0)
+        run: |
+          sed 's/action: drop_response/action: synthetic_http_error\n    http_status: 504/' configs/examples/payment-response-dropped.yaml > /tmp/c09-504.yaml
+          ./bin/faultline validate /tmp/c09-504.yaml
+          ./bin/faultline run --out artifacts/c09-504-correct /tmp/c09-504.yaml
+          jq -e '.verdict == "PASS"' artifacts/c09-504-correct/report.json
+          jq -e 'any(.events[]; .component == "payment_proxy" and .type == "fault_triggered" and .payload.http_status == 504)' artifacts/c09-504-correct/report.json
+
+      - name: Verify zero leaked Faultline-managed Docker resources
+        run: |
+          test -z "$(docker ps -aq --filter label=faultline.managed=true)"
+          test -z "$(docker network ls -q --filter label=faultline.managed=true)"
+          ./bin/faultline cleanup
+
+      - name: Upload Phase 3 artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: phase3-reports
+          path: artifacts/
+          retention-days: 7
