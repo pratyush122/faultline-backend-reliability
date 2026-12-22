@@ -6,12 +6,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/filters"
+	"github.com/docker/docker/api/types/image"
 	"github.com/docker/docker/api/types/network"
 	"github.com/docker/docker/client"
 	"github.com/docker/go-connections/nat"
@@ -213,13 +215,31 @@ func (m *Manager) Start(ctx context.Context, cfg *config.Config, relayImage stri
 	return m.WaitReady(ctx)
 }
 
-func (m *Manager) startPostgres(ctx context.Context, image string) (string, error) {
+func (m *Manager) ensureImage(ctx context.Context, ref string) error {
+	if _, err := m.cli.ImageInspect(ctx, ref); err == nil {
+		return nil
+	}
+	rc, err := m.cli.ImagePull(ctx, ref, image.PullOptions{})
+	if err != nil {
+		return fmt.Errorf("pull image %s: %w", ref, err)
+	}
+	defer rc.Close()
+	if _, err := io.Copy(io.Discard, rc); err != nil {
+		return fmt.Errorf("drain image pull %s: %w", ref, err)
+	}
+	return nil
+}
+
+func (m *Manager) startPostgres(ctx context.Context, ref string) (string, error) {
+	if err := m.ensureImage(ctx, ref); err != nil {
+		return "", err
+	}
 	pgPort := nat.Port("5432/tcp")
 	hc := BuildHardenedHostConfig(1.0, 512<<20, 128, false, nat.PortMap{
 		pgPort: {{HostIP: "127.0.0.1", HostPort: ""}},
 	})
 	resp, err := m.cli.ContainerCreate(ctx, &container.Config{
-		Image: image,
+		Image: ref,
 		Env: []string{
 			"POSTGRES_USER=" + pgAdminUser,
 			"POSTGRES_PASSWORD=" + pgAdminPass,
@@ -311,13 +331,16 @@ func (m *Manager) initDatabases(ctx context.Context) error {
 	return nil
 }
 
-func (m *Manager) startPaymentProvider(ctx context.Context, image string) (string, error) {
+func (m *Manager) startPaymentProvider(ctx context.Context, ref string) (string, error) {
+	if err := m.ensureImage(ctx, ref); err != nil {
+		return "", err
+	}
 	payPort := nat.Port("8001/tcp")
 	hc := BuildHardenedHostConfig(0.5, 256<<20, 128, true, nat.PortMap{
 		payPort: {{HostIP: "127.0.0.1", HostPort: ""}},
 	})
 	resp, err := m.cli.ContainerCreate(ctx, &container.Config{
-		Image: image,
+		Image: ref,
 		Env: []string{
 			fmt.Sprintf("PAYMENT_DATABASE_URL=postgresql://%s:%s@postgres:5432/payment_db", pgPaymentUser, pgPaymentPass),
 			"FAULTLINE_DEMO_MODE=true",
@@ -344,6 +367,9 @@ func (m *Manager) startPaymentProvider(ctx context.Context, image string) (strin
 }
 
 func (m *Manager) startApp(ctx context.Context, cfg *config.Config, env []string, memBytes int64) error {
+	if err := m.ensureImage(ctx, cfg.Project.Application.Image); err != nil {
+		return err
+	}
 	hc := BuildHardenedHostConfig(cfg.Sandbox.CPULimit, memBytes, int64(cfg.Sandbox.PIDsLimit), true, nil)
 	resp, err := m.cli.ContainerCreate(ctx, &container.Config{
 		Image:  cfg.Project.Application.Image,
@@ -361,13 +387,16 @@ func (m *Manager) startApp(ctx context.Context, cfg *config.Config, env []string
 	return m.StartApp(ctx)
 }
 
-func (m *Manager) startRelay(ctx context.Context, image, targetAddr string) (string, error) {
+func (m *Manager) startRelay(ctx context.Context, ref, targetAddr string) (string, error) {
+	if err := m.ensureImage(ctx, ref); err != nil {
+		return "", err
+	}
 	relayPort := nat.Port("18000/tcp")
 	hc := BuildHardenedHostConfig(0.25, 64<<20, 64, true, nat.PortMap{
 		relayPort: {{HostIP: "127.0.0.1", HostPort: ""}},
 	})
 	resp, err := m.cli.ContainerCreate(ctx, &container.Config{
-		Image:        image,
+		Image:        ref,
 		Cmd:          []string{"-listen", ":18000", "-target", targetAddr},
 		ExposedPorts: nat.PortSet{relayPort: {}},
 		Labels:       ResourceLabels(m.runID, "relay"),
