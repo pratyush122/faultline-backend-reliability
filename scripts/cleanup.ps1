@@ -9,7 +9,7 @@ foreach ($p in @('bin', 'coverage.txt', 'coverage.html')) {
 }
 
 if (Get-Command docker -ErrorAction SilentlyContinue) {
-  Write-Host "Docker is installed; label-based sandbox janitor will be added in Phase 2 (faultline.managed=true)."
+  go run ./cmd/faultline cleanup
 } else {
   Write-Host "Docker not installed; skipping container cleanup."
 }

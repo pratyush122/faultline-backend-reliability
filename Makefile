@@ -14,6 +14,7 @@ test-race:
 
 validate-examples:
 	go run ./cmd/faultline validate configs/examples/basic-checkout.yaml
+	go run ./cmd/faultline validate configs/examples/payment-response-dropped.yaml
 	go run ./cmd/faultline validate configs/examples/crash-after-payment.yaml
 
 doctor:

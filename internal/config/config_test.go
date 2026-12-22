@@ -9,6 +9,7 @@ import (
 func TestExampleConfigsValid(t *testing.T) {
 	examples := []string{
 		filepath.Join("..", "..", "configs", "examples", "basic-checkout.yaml"),
+		filepath.Join("..", "..", "configs", "examples", "payment-response-dropped.yaml"),
 		filepath.Join("..", "..", "configs", "examples", "crash-after-payment.yaml"),
 	}
 	for _, p := range examples {
@@ -192,6 +193,45 @@ sandbox:
     settle_timeout: 5s
     invariants: []`),
 			wantErr: "schema validation failed",
+		},
+		{
+			name: "reject tiny cpu_limit rounding to zero",
+			yaml: []byte(strings.ReplaceAll(string(base(`scenario:
+  name: smoke-test
+  type: smoke
+  request:
+    method: POST
+    path: /checkout
+  verification:
+    settle_timeout: 5s
+    invariants: [one_order_per_checkout]`)), "cpu_limit: 1", "cpu_limit: 0.0000000001")),
+			wantErr: "cpu_limit",
+		},
+		{
+			name: "reject encoded path traversal",
+			yaml: base(`scenario:
+  name: smoke-test
+  type: smoke
+  request:
+    method: POST
+    path: /%2e%2e/secret
+  verification:
+    settle_timeout: 5s
+    invariants: [one_order_per_checkout]`),
+			wantErr: "unsafe path sequence",
+		},
+		{
+			name: "reject reserved PYTHONPATH env var",
+			yaml: []byte(strings.ReplaceAll(string(base(`scenario:
+  name: smoke-test
+  type: smoke
+  request:
+    method: POST
+    path: /checkout
+  verification:
+    settle_timeout: 5s
+    invariants: [one_order_per_checkout]`)), "env_var: DATABASE_URL", "env_var: PYTHONPATH")),
+			wantErr: "protected environment variable",
 		},
 	}
 

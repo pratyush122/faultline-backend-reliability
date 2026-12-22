@@ -7,8 +7,14 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
+)
+
+const (
+	maxConcurrentConns = 256
+	idleTimeout        = 30 * time.Second
 )
 
 func main() {
@@ -33,29 +39,53 @@ func main() {
 		_ = ln.Close()
 	}()
 
+	sem := make(chan struct{}, maxConcurrentConns)
+	var wg sync.WaitGroup
 	for {
 		client, err := ln.Accept()
 		if err != nil {
-			return
+			break
 		}
-		go proxyConn(client, *targetAddr)
+		select {
+		case sem <- struct{}{}:
+			wg.Add(1)
+			go func(c net.Conn) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				proxyConn(c, *targetAddr)
+			}(client)
+		default:
+			_ = client.Close()
+		}
 	}
+	wg.Wait()
+}
+
+type closeWriter interface {
+	CloseWrite() error
 }
 
 func proxyConn(client net.Conn, targetAddr string) {
 	defer client.Close()
+	_ = client.SetDeadline(time.Now().Add(idleTimeout))
+
 	upstream, err := net.DialTimeout("tcp", targetAddr, 3*time.Second)
 	if err != nil {
 		return
 	}
 	defer upstream.Close()
+	_ = upstream.SetDeadline(time.Now().Add(idleTimeout))
 
 	done := make(chan struct{}, 2)
-	pipe := func(dst io.Writer, src io.Reader) {
+	pipe := func(dst, src net.Conn) {
 		_, _ = io.Copy(dst, src)
+		if cw, ok := dst.(closeWriter); ok {
+			_ = cw.CloseWrite()
+		}
 		done <- struct{}{}
 	}
 	go pipe(upstream, client)
 	go pipe(client, upstream)
+	<-done
 	<-done
 }

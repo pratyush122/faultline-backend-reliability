@@ -115,6 +115,10 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return domain.ExitInvalidInput
 	}
+	if fs.NArg() != 0 {
+		fmt.Fprintln(stderr, "init does not accept positional arguments")
+		return domain.ExitInvalidInput
+	}
 	cleaned := filepath.Clean(*outPath)
 	if !*force {
 		if _, err := os.Stat(cleaned); err == nil {
@@ -150,16 +154,22 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	outDir := fs.String("out", "", "Directory for report.json, events.jsonl, and report.html")
 	format := fs.String("format", "terminal", "Output format: terminal|json")
-	seedFlag := fs.Int64("seed", -1, "Override scenario random seed")
+	seedFlag := fs.Int64("seed", 0, "Override scenario random seed")
 	imageFlag := fs.String("image", "", "Override target application image")
 	relayImage := fs.String("relay-image", sandbox.RelayImageDefault, "Image for isolated loopback netrelay")
 	proxyImage := fs.String("proxy-image", sandbox.ProxyImageDefault, "Image for HTTP/payment fault proxy")
 	repeat := fs.Int("repeat", 1, "Number of sequential requests to send")
+	demoMode := fs.Bool("demo-mode", false, "Explicitly pass FAULTLINE_DEMO_MODE=true to the target app container")
 	if err := fs.Parse(args); err != nil {
 		return domain.ExitInvalidInput
 	}
 	if fs.NArg() != 1 {
 		fmt.Fprintln(stderr, "usage: faultline run [flags] <config-file>")
+		return domain.ExitInvalidInput
+	}
+	fmtLower := strings.ToLower(*format)
+	if fmtLower != "terminal" && fmtLower != "json" {
+		fmt.Fprintf(stderr, "unsupported --format %q (expected terminal or json)\n", *format)
 		return domain.ExitInvalidInput
 	}
 	if *repeat < 1 || *repeat > 50 {
@@ -181,8 +191,15 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		ProxyImage:       *proxyImage,
 		RepeatCount:      *repeat,
 		KeepArtifacts:    true,
+		EnableDemoMode:   *demoMode,
 	}
-	if *seedFlag >= 0 {
+	seedSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "seed" {
+			seedSet = true
+		}
+	})
+	if seedSet {
 		s := *seedFlag
 		opts.SeedOverride = &s
 	}
@@ -192,11 +209,14 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 
 	report, err := runner.Execute(ctx, cfg, opts)
 	if report != nil {
-		switch strings.ToLower(*format) {
+		switch fmtLower {
 		case "json":
 			enc := json.NewEncoder(stdout)
 			enc.SetIndent("", "  ")
-			_ = enc.Encode(report)
+			if encErr := enc.Encode(report); encErr != nil {
+				fmt.Fprintf(stderr, "failed encoding JSON report: %v\n", encErr)
+				return domain.ExitInfraError
+			}
 		default:
 			reports.FormatTerminal(stdout, report)
 		}
@@ -206,7 +226,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		return report.ExitCode
 	}
 	fmt.Fprintf(stderr, "run failed: %v\n", err)
-	return domain.ExitInfraError
+	return domain.ExitInvalidInput
 }
 
 func cmdCleanup(args []string, stdout, stderr io.Writer) int {
@@ -216,9 +236,13 @@ func cmdCleanup(args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return domain.ExitInvalidInput
 	}
+	if fs.NArg() != 0 {
+		fmt.Fprintln(stderr, "cleanup does not accept positional arguments")
+		return domain.ExitInvalidInput
+	}
 
-	if _, err := exec.LookPath("docker"); err != nil {
-		fmt.Fprintln(stdout, "cleanup: docker not found in PATH; nothing to clean up locally.")
+	if _, err := exec.LookPath("docker"); err != nil && os.Getenv("DOCKER_HOST") == "" {
+		fmt.Fprintln(stdout, "cleanup: docker not found in PATH and DOCKER_HOST unset; nothing to clean up locally.")
 		return domain.ExitPass
 	}
 
@@ -274,7 +298,7 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 		checks = append(checks, probeCommand("wsl", false, "wsl", "--status"))
 	}
 
-	fmt.Fprintln(stdout, "Faultline Doctor (Phase 2)")
+	fmt.Fprintln(stdout, "Faultline Doctor (Phase 3)")
 	fmt.Fprintln(stdout, "--------------------------")
 	failedRequired := false
 	for _, c := range checks {

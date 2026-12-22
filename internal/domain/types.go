@@ -108,14 +108,16 @@ type Runtime interface {
 
 // Evidence provides read-only database/ledger handles and run context to invariants.
 type Evidence struct {
-	RunID                string
-	CheckoutDBURL        string
-	PaymentDBURL         string
-	PaymentAPIURL        string
-	ExpectedCheckouts    int
-	InitialInventory     map[string]int64
-	Requests             []RequestRecord
-	SucceededHTTPCount   int
+	RunID              string
+	CheckoutDBURL      string
+	PaymentDBURL       string
+	CheckoutPool       any
+	PaymentPool        any
+	PaymentAPIURL      string
+	ExpectedCheckouts  int
+	InitialInventory   map[string]int64
+	Requests           []RequestRecord
+	SucceededHTTPCount int
 }
 
 // Invariant defines a single persistent-data verification rule.

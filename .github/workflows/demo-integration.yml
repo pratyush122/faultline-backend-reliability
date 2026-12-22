@@ -85,4 +85,9 @@ jobs:
           # Confirm both containers run as non-root UID 10001
           test "$(docker compose -p faultline-smoke exec -T payment-provider id -u)" = "10001"
           test "$(docker compose -p faultline-smoke exec -T checkout id -u)" = "10001"
-          docker compose -p faultline-smoke --profile demo down -v
+
+      - name: Tear down Compose smoke stack
+        if: always()
+        env:
+          POSTGRES_PORT: "5433"
+        run: docker compose -p faultline-smoke --profile demo down -v

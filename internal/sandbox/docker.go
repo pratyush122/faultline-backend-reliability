@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -66,6 +67,10 @@ func ResourceLabels(runID, role string) map[string]string {
 // BuildHardenedHostConfig returns a locked-down HostConfig for untrusted target containers.
 // Target containers never get privileged mode, host networking, Docker socket, or host mounts.
 func BuildHardenedHostConfig(cpuLimit float64, memBytes, pidsLimit int64, dropAllCaps bool, portBindings nat.PortMap) *container.HostConfig {
+	nanoCPUs := int64(cpuLimit * 1e9)
+	if nanoCPUs < 1_000_000 { // Prevent sub-millicore floats from truncating to 0 (unlimited CPU in Docker).
+		nanoCPUs = 1_000_000
+	}
 	hc := &container.HostConfig{
 		Privileged:   false,
 		NetworkMode:  "",
@@ -75,9 +80,10 @@ func BuildHardenedHostConfig(cpuLimit float64, memBytes, pidsLimit int64, dropAl
 			"/tmp": "rw,noexec,nosuid,size=64m",
 		},
 		Resources: container.Resources{
-			NanoCPUs:  int64(cpuLimit * 1e9),
-			Memory:    memBytes,
-			PidsLimit: &pidsLimit,
+			NanoCPUs:   nanoCPUs,
+			Memory:     memBytes,
+			MemorySwap: memBytes,
+			PidsLimit:  &pidsLimit,
 		},
 	}
 	if dropAllCaps {
@@ -105,6 +111,7 @@ type Manager struct {
 	AppBaseURL             string
 	PaymentBaseURL         string
 	PaymentProxyControlURL string
+	paymentProxyToken      string
 	CheckoutROURL          string
 	PaymentROURL           string
 	PostgresHostURL        string
@@ -116,10 +123,11 @@ type Manager struct {
 
 // StartOptions configures optional proxy containers attached to the sandbox.
 type StartOptions struct {
-	RelayImage   string
-	ProxyImage   string
-	Seed         int64
-	PaymentRules []httpproxy.FaultRule
+	RelayImage     string
+	ProxyImage     string
+	Seed           int64
+	PaymentRules   []httpproxy.FaultRule
+	EnableDemoMode bool
 }
 
 // NewDockerClient creates a Docker Engine SDK client using environment defaults and API negotiation.
@@ -204,7 +212,9 @@ func (m *Manager) Start(ctx context.Context, cfg *config.Config, opts StartOptio
 	// 4. Optional fake payment provider with independent ledger DB (and optional HTTP fault proxy).
 	appEnv := []string{
 		fmt.Sprintf("%s=postgresql://%s:%s@postgres:5432/checkout_db", cfg.Dependencies.Database.EnvVar, pgCheckoutUser, pgCheckoutPass),
-		"FAULTLINE_DEMO_MODE=true",
+	}
+	if opts.EnableDemoMode {
+		appEnv = append(appEnv, "FAULTLINE_DEMO_MODE=true")
 	}
 	if cfg.Dependencies.Payment != nil {
 		payHostPort, err := m.startPaymentProvider(ctx, cfg.Dependencies.Payment.Image)
@@ -212,18 +222,23 @@ func (m *Manager) Start(ctx context.Context, cfg *config.Config, opts StartOptio
 			return err
 		}
 		m.PaymentBaseURL = fmt.Sprintf("http://127.0.0.1:%s", payHostPort)
-		if err := waitHTTPReady(ctx, m.PaymentBaseURL+"/ready", m.startupLimit); err != nil {
+		if err := waitHTTPReady(ctx, m.PaymentBaseURL+"/ready", "", m.startupLimit); err != nil {
 			return fmt.Errorf("payment-provider readiness: %w", err)
 		}
 
 		paymentTarget := "http://payment-provider:8001"
 		if len(opts.PaymentRules) > 0 {
-			ctrlPort, err := m.startHTTPProxy(ctx, proxyImage, "payment-proxy", "payment_proxy", paymentTarget, opts.Seed, opts.PaymentRules)
+			token, err := newRandomToken()
+			if err != nil {
+				return fmt.Errorf("generate proxy control token: %w", err)
+			}
+			m.paymentProxyToken = token
+			ctrlPort, err := m.startHTTPProxy(ctx, proxyImage, "payment-proxy", "payment_proxy", paymentTarget, opts.Seed, token, opts.PaymentRules)
 			if err != nil {
 				return err
 			}
 			m.PaymentProxyControlURL = fmt.Sprintf("http://127.0.0.1:%s", ctrlPort)
-			if err := waitHTTPReady(ctx, m.PaymentProxyControlURL+"/health", m.startupLimit); err != nil {
+			if err := waitHTTPReady(ctx, m.PaymentProxyControlURL+"/health", m.paymentProxyToken, m.startupLimit); err != nil {
 				return fmt.Errorf("payment-proxy readiness: %w", err)
 			}
 			paymentTarget = "http://payment-proxy:8080"
@@ -317,25 +332,31 @@ func (m *Manager) initDatabases(ctx context.Context) error {
 	}
 	defer adminConn.Close(ctx)
 
-	bootstrap := []string{
-		`CREATE DATABASE checkout_db`,
-		`CREATE DATABASE payment_db`,
-		fmt.Sprintf(`CREATE USER %s WITH PASSWORD '%s'`, pgCheckoutUser, pgCheckoutPass),
-		fmt.Sprintf(`CREATE USER %s WITH PASSWORD '%s'`, pgPaymentUser, pgPaymentPass),
-		fmt.Sprintf(`CREATE USER %s WITH PASSWORD '%s'`, pgROUser, pgROPass),
-		fmt.Sprintf(`GRANT ALL PRIVILEGES ON DATABASE checkout_db TO %s`, pgCheckoutUser),
-		fmt.Sprintf(`GRANT ALL PRIVILEGES ON DATABASE payment_db TO %s`, pgPaymentUser),
-		fmt.Sprintf(`ALTER ROLE %s SET default_transaction_read_only = on`, pgROUser),
-		fmt.Sprintf(`ALTER ROLE %s SET statement_timeout = '5s'`, pgROUser),
+	bootstrap := []struct {
+		label string
+		sql   string
+	}{
+		{"create database checkout_db", `CREATE DATABASE checkout_db`},
+		{"create database payment_db", `CREATE DATABASE payment_db`},
+		{"create user checkout_app", fmt.Sprintf(`CREATE USER %s WITH PASSWORD '%s'`, pgCheckoutUser, pgCheckoutPass)},
+		{"create user payment_app", fmt.Sprintf(`CREATE USER %s WITH PASSWORD '%s'`, pgPaymentUser, pgPaymentPass)},
+		{"create user faultline_ro", fmt.Sprintf(`CREATE USER %s WITH PASSWORD '%s'`, pgROUser, pgROPass)},
+		{"grant checkout_db", fmt.Sprintf(`GRANT ALL PRIVILEGES ON DATABASE checkout_db TO %s`, pgCheckoutUser)},
+		{"grant payment_db", fmt.Sprintf(`GRANT ALL PRIVILEGES ON DATABASE payment_db TO %s`, pgPaymentUser)},
+		{"set faultline_ro read_only", fmt.Sprintf(`ALTER ROLE %s SET default_transaction_read_only = on`, pgROUser)},
+		{"set faultline_ro statement_timeout", fmt.Sprintf(`ALTER ROLE %s SET statement_timeout = '5s'`, pgROUser)},
 	}
-	for _, stmt := range bootstrap {
-		if _, err := adminConn.Exec(ctx, stmt); err != nil {
-			return fmt.Errorf("postgres bootstrap failed (%s): %w", stmt, err)
+	for _, step := range bootstrap {
+		if _, err := adminConn.Exec(ctx, step.sql); err != nil {
+			return fmt.Errorf("postgres bootstrap step %q failed: %w", step.label, err)
 		}
 	}
 
 	grantDefaults := func(dbName, owner string) error {
-		dsn := strings.Replace(m.PostgresHostURL, "/postgres", "/"+dbName, 1)
+		dsn, err := replaceDSNDatabase(m.PostgresHostURL, dbName)
+		if err != nil {
+			return err
+		}
 		c, err := pgx.Connect(ctx, dsn)
 		if err != nil {
 			return err
@@ -397,7 +418,7 @@ func (m *Manager) startPaymentProvider(ctx context.Context, ref string) (string,
 	return m.hostPort(ctx, resp.ID, payPort)
 }
 
-func (m *Manager) startHTTPProxy(ctx context.Context, ref, alias, component, upstream string, seed int64, rules []httpproxy.FaultRule) (string, error) {
+func (m *Manager) startHTTPProxy(ctx context.Context, ref, alias, component, upstream string, seed int64, controlToken string, rules []httpproxy.FaultRule) (string, error) {
 	if err := m.ensureImage(ctx, ref); err != nil {
 		return "", err
 	}
@@ -411,9 +432,11 @@ func (m *Manager) startHTTPProxy(ctx context.Context, ref, alias, component, ups
 	})
 	resp, err := m.cli.ContainerCreate(ctx, &container.Config{
 		Image: ref,
+		Env:   []string{"FAULTLINE_CONTROL_TOKEN=" + controlToken},
 		Cmd: []string{
 			"-listen", ":8080",
 			"-control", ":19001",
+			"-control-bind-mgmt",
 			"-upstream", upstream,
 			"-component", component,
 			"-run-id", m.runID,
@@ -450,6 +473,9 @@ func (m *Manager) FetchPaymentProxyEvents(ctx context.Context) ([]domain.Event, 
 	if err != nil {
 		return nil, err
 	}
+	if m.paymentProxyToken != "" {
+		req.Header.Set("Authorization", "Bearer "+m.paymentProxyToken)
+	}
 	hc := &http.Client{Timeout: 5 * time.Second}
 	resp, err := hc.Do(req)
 	if err != nil {
@@ -464,6 +490,23 @@ func (m *Manager) FetchPaymentProxyEvents(ctx context.Context) ([]domain.Event, 
 		return nil, err
 	}
 	return events, nil
+}
+
+func newRandomToken() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func replaceDSNDatabase(dsn, dbName string) (string, error) {
+	u, err := url.Parse(dsn)
+	if err != nil {
+		return "", fmt.Errorf("parse postgres DSN: %w", err)
+	}
+	u.Path = "/" + dbName
+	return u.String(), nil
 }
 
 func (m *Manager) startApp(ctx context.Context, cfg *config.Config, env []string, memBytes int64) error {
@@ -555,7 +598,7 @@ func (m *Manager) RestartApp(ctx context.Context) error {
 
 // WaitReady waits until the target app readiness endpoint returns HTTP 200 via the isolated relay.
 func (m *Manager) WaitReady(ctx context.Context) error {
-	return waitHTTPReady(ctx, m.AppBaseURL+m.readinessPath, m.startupLimit)
+	return waitHTTPReady(ctx, m.AppBaseURL+m.readinessPath, "", m.startupLimit)
 }
 
 // InspectContainers returns runtime states (including OOMKilled) for all managed run containers.
@@ -593,14 +636,17 @@ func (m *Manager) InspectContainers(ctx context.Context) []domain.ContainerState
 	return out
 }
 
-func waitHTTPReady(ctx context.Context, url string, timeout time.Duration) error {
+func waitHTTPReady(ctx context.Context, rawURL, bearerToken string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	hc := &http.Client{Timeout: 2 * time.Second}
 	var lastErr error
 	for {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {
 			return err
+		}
+		if bearerToken != "" {
+			req.Header.Set("Authorization", "Bearer "+bearerToken)
 		}
 		resp, err := hc.Do(req)
 		if err == nil {
@@ -613,7 +659,7 @@ func waitHTTPReady(ctx context.Context, url string, timeout time.Duration) error
 			lastErr = err
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("%s not ready within %s: %w", url, timeout, lastErr)
+			return fmt.Errorf("%s not ready within %s: %w", rawURL, timeout, lastErr)
 		}
 		select {
 		case <-ctx.Done():
@@ -631,7 +677,8 @@ func CleanupRun(ctx context.Context, cli *client.Client, runID string) error {
 	))
 }
 
-// CleanupAllManaged removes all containers, networks, and volumes created by Faultline.
+// CleanupAllManaged removes all containers and networks labeled faultline.managed=true.
+// Named persistent volumes (e.g. Compose pgdata) are preserved intentionally.
 func CleanupAllManaged(ctx context.Context, cli *client.Client) error {
 	return cleanupByFilters(ctx, cli, filters.NewArgs(
 		filters.Arg("label", LabelManaged+"=true"),

@@ -251,9 +251,19 @@ def create_refund(
     if not idempotency_key or not idempotency_key.strip():
         raise HTTPException(status_code=400, detail="Idempotency-Key header is required")
     key = idempotency_key.strip()
+    if len(key) > 256:
+        raise HTTPException(status_code=400, detail="Idempotency-Key exceeds maximum length of 256")
 
     with get_pool().connection() as conn:
         with conn.transaction():
+            # Lock the parent charge row first so concurrent duplicate refund keys serialize cleanly.
+            charge = conn.execute(
+                "SELECT id, amount_minor, status FROM charges WHERE id = %s FOR UPDATE",
+                (req.charge_id,),
+            ).fetchone()
+            if charge is None:
+                raise HTTPException(status_code=404, detail="charge not found")
+
             existing = conn.execute(
                 "SELECT id, charge_id, idempotency_key, amount_minor, status, created_at FROM refunds WHERE idempotency_key = %s",
                 (key,),
@@ -265,12 +275,6 @@ def create_refund(
                 response.status_code = 200
                 return serialize_row(existing)
 
-            charge = conn.execute(
-                "SELECT id, amount_minor, status FROM charges WHERE id = %s FOR UPDATE",
-                (req.charge_id,),
-            ).fetchone()
-            if charge is None:
-                raise HTTPException(status_code=404, detail="charge not found")
             if charge["status"] != "succeeded":
                 raise HTTPException(status_code=422, detail="cannot refund a non-succeeded charge")
 

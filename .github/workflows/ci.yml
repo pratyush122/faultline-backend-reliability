@@ -42,5 +42,6 @@ jobs:
         run: |
           ./bin/faultline version
           ./bin/faultline validate configs/examples/basic-checkout.yaml
+          ./bin/faultline validate configs/examples/payment-response-dropped.yaml
           ./bin/faultline validate configs/examples/crash-after-payment.yaml
           ./bin/faultline doctor

@@ -38,6 +38,13 @@ func TestBuildHardenedHostConfig(t *testing.T) {
 	if len(hc.Binds) != 0 || len(hc.Mounts) != 0 {
 		t.Fatal("target container must never receive host binds or mounts")
 	}
+	if hc.Resources.MemorySwap != 512<<20 {
+		t.Fatalf("expected MemorySwap locked to Memory (%d), got %d", 512<<20, hc.Resources.MemorySwap)
+	}
+	hcZero := BuildHardenedHostConfig(1e-12, 512<<20, 128, true, nil)
+	if hcZero.Resources.NanoCPUs <= 0 {
+		t.Fatalf("expected NanoCPUs clamped > 0, got %d", hcZero.Resources.NanoCPUs)
+	}
 }
 
 func TestResourceLabels(t *testing.T) {

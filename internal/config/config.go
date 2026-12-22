@@ -35,18 +35,26 @@ var (
 	memPattern = regexp.MustCompile(`^([1-9][0-9]*)(MiB|GiB|MB|GB|M|G)$`)
 
 	forbiddenEnvVars = map[string]struct{}{
-		"PATH":               {},
-		"HOME":               {},
-		"USER":               {},
-		"SHELL":              {},
-		"LD_PRELOAD":         {},
-		"LD_LIBRARY_PATH":    {},
-		"DOCKER_HOST":        {},
-		"GITHUB_TOKEN":       {},
-		"GH_TOKEN":           {},
-		"AWS_ACCESS_KEY_ID":  {},
-		"AWS_SECRET_KEY":     {},
-		"GOOGLE_CREDENTIALS": {},
+		"PATH":                           {},
+		"HOME":                           {},
+		"USER":                           {},
+		"SHELL":                          {},
+		"ENV":                            {},
+		"IFS":                            {},
+		"LD_PRELOAD":                     {},
+		"LD_LIBRARY_PATH":                {},
+		"PYTHONPATH":                     {},
+		"NODE_OPTIONS":                   {},
+		"HTTP_PROXY":                     {},
+		"HTTPS_PROXY":                    {},
+		"NO_PROXY":                       {},
+		"DOCKER_HOST":                    {},
+		"GITHUB_TOKEN":                   {},
+		"GH_TOKEN":                       {},
+		"AWS_ACCESS_KEY_ID":              {},
+		"AWS_SECRET_KEY":                 {},
+		"GOOGLE_CREDENTIALS":             {},
+		"GOOGLE_APPLICATION_CREDENTIALS": {},
 	}
 )
 
@@ -258,6 +266,9 @@ func validateSemantics(cfg *Config) error {
 		return err
 	}
 
+	if cfg.Sandbox.CPULimit < 0.05 {
+		return fmt.Errorf("sandbox.cpu_limit (%v) must be at least 0.05", cfg.Sandbox.CPULimit)
+	}
 	memBytes, err := ParseMemoryBytes(cfg.Sandbox.MemoryLimit)
 	if err != nil {
 		return fmt.Errorf("sandbox.memory_limit: %w", err)
@@ -317,7 +328,10 @@ func validateSemantics(cfg *Config) error {
 }
 
 func checkSafePath(field, p string) error {
-	if strings.Contains(p, "..") || strings.Contains(p, "\\") || strings.HasPrefix(p, "//") {
+	lower := strings.ToLower(p)
+	if strings.Contains(p, "..") || strings.Contains(p, "\\") || strings.HasPrefix(p, "//") ||
+		strings.Contains(lower, "%2e%2e") || strings.Contains(lower, "%5c") ||
+		strings.ContainsAny(p, "\r\n") {
 		return fmt.Errorf("%s contains unsafe path sequence: %q", field, p)
 	}
 	return nil

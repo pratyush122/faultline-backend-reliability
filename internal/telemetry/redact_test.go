@@ -77,3 +77,34 @@ func TestLoggerRedactsAttributes(t *testing.T) {
 		t.Fatalf("expected redaction marker in log output: %s", out)
 	}
 }
+
+func TestRedactDSNInsideProseAndKeywordFormat(t *testing.T) {
+	in := `dial failed: postgres://app:topsecret99@db:5432/orders?sslmode=disable (timeout)`
+	got := RedactDSN(in)
+	if strings.Contains(got, "topsecret99") {
+		t.Fatalf("wrapped DSN password leaked: %q", got)
+	}
+	if !strings.Contains(got, RedactedValue) {
+		t.Fatalf("expected redaction marker in %q", got)
+	}
+
+	kw := `host=db user=app password=my_kw_pass dbname=orders`
+	gotKW := RedactDSN(kw)
+	if strings.Contains(gotKW, "my_kw_pass") {
+		t.Fatalf("keyword DSN password leaked: %q", gotKW)
+	}
+}
+
+func TestRedactAnyStringMapAndHyphenatedKeys(t *testing.T) {
+	got := RedactAny(map[string]string{
+		"X-Card-Number":   "4111-1111",
+		"X-Hub-Signature": "sha256=abc",
+		"OK":              "yes",
+	}).(map[string]any)
+	if got["X-Card-Number"] != RedactedValue || got["X-Hub-Signature"] != RedactedValue {
+		t.Fatalf("sensitive string-map keys not redacted: %#v", got)
+	}
+	if got["OK"] != "yes" {
+		t.Fatalf("safe key modified: %#v", got)
+	}
+}

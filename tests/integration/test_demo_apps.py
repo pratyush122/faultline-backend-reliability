@@ -162,9 +162,13 @@ def test_payment_provider_idempotency_conflict_and_refund_cap(payment_service: t
     assert httpx.post(f"{pay_url}/charges", json=body, headers={"Idempotency-Key": "k-out", "X-Fake-Behavior": "outage"}, timeout=5).status_code == 503
     assert len(httpx.get(f"{pay_url}/charges", timeout=5).json()) == 1
 
-    # Refund cap enforced transactionally.
-    rf1 = httpx.post(f"{pay_url}/refunds", json={"charge_id": charge_id, "amount_minor": 30000}, headers={"Idempotency-Key": "rf-1"}, timeout=5)
-    assert rf1.status_code == 201
+    # Refund cap enforced transactionally, and concurrent duplicate refund keys replay cleanly.
+    def send_refund(_: int) -> int:
+        return httpx.post(pay_url + "/refunds", json={"charge_id": charge_id, "amount_minor": 30000}, headers={"Idempotency-Key": "rf-1"}, timeout=5).status_code
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+        rf_statuses = list(ex.map(send_refund, range(5)))
+    assert rf_statuses.count(201) == 1, rf_statuses
+    assert rf_statuses.count(200) == 4, rf_statuses
     rf2 = httpx.post(f"{pay_url}/refunds", json={"charge_id": charge_id, "amount_minor": 25000}, headers={"Idempotency-Key": "rf-2"}, timeout=5)
     assert rf2.status_code == 422
 

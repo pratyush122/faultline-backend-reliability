@@ -21,6 +21,7 @@ All v1 configurations are validated against [`configs/schemas/faultline-v1.schem
 ## Examples
 
 - [`configs/examples/basic-checkout.yaml`](../configs/examples/basic-checkout.yaml)
+- [`configs/examples/payment-response-dropped.yaml`](../configs/examples/payment-response-dropped.yaml)
 - [`configs/examples/crash-after-payment.yaml`](../configs/examples/crash-after-payment.yaml)
 
 Validate any file with:

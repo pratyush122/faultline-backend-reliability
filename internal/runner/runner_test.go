@@ -1,8 +1,13 @@
 package runner
 
 import (
+	"context"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/pratyush122/faultline-backend-reliability/internal/config"
+	"github.com/pratyush122/faultline-backend-reliability/internal/domain"
 )
 
 func TestRenderHeaders(t *testing.T) {
@@ -33,5 +38,42 @@ func TestEventRecorderMonotonicAndRedacts(t *testing.T) {
 	}
 	if string(evs[0].Payload) == "" || string(evs[0].Payload) == `{"authorization":"Bearer secret","k":"v"}` {
 		t.Fatalf("secret leaked in event payload: %s", evs[0].Payload)
+	}
+}
+
+func TestEventRecorderMergeRemapsParentAndKeepsMonotonic(t *testing.T) {
+	t0 := time.Now().UTC()
+	rec := NewEventRecorder("run-1", t0)
+	rec.list = []domain.Event{
+		{Sequence: 1, Component: "driver", Type: "a", OccurredAt: t0},
+		{Sequence: 2, Component: "driver", Type: "b", ParentEventID: 1, OccurredAt: t0.Add(20 * time.Millisecond)},
+	}
+	rec.Merge([]domain.Event{
+		{Sequence: 1, Component: "payment_proxy", Type: "p", OccurredAt: t0.Add(10 * time.Millisecond)},
+	})
+	evs := rec.Events()
+	if len(evs) != 3 {
+		t.Fatalf("expected 3 events, got %d", len(evs))
+	}
+	if evs[2].Type != "b" || evs[2].ParentEventID != 1 {
+		t.Fatalf("expected parent_event_id preserved as 1, got %+v", evs[2])
+	}
+	if evs[1].OffsetNS < evs[0].OffsetNS || evs[2].OffsetNS < evs[1].OffsetNS {
+		t.Fatalf("offsets not monotonic after merge: %+v", evs)
+	}
+}
+
+func TestValidateExecutionSupportRejectsUnsupported(t *testing.T) {
+	dupCfg := &config.Config{Scenario: config.Scenario{Name: "dup", Type: "duplicate"}}
+	if err := ValidateExecutionSupport(dupCfg); err == nil || !strings.Contains(err.Error(), "duplicate") {
+		t.Fatalf("expected rejection for duplicate scenario type, got %v", err)
+	}
+	pgCfg := &config.Config{Scenario: config.Scenario{Name: "pg", Type: "crash", Fault: &config.FaultSpec{Component: "postgres_proxy", Event: "before_commit", Action: "close_connection", Occurrence: 1}}}
+	if err := ValidateExecutionSupport(pgCfg); err == nil || !strings.Contains(err.Error(), "postgres_proxy") {
+		t.Fatalf("expected rejection for postgres_proxy, got %v", err)
+	}
+	_, err := Execute(context.Background(), dupCfg, Options{FaultlineVersion: "test"})
+	if err == nil {
+		t.Fatal("expected Execute to fail fast on unsupported config")
 	}
 }

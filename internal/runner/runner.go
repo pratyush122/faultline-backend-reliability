@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -32,6 +33,7 @@ type Options struct {
 	ProxyImage       string
 	RepeatCount      int
 	KeepArtifacts    bool
+	EnableDemoMode   bool
 }
 
 // EventRecorder collects events anchored to a single monotonic start timestamp.
@@ -67,19 +69,55 @@ func (e *EventRecorder) Record(component, eventType, correlationID string, paylo
 	return e.seq
 }
 
+// Merge interleaves external proxy events, remaps local ParentEventID references,
+// and clamps OffsetNS to remain monotonically non-decreasing.
 func (e *EventRecorder) Merge(extra []domain.Event) {
 	if len(extra) == 0 {
 		return
 	}
-	e.list = append(e.list, extra...)
-	sort.SliceStable(e.list, func(i, j int) bool {
-		return e.list[i].OccurredAt.Before(e.list[j].OccurredAt)
-	})
-	for i := range e.list {
-		e.list[i].Sequence = uint64(i + 1)
-		e.list[i].OffsetNS = e.list[i].OccurredAt.Sub(e.list[0].OccurredAt).Nanoseconds()
+	type tagged struct {
+		ev    domain.Event
+		local bool
 	}
-	e.seq = uint64(len(e.list))
+	combined := make([]tagged, 0, len(e.list)+len(extra))
+	for _, ev := range e.list {
+		combined = append(combined, tagged{ev: ev, local: true})
+	}
+	for _, ev := range extra {
+		combined = append(combined, tagged{ev: ev, local: false})
+	}
+	sort.SliceStable(combined, func(i, j int) bool {
+		return combined[i].ev.OccurredAt.Before(combined[j].ev.OccurredAt)
+	})
+
+	localSeqMap := make(map[uint64]uint64, len(e.list))
+	for idx, item := range combined {
+		if item.local {
+			localSeqMap[item.ev.Sequence] = uint64(idx + 1)
+		}
+	}
+
+	merged := make([]domain.Event, len(combined))
+	baseTime := combined[0].ev.OccurredAt
+	var prevOffset int64
+	for i, item := range combined {
+		ev := item.ev
+		if item.local && ev.ParentEventID != 0 {
+			ev.ParentEventID = localSeqMap[ev.ParentEventID]
+		} else if !item.local {
+			ev.ParentEventID = 0
+		}
+		ev.Sequence = uint64(i + 1)
+		off := ev.OccurredAt.Sub(baseTime).Nanoseconds()
+		if off < prevOffset {
+			off = prevOffset
+		}
+		ev.OffsetNS = off
+		prevOffset = off
+		merged[i] = ev
+	}
+	e.list = merged
+	e.seq = uint64(len(merged))
 }
 
 func (e *EventRecorder) Events() []domain.Event {
@@ -88,8 +126,53 @@ func (e *EventRecorder) Events() []domain.Event {
 	return out
 }
 
-// Execute runs a Phase 2 config end-to-end inside an isolated Docker sandbox and returns the report.
+// ValidateExecutionSupport fails fast before provisioning Docker if a valid v1 config
+// requests a scenario type, fault component, or proxy rule not yet supported by this runner build.
+func ValidateExecutionSupport(cfg *config.Config) error {
+	switch cfg.Scenario.Type {
+	case "smoke", "crash":
+	default:
+		return fmt.Errorf("scenario.type %q is not yet supported by this runner build", cfg.Scenario.Type)
+	}
+	if f := cfg.Scenario.Fault; f != nil {
+		if f.Component != "payment_proxy" {
+			return fmt.Errorf("fault.component %q is not yet supported by this runner build", f.Component)
+		}
+		rule := buildPaymentRule(cfg)
+		if err := rule.Validate(); err != nil {
+			return fmt.Errorf("fault rule unsupported or invalid for payment_proxy: %w", err)
+		}
+	}
+	return nil
+}
+
+func buildPaymentRule(cfg *config.Config) httpproxy.FaultRule {
+	f := cfg.Scenario.Fault
+	rule := httpproxy.FaultRule{
+		ID:         cfg.Scenario.Name,
+		Component:  f.Component,
+		Event:      f.Event,
+		Action:     f.Action,
+		Occurrence: f.Occurrence,
+		Delay:      f.Delay,
+		HTTPStatus: f.HTTPStatus,
+	}
+	if f.Match != nil {
+		rule.Match = httpproxy.FaultMatch{
+			Method: f.Match.Method,
+			Path:   f.Match.Path,
+			Status: f.Match.Status,
+		}
+	}
+	return rule
+}
+
+// Execute runs a configured scenario end-to-end inside an isolated Docker sandbox and returns the report.
 func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.RunReport, error) {
+	if err := ValidateExecutionSupport(cfg); err != nil {
+		return nil, err
+	}
+
 	runID, err := sandbox.NewRunID()
 	if err != nil {
 		return nil, fmt.Errorf("generate run id: %w", err)
@@ -131,36 +214,20 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 
 	sandboxTimeout, err := time.ParseDuration(cfg.Sandbox.Timeout)
 	if err != nil {
-		return finalizeReport(report, rec, opts, fmt.Errorf("parse sandbox.timeout: %w", err))
+		return finalizeReport(ctx, report, rec, opts, fmt.Errorf("parse sandbox.timeout: %w", err))
 	}
 	runCtx, cancel := context.WithTimeout(ctx, sandboxTimeout)
 	defer cancel()
 
 	cli, err := sandbox.NewDockerClient()
 	if err != nil {
-		return finalizeReport(report, rec, opts, err)
+		return finalizeReport(runCtx, report, rec, opts, err)
 	}
 	defer cli.Close()
 
 	var paymentRules []httpproxy.FaultRule
-	if f := cfg.Scenario.Fault; f != nil && f.Component == "payment_proxy" {
-		rule := httpproxy.FaultRule{
-			ID:         cfg.Scenario.Name,
-			Component:  f.Component,
-			Event:      f.Event,
-			Action:     f.Action,
-			Occurrence: f.Occurrence,
-			Delay:      f.Delay,
-			HTTPStatus: f.HTTPStatus,
-		}
-		if f.Match != nil {
-			rule.Match = httpproxy.FaultMatch{
-				Method: f.Match.Method,
-				Path:   f.Match.Path,
-				Status: f.Match.Status,
-			}
-		}
-		paymentRules = append(paymentRules, rule)
+	if cfg.Scenario.Fault != nil && cfg.Scenario.Fault.Component == "payment_proxy" {
+		paymentRules = append(paymentRules, buildPaymentRule(cfg))
 	}
 
 	cleanedUp := false
@@ -182,24 +249,29 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cleanupCancel()
 		if mgr.PaymentProxyControlURL != "" {
-			if proxyEvents, pErr := mgr.FetchPaymentProxyEvents(cleanupCtx); pErr == nil {
+			if proxyEvents, pErr := mgr.FetchPaymentProxyEvents(cleanupCtx); pErr != nil {
+				rec.Record("runner", "proxy_events_fetch_failed", "", map[string]any{"error": telemetry.SafeError(pErr)})
+			} else {
 				rec.Merge(proxyEvents)
 			}
 		}
 		report.Containers = mgr.InspectContainers(cleanupCtx)
-		_ = sandbox.CleanupRun(cleanupCtx, cli, runID)
+		if cErr := sandbox.CleanupRun(cleanupCtx, cli, runID); cErr != nil {
+			rec.Record("runner", "cleanup_failed", "", map[string]any{"error": telemetry.SafeError(cErr)})
+		}
 	}
 
 	rec.Record("runner", "sandbox_starting", "", map[string]any{"image": appImage, "network": "internal", "payment_proxy": len(paymentRules) > 0})
 	if err := mgr.Start(runCtx, cfg, sandbox.StartOptions{
-		RelayImage:   opts.RelayImage,
-		ProxyImage:   opts.ProxyImage,
-		Seed:         seed,
-		PaymentRules: paymentRules,
+		RelayImage:     opts.RelayImage,
+		ProxyImage:     opts.ProxyImage,
+		Seed:           seed,
+		PaymentRules:   paymentRules,
+		EnableDemoMode: opts.EnableDemoMode,
 	}); err != nil {
 		rec.Record("runner", "sandbox_failed", "", map[string]any{"error": telemetry.SafeError(err)})
 		collectAndCleanup()
-		return finalizeReport(report, rec, opts, err)
+		return finalizeReport(runCtx, report, rec, opts, err)
 	}
 	rec.Record("runner", "sandbox_ready", "", map[string]any{"app_url": mgr.AppBaseURL})
 
@@ -207,19 +279,29 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 	if err != nil {
 		rec.Record("checker", "inventory_snapshot_failed", "", map[string]any{"error": telemetry.SafeError(err)})
 		collectAndCleanup()
-		return finalizeReport(report, rec, opts, err)
+		return finalizeReport(runCtx, report, rec, opts, err)
 	}
 	rec.Record("checker", "inventory_snapshotted", "", map[string]any{"products": initialInv})
 
+	retryMode := cfg.Scenario.Recovery != nil && cfg.Scenario.Recovery.RetrySameRequest && cfg.Scenario.Recovery.MaxRetries > 0 && repeat == 1
 	totalRequests := repeat
-	if cfg.Scenario.Recovery != nil && cfg.Scenario.Recovery.RetrySameRequest && cfg.Scenario.Recovery.MaxRetries > 0 && repeat == 1 {
+	if retryMode {
 		totalRequests = 1 + cfg.Scenario.Recovery.MaxRetries
 	}
 
 	httpClient := &http.Client{Timeout: 15 * time.Second}
 	var succeededCount int
+	var stickyHeaders map[string]string
 	for i := 1; i <= totalRequests; i++ {
-		headers := RenderHeaders(cfg.Scenario.Request.Headers, runID, i)
+		var headers map[string]string
+		if retryMode && i > 1 && stickyHeaders != nil {
+			headers = stickyHeaders
+		} else {
+			headers = RenderHeaders(cfg.Scenario.Request.Headers, runID, i)
+			if retryMode && i == 1 {
+				stickyHeaders = headers
+			}
+		}
 		corrID := headers["Idempotency-Key"]
 		if corrID == "" {
 			corrID = fmt.Sprintf("%s-req-%d", runID, i)
@@ -230,7 +312,7 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 			b, err := json.Marshal(cfg.Scenario.Request.Body)
 			if err != nil {
 				collectAndCleanup()
-				return finalizeReport(report, rec, opts, fmt.Errorf("marshal request body: %w", err))
+				return finalizeReport(runCtx, report, rec, opts, fmt.Errorf("marshal request body: %w", err))
 			}
 			bodyReader = bytes.NewReader(b)
 		}
@@ -239,7 +321,7 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 		req, err := http.NewRequestWithContext(runCtx, cfg.Scenario.Request.Method, reqURL, bodyReader)
 		if err != nil {
 			collectAndCleanup()
-			return finalizeReport(report, rec, opts, fmt.Errorf("build request: %w", err))
+			return finalizeReport(runCtx, report, rec, opts, fmt.Errorf("build request: %w", err))
 		}
 		if cfg.Scenario.Request.Body != nil {
 			req.Header.Set("Content-Type", "application/json")
@@ -275,19 +357,23 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 			rec.Record("driver", "response_received", corrID, map[string]any{"index": i, "status": resp.StatusCode, "duration_ms": durMS})
 		}
 		report.Requests = append(report.Requests, rr)
+
+		if retryMode && reqErr == nil && rr.StatusCode < 500 && rr.StatusCode != http.StatusTooManyRequests {
+			break
+		}
 	}
 
 	settleTimeout, err := time.ParseDuration(cfg.Scenario.Verification.SettleTimeout)
 	if err != nil {
 		collectAndCleanup()
-		return finalizeReport(report, rec, opts, fmt.Errorf("parse settle_timeout: %w", err))
+		return finalizeReport(runCtx, report, rec, opts, fmt.Errorf("parse settle_timeout: %w", err))
 	}
 	ev := domain.Evidence{
 		RunID:              runID,
 		CheckoutDBURL:      mgr.CheckoutROURL,
 		PaymentDBURL:       mgr.PaymentROURL,
 		PaymentAPIURL:      mgr.PaymentBaseURL,
-		ExpectedCheckouts:  totalRequests,
+		ExpectedCheckouts:  repeat,
 		InitialInventory:   initialInv,
 		Requests:           report.Requests,
 		SucceededHTTPCount: succeededCount,
@@ -298,18 +384,23 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 	report.Verdict, report.ExitCode = domain.OverallVerdict(results)
 	rec.Record("checker", "verification_finished", "", map[string]any{"verdict": report.Verdict})
 
-	if runCtx.Err() != nil && report.Verdict == domain.VerdictError {
-		report.ExitCode = domain.ExitCancelled
-	}
 	collectAndCleanup()
-	return finalizeReport(report, rec, opts, nil)
+	return finalizeReport(runCtx, report, rec, opts, nil)
 }
 
-func finalizeReport(report *domain.RunReport, rec *EventRecorder, opts Options, infraErr error) (*domain.RunReport, error) {
+func finalizeReport(ctx context.Context, report *domain.RunReport, rec *EventRecorder, opts Options, infraErr error) (*domain.RunReport, error) {
 	if infraErr != nil {
 		report.Verdict = domain.VerdictError
 		report.ExitCode = domain.ExitInfraError
 		report.InfraError = telemetry.SafeError(infraErr)
+	}
+	if ctx != nil && (errors.Is(ctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+		if report.Verdict == domain.VerdictError || report.Verdict == domain.VerdictInconclusive {
+			report.ExitCode = domain.ExitCancelled
+			if report.InfraError == "" {
+				report.InfraError = ctx.Err().Error()
+			}
+		}
 	}
 	report.FinishedAt = time.Now().UTC()
 	report.DurationMS = report.FinishedAt.Sub(report.StartedAt).Milliseconds()

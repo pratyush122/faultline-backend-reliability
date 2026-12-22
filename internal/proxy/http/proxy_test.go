@@ -198,3 +198,76 @@ func TestControlPlaneArmAndRejectInvalid(t *testing.T) {
 	}
 	_ = goodResp.Body.Close()
 }
+
+func TestControlPlaneRequiresBearerTokenWhenConfigured(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	p, err := New(Options{RunID: "run-auth", Upstream: mustParseURL(t, upstream.URL), ControlToken: "secret-tok-123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl := httptest.NewServer(p.ControlHandler())
+	defer ctrl.Close()
+
+	unauth, err := http.Get(ctrl.URL + "/events")
+	if err != nil || unauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got resp=%v err=%v", unauth, err)
+	}
+	_ = unauth.Body.Close()
+
+	req, _ := http.NewRequest(http.MethodDelete, ctrl.URL+"/rules", nil)
+	req.Header.Set("Authorization", "Bearer wrong")
+	wrongResp, err := http.DefaultClient.Do(req)
+	if err != nil || wrongResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 with wrong token, got resp=%v err=%v", wrongResp, err)
+	}
+	_ = wrongResp.Body.Close()
+
+	reqOK, _ := http.NewRequest(http.MethodGet, ctrl.URL+"/events", nil)
+	reqOK.Header.Set("Authorization", "Bearer secret-tok-123")
+	okResp, err := http.DefaultClient.Do(reqOK)
+	if err != nil || okResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 with valid token, got resp=%v err=%v", okResp, err)
+	}
+	var evs []any
+	if err := json.NewDecoder(okResp.Body).Decode(&evs); err != nil {
+		t.Fatalf("expected JSON array (not null) from /events: %v", err)
+	}
+	_ = okResp.Body.Close()
+}
+
+func TestOverlappingRulesAdvanceHitCountersAndPathCleaned(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	p, err := New(Options{
+		RunID:    "run-overlap",
+		Upstream: mustParseURL(t, upstream.URL),
+		Rules: []FaultRule{
+			{ID: "first", Event: "before_request", Match: FaultMatch{Method: "POST", Path: "/charges"}, Action: "synthetic_http_error", HTTPStatus: 503, Occurrence: 1},
+			{ID: "second", Event: "before_request", Match: FaultMatch{Method: "POST", Path: "/charges"}, Action: "synthetic_http_error", HTTPStatus: 429, Occurrence: 2},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxySrv := httptest.NewServer(p)
+	defer proxySrv.Close()
+
+	r1, err := http.Post(proxySrv.URL+"/x/../charges", "application/json", nil)
+	if err != nil || r1.StatusCode != 503 {
+		t.Fatalf("expected 503 on cleaned path occurrence 1, got resp=%v err=%v", r1, err)
+	}
+	_ = r1.Body.Close()
+
+	r2, err := http.Post(proxySrv.URL+"/charges", "application/json", nil)
+	if err != nil || r2.StatusCode != 429 {
+		t.Fatalf("expected 429 on overlapping rule occurrence 2, got resp=%v err=%v", r2, err)
+	}
+	_ = r2.Body.Close()
+}

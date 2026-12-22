@@ -53,6 +53,7 @@ func SnapshotInventory(ctx context.Context, checkoutDBURL string) (map[string]in
 }
 
 // EvaluateWithSettle polls all configured invariants until they all PASS or settleTimeout elapses.
+// It opens read-only pools once and reuses them across all poll ticks.
 func EvaluateWithSettle(
 	ctx context.Context,
 	reg map[string]domain.Invariant,
@@ -60,6 +61,19 @@ func EvaluateWithSettle(
 	ev domain.Evidence,
 	settleTimeout time.Duration,
 ) []domain.InvariantResult {
+	if ev.CheckoutPool == nil && ev.CheckoutDBURL != "" {
+		if p, err := OpenReadOnlyPool(ctx, ev.CheckoutDBURL); err == nil {
+			ev.CheckoutPool = p
+			defer p.Close()
+		}
+	}
+	if ev.PaymentPool == nil && ev.PaymentDBURL != "" {
+		if p, err := OpenReadOnlyPool(ctx, ev.PaymentDBURL); err == nil {
+			ev.PaymentPool = p
+			defer p.Close()
+		}
+	}
+
 	deadline := time.Now().Add(settleTimeout)
 	var last []domain.InvariantResult
 

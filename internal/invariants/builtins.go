@@ -6,6 +6,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pratyush122/faultline-backend-reliability/internal/domain"
 )
 
@@ -37,19 +38,18 @@ func (OneOrderPerCheckout) Name() string { return "one_order_per_checkout" }
 
 func (OneOrderPerCheckout) Check(ctx context.Context, ev domain.Evidence) (domain.InvariantResult, error) {
 	start := time.Now()
-	pool, err := OpenReadOnlyPool(ctx, ev.CheckoutDBURL)
+	pool, closeFn, err := acquirePool(ctx, ev.CheckoutPool, ev.CheckoutDBURL)
 	if err != nil {
 		return errorResult("one_order_per_checkout", start, err), nil
 	}
-	defer pool.Close()
+	defer closeFn()
 
 	const dupSQL = `
 		SELECT COALESCE(idempotency_key, '<missing>'), COUNT(*)
 		FROM orders
-		WHERE idempotency_key IS NOT NULL
 		GROUP BY idempotency_key
-		HAVING COUNT(*) > 1
-		ORDER BY idempotency_key
+		HAVING COUNT(*) > 1 OR idempotency_key IS NULL
+		ORDER BY 1
 	`
 	if err := ValidateSingleStatement(dupSQL); err != nil {
 		return errorResult("one_order_per_checkout", start, err), nil
@@ -123,19 +123,19 @@ func (OneChargePerCheckout) Name() string { return "one_charge_per_checkout" }
 
 func (OneChargePerCheckout) Check(ctx context.Context, ev domain.Evidence) (domain.InvariantResult, error) {
 	start := time.Now()
-	pool, err := OpenReadOnlyPool(ctx, ev.PaymentDBURL)
+	pool, closeFn, err := acquirePool(ctx, ev.PaymentPool, ev.PaymentDBURL)
 	if err != nil {
 		return errorResult("one_charge_per_checkout", start, err), nil
 	}
-	defer pool.Close()
+	defer closeFn()
 
 	const dupSQL = `
 		SELECT COALESCE(reference_id, '<missing>'), COUNT(*)
 		FROM charges
-		WHERE status = 'succeeded' AND reference_id IS NOT NULL
+		WHERE status = 'succeeded'
 		GROUP BY reference_id
-		HAVING COUNT(*) > 1
-		ORDER BY reference_id
+		HAVING COUNT(*) > 1 OR reference_id IS NULL
+		ORDER BY 1
 	`
 	if err := ValidateSingleStatement(dupSQL); err != nil {
 		return errorResult("one_charge_per_checkout", start, err), nil
@@ -176,6 +176,17 @@ func (OneChargePerCheckout) Check(ctx context.Context, ev domain.Evidence) (doma
 		}, nil
 	}
 
+	if ev.SucceededHTTPCount > 0 && totalSucceeded == 0 {
+		return domain.InvariantResult{
+			Name:       "one_charge_per_checkout",
+			Verdict:    domain.VerdictInconclusive,
+			Expected:   fmt.Sprintf("succeeded charge for %d succeeded request(s)", ev.SucceededHTTPCount),
+			Actual:     "0 succeeded charges in ledger",
+			Message:    "HTTP request reported success but no succeeded charges were found",
+			DurationMS: time.Since(start).Milliseconds(),
+		}, nil
+	}
+
 	return domain.InvariantResult{
 		Name:       "one_charge_per_checkout",
 		Verdict:    domain.VerdictPass,
@@ -193,13 +204,27 @@ func (InventoryConsistent) Name() string { return "inventory_consistent" }
 
 func (InventoryConsistent) Check(ctx context.Context, ev domain.Evidence) (domain.InvariantResult, error) {
 	start := time.Now()
-	pool, err := OpenReadOnlyPool(ctx, ev.CheckoutDBURL)
+	if len(ev.InitialInventory) == 0 {
+		return domain.InvariantResult{
+			Name:       "inventory_consistent",
+			Verdict:    domain.VerdictInconclusive,
+			Expected:   "initial inventory snapshot available",
+			Actual:     "empty initial inventory snapshot",
+			Message:    "cannot verify inventory deductions without initial snapshot",
+			DurationMS: time.Since(start).Milliseconds(),
+		}, nil
+	}
+	pool, closeFn, err := acquirePool(ctx, ev.CheckoutPool, ev.CheckoutDBURL)
 	if err != nil {
 		return errorResult("inventory_consistent", start, err), nil
 	}
-	defer pool.Close()
+	defer closeFn()
 
-	invRows, err := pool.Query(ctx, `SELECT product_id, stock FROM inventory ORDER BY product_id`)
+	const invSQL = `SELECT product_id, stock FROM inventory ORDER BY product_id`
+	if err := ValidateSingleStatement(invSQL); err != nil {
+		return errorResult("inventory_consistent", start, err), nil
+	}
+	invRows, err := pool.Query(ctx, invSQL)
 	if err != nil {
 		return errorResult("inventory_consistent", start, err), nil
 	}
@@ -294,19 +319,23 @@ func (PaymentOrderReconciled) Name() string { return "payment_order_reconciled" 
 
 func (PaymentOrderReconciled) Check(ctx context.Context, ev domain.Evidence) (domain.InvariantResult, error) {
 	start := time.Now()
-	cPool, err := OpenReadOnlyPool(ctx, ev.CheckoutDBURL)
+	cPool, cClose, err := acquirePool(ctx, ev.CheckoutPool, ev.CheckoutDBURL)
 	if err != nil {
 		return errorResult("payment_order_reconciled", start, err), nil
 	}
-	defer cPool.Close()
+	defer cClose()
 
-	pPool, err := OpenReadOnlyPool(ctx, ev.PaymentDBURL)
+	pPool, pClose, err := acquirePool(ctx, ev.PaymentPool, ev.PaymentDBURL)
 	if err != nil {
 		return errorResult("payment_order_reconciled", start, err), nil
 	}
-	defer pPool.Close()
+	defer pClose()
 
-	oRows, err := cPool.Query(ctx, `SELECT id::text, COALESCE(idempotency_key,''), product_id, quantity, amount_minor, currency, COALESCE(charge_id::text,''), status FROM orders`)
+	const ordersSQL = `SELECT id::text, COALESCE(idempotency_key,''), product_id, quantity, amount_minor, currency, COALESCE(charge_id::text,''), status FROM orders`
+	if err := ValidateSingleStatement(ordersSQL); err != nil {
+		return errorResult("payment_order_reconciled", start, err), nil
+	}
+	oRows, err := cPool.Query(ctx, ordersSQL)
 	if err != nil {
 		return errorResult("payment_order_reconciled", start, err), nil
 	}
@@ -357,11 +386,13 @@ func ReconcileOrdersAndCharges(orders []OrderRow, charges []ChargeRow) domain.In
 	}
 
 	usedCharges := make(map[string]string, len(orders))
+	completedOrders := 0
 	var problems []string
 	for _, o := range orders {
 		if o.Status != "COMPLETED" {
 			continue
 		}
+		completedOrders++
 		if o.ChargeID == "" {
 			problems = append(problems, fmt.Sprintf("order %s has no charge_id", o.ID))
 			continue
@@ -370,6 +401,9 @@ func ReconcileOrdersAndCharges(orders []OrderRow, charges []ChargeRow) domain.In
 		if !ok {
 			problems = append(problems, fmt.Sprintf("order %s references missing or non-succeeded charge %s", o.ID, o.ChargeID))
 			continue
+		}
+		if o.IdempotencyKey != "" && c.ReferenceID != "" && o.IdempotencyKey != c.ReferenceID {
+			problems = append(problems, fmt.Sprintf("order %s idempotency_key (%s) != charge %s reference_id (%s)", o.ID, o.IdempotencyKey, c.ID, c.ReferenceID))
 		}
 		if c.AmountMinor != o.AmountMinor || c.Currency != o.Currency {
 			problems = append(problems, fmt.Sprintf("order %s amount/currency (%d %s) != charge %s (%d %s)", o.ID, o.AmountMinor, o.Currency, c.ID, c.AmountMinor, c.Currency))
@@ -401,8 +435,19 @@ func ReconcileOrdersAndCharges(orders []OrderRow, charges []ChargeRow) domain.In
 		Name:     "payment_order_reconciled",
 		Verdict:  domain.VerdictPass,
 		Expected: "every completed order matches exactly one succeeded charge with equal amount and currency",
-		Actual:   fmt.Sprintf("%d order(s) reconciled with %d charge(s)", len(orders), len(chargeByID)),
+		Actual:   fmt.Sprintf("%d completed order(s) reconciled with %d charge(s)", completedOrders, len(chargeByID)),
 	}
+}
+
+func acquirePool(ctx context.Context, existing any, dsn string) (*pgxpool.Pool, func(), error) {
+	if p, ok := existing.(*pgxpool.Pool); ok && p != nil {
+		return p, func() {}, nil
+	}
+	p, err := OpenReadOnlyPool(ctx, dsn)
+	if err != nil {
+		return nil, func() {}, err
+	}
+	return p, p.Close, nil
 }
 
 func errorResult(name string, start time.Time, err error) domain.InvariantResult {

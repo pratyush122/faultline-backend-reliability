@@ -128,7 +128,10 @@ def _lookup_provider_charge(provider_key: str) -> dict[str, Any] | None:
     resp = get_http().get(f"{PAYMENT_API_URL}/charges", params={"idempotency_key": provider_key})
     if resp.status_code != 200:
         return None
-    items = resp.json()
+    try:
+        items = resp.json()
+    except ValueError:
+        return None
     if isinstance(items, list) and len(items) > 0:
         return items[0]
     return None
@@ -187,7 +190,21 @@ def _reconcile_and_finish(
                             (f"http_{pay_resp.status_code}", idem_key),
                         )
                 raise HTTPException(status_code=502, detail="payment provider error; retry safely")
-            existing_charge = pay_resp.json()
+            try:
+                existing_charge = pay_resp.json()
+            except ValueError as exc:
+                with conn_pool.connection() as conn:
+                    with conn.transaction():
+                        conn.execute(
+                            """
+                            UPDATE checkout_requests
+                            SET status = 'RECONCILIATION_REQUIRED', last_error = 'invalid_json',
+                                processing_lease_until = NULL, updated_at = now()
+                            WHERE idempotency_key = %s AND status IN ('PAYMENT_PENDING', 'RECONCILIATION_REQUIRED')
+                            """,
+                            (idem_key,),
+                        )
+                raise HTTPException(status_code=502, detail="invalid payment provider response; retry safely") from exc
 
         if existing_charge["status"] == "declined":
             _fail_payment_and_release_stock(conn_pool, idem_key, row["product_id"], row["quantity"])
@@ -217,9 +234,13 @@ def _reconcile_and_finish(
                     raise HTTPException(status_code=500, detail="checkout request disappeared")
                 if locked["status"] == "ORDER_COMPLETED" and locked["order_id"] is not None:
                     order_row = conn.execute("SELECT * FROM orders WHERE id = %s", (locked["order_id"],)).fetchone()
+                    if order_row is None:
+                        raise HTTPException(status_code=500, detail="completed order row missing")
                     response.headers["X-Idempotent-Replay"] = "true"
                     response.status_code = 200
                     return serialize_row(order_row)
+                if locked["status"] not in {"PAYMENT_CONFIRMED", "RECOVERY_PENDING"}:
+                    raise HTTPException(status_code=409, detail=f"checkout cannot complete from state: {locked['status']}")
 
                 order_id = uuid.uuid4()
                 order_row = conn.execute(
@@ -260,7 +281,7 @@ def _fail_payment_and_release_stock(conn_pool: ConnectionPool, idem_key: str, pr
                 "SELECT status, reserved_inventory FROM checkout_requests WHERE idempotency_key = %s FOR UPDATE",
                 (idem_key,),
             ).fetchone()
-            if locked is None or locked["status"] in {"ORDER_COMPLETED", "PAYMENT_FAILED"}:
+            if locked is None or locked["status"] not in {"PAYMENT_PENDING", "RECONCILIATION_REQUIRED"}:
                 return
             if locked["reserved_inventory"]:
                 conn.execute(
@@ -299,7 +320,7 @@ def _handle_correct(
                     customer_id, product_id, quantity, amount_minor, currency,
                     reserved_inventory, processing_lease_until
                 )
-                VALUES (%s, %s, %s, 'NEW', %s, %s, %s, %s, %s, FALSE, now() + interval '5 seconds')
+                VALUES (%s, %s, %s, 'NEW', %s, %s, %s, %s, %s, FALSE, now() + interval '15 seconds')
                 ON CONFLICT (idempotency_key) DO NOTHING
                 RETURNING *
                 """,
@@ -349,6 +370,8 @@ def _handle_correct(
                     raise HTTPException(status_code=409, detail="Idempotency-Key reused with different payload")
                 if existing["status"] == "ORDER_COMPLETED" and existing["order_id"] is not None:
                     order_row = conn.execute("SELECT * FROM orders WHERE id = %s", (existing["order_id"],)).fetchone()
+                    if order_row is None:
+                        raise HTTPException(status_code=500, detail="completed order row missing")
                     response.headers["X-Idempotent-Replay"] = "true"
                     response.status_code = 200
                     return serialize_row(order_row)
@@ -359,7 +382,7 @@ def _handle_correct(
                 in_flight = conn.execute(
                     """
                     UPDATE checkout_requests
-                    SET processing_lease_until = now() + interval '5 seconds', updated_at = now()
+                    SET processing_lease_until = now() + interval '15 seconds', updated_at = now()
                     WHERE idempotency_key = %s
                       AND (processing_lease_until IS NULL OR processing_lease_until <= now())
                     RETURNING *

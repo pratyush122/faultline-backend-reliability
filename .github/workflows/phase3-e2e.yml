@@ -4,20 +4,40 @@ on:
   push:
     branches: [main]
     paths:
+      - "go.mod"
+      - "go.sum"
+      - "cmd/faultline/**"
       - "cmd/httpproxy/**"
+      - "cmd/netrelay/**"
+      - "internal/config/**"
+      - "internal/domain/**"
+      - "internal/invariants/**"
       - "internal/proxy/http/**"
-      - "internal/sandbox/**"
+      - "internal/reports/**"
       - "internal/runner/**"
+      - "internal/sandbox/**"
+      - "internal/telemetry/**"
       - "configs/examples/payment-response-dropped.yaml"
+      - "demo/**"
       - ".github/workflows/phase3-e2e.yml"
   pull_request:
     branches: [main]
     paths:
+      - "go.mod"
+      - "go.sum"
+      - "cmd/faultline/**"
       - "cmd/httpproxy/**"
+      - "cmd/netrelay/**"
+      - "internal/config/**"
+      - "internal/domain/**"
+      - "internal/invariants/**"
       - "internal/proxy/http/**"
-      - "internal/sandbox/**"
+      - "internal/reports/**"
       - "internal/runner/**"
+      - "internal/sandbox/**"
+      - "internal/telemetry/**"
       - "configs/examples/payment-response-dropped.yaml"
+      - "demo/**"
       - ".github/workflows/phase3-e2e.yml"
   workflow_dispatch:
 
@@ -79,6 +99,24 @@ jobs:
           ./bin/faultline run --out artifacts/c09-504-correct /tmp/c09-504.yaml
           jq -e '.verdict == "PASS"' artifacts/c09-504-correct/report.json
           jq -e 'any(.events[]; .component == "payment_proxy" and .type == "fault_triggered" and .payload.http_status == 504)' artifacts/c09-504-correct/report.json
+
+      - name: Verify control port :19001 is unreachable from target app network
+        run: |
+          docker network create --internal test-iso-net
+          docker network create test-mgmt-net
+          docker run -d --name test-proxy --network test-iso-net --network-alias payment-proxy \
+            -e FAULTLINE_CONTROL_TOKEN=tok-check \
+            faultline/httpproxy:local -listen :8080 -control :19001 -control-bind-mgmt -upstream http://127.0.0.1:8001
+          docker network connect test-mgmt-net test-proxy
+          sleep 1
+          # App on test-iso-net must NOT be able to reach payment-proxy:19001.
+          if docker run --rm --network test-iso-net python:3.12-slim python -c "import urllib.request; urllib.request.urlopen('http://payment-proxy:19001/events', timeout=2)"; then
+            echo "ERROR: target app reached control port 19001!"
+            docker rm -f test-proxy && docker network rm test-iso-net test-mgmt-net
+            exit 1
+          fi
+          docker rm -f test-proxy
+          docker network rm test-iso-net test-mgmt-net
 
       - name: Verify zero leaked Faultline-managed Docker resources
         run: |

@@ -35,27 +35,95 @@ func OpenReadOnlyPool(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
 	return pool, nil
 }
 
-// ValidateSingleStatement rejects empty queries and obvious multi-statement SQL strings.
+// ValidateSingleStatement rejects empty queries and multi-statement SQL strings,
+// ignoring semicolons inside single-quoted literals, dollar-quoted blocks, and SQL comments.
 func ValidateSingleStatement(sql string) error {
 	trimmed := strings.TrimSpace(sql)
 	if trimmed == "" {
 		return errors.New("SQL query is empty")
 	}
-	// Strip single trailing semicolon and reject any remaining semicolons outside single quotes.
 	trimmed = strings.TrimSuffix(trimmed, ";")
 	inQuote := false
+	inLineComment := false
+	inBlockComment := false
+	dollarTag := ""
+
 	for i := 0; i < len(trimmed); i++ {
 		ch := trimmed[i]
-		if ch == '\'' {
-			if i+1 < len(trimmed) && trimmed[i+1] == '\'' {
-				i++
-				continue
+		if inLineComment {
+			if ch == '\n' {
+				inLineComment = false
 			}
-			inQuote = !inQuote
+			continue
 		}
-		if ch == ';' && !inQuote {
+		if inBlockComment {
+			if ch == '*' && i+1 < len(trimmed) && trimmed[i+1] == '/' {
+				inBlockComment = false
+				i++
+			}
+			continue
+		}
+		if dollarTag != "" {
+			if strings.HasPrefix(trimmed[i:], dollarTag) {
+				i += len(dollarTag) - 1
+				dollarTag = ""
+			}
+			continue
+		}
+		if inQuote {
+			if ch == '\'' {
+				if i+1 < len(trimmed) && trimmed[i+1] == '\'' {
+					i++
+					continue
+				}
+				inQuote = false
+			}
+			continue
+		}
+
+		if ch == '-' && i+1 < len(trimmed) && trimmed[i+1] == '-' {
+			inLineComment = true
+			i++
+			continue
+		}
+		if ch == '/' && i+1 < len(trimmed) && trimmed[i+1] == '*' {
+			inBlockComment = true
+			i++
+			continue
+		}
+		if ch == '\'' {
+			inQuote = true
+			continue
+		}
+		if ch == '$' {
+			end := strings.IndexByte(trimmed[i+1:], '$')
+			if end >= 0 {
+				tag := trimmed[i : i+end+2]
+				if isDollarTag(tag) {
+					dollarTag = tag
+					i += len(tag) - 1
+					continue
+				}
+			}
+		}
+		if ch == ';' {
 			return errors.New("multi-statement invariant queries are forbidden")
 		}
 	}
 	return nil
+}
+
+func isDollarTag(tag string) bool {
+	if len(tag) < 2 || tag[0] != '$' || tag[len(tag)-1] != '$' {
+		return false
+	}
+	inner := tag[1 : len(tag)-1]
+	for i := 0; i < len(inner); i++ {
+		c := inner[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (i > 0 && c >= '0' && c <= '9') {
+			continue
+		}
+		return false
+	}
+	return true
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	crand "crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -22,9 +24,12 @@ import (
 )
 
 const (
-	DefaultMaxBodyBytes = 1 << 20 // 1 MiB
-	MaxDelayDuration    = 60 * time.Second
-	CorrelationHeader   = "X-Faultline-Correlation-ID"
+	DefaultMaxBodyBytes   = 1 << 20 // 1 MiB
+	DefaultMaxEvents      = 10_000
+	MaxRules              = 100
+	MaxCorrelationIDBytes = 128
+	MaxDelayDuration      = 60 * time.Second
+	CorrelationHeader     = "X-Faultline-Correlation-ID"
 )
 
 // FaultMatch specifies optional HTTP predicates for matching a fault rule.
@@ -49,7 +54,11 @@ type FaultRule struct {
 	Probability float64    `json:"probability,omitempty"` // 0 or 1 means always when occurrence matches.
 }
 
-// Validate checks rule fields, action enums, and bounded delays/statuses.
+var validMethods = map[string]struct{}{
+	"GET": {}, "POST": {}, "PUT": {}, "PATCH": {}, "DELETE": {}, "HEAD": {}, "OPTIONS": {},
+}
+
+// Validate checks rule fields, action enums, match predicates, and bounded delays/statuses.
 func (r *FaultRule) Validate() error {
 	switch r.Event {
 	case "before_request", "request_received", "before_response", "response_received":
@@ -80,8 +89,20 @@ func (r *FaultRule) Validate() error {
 	if r.Probability < 0 || r.Probability > 1 {
 		return fmt.Errorf("probability must be in [0, 1], got %v", r.Probability)
 	}
-	if r.Match.Path != "" && !strings.HasPrefix(r.Match.Path, "/") {
-		return fmt.Errorf("match.path must start with '/': %q", r.Match.Path)
+	if r.Match.Method != "" {
+		if _, ok := validMethods[strings.ToUpper(r.Match.Method)]; !ok {
+			return fmt.Errorf("unsupported match.method %q", r.Match.Method)
+		}
+	}
+	if r.Match.Status != 0 && (r.Match.Status < 100 || r.Match.Status > 599) {
+		return fmt.Errorf("invalid match.status %d", r.Match.Status)
+	}
+	if r.Match.Path != "" {
+		lower := strings.ToLower(r.Match.Path)
+		if !strings.HasPrefix(r.Match.Path, "/") || strings.Contains(r.Match.Path, "..") ||
+			strings.Contains(r.Match.Path, "\\") || strings.Contains(lower, "%2e%2e") {
+			return fmt.Errorf("unsafe match.path %q", r.Match.Path)
+		}
 	}
 	return nil
 }
@@ -91,6 +112,7 @@ type Stats struct {
 	ForwardedRequests int `json:"forwarded_requests"`
 	MatchedEvents     int `json:"matched_events"`
 	TriggeredFaults   int `json:"triggered_faults"`
+	DroppedEvents     int `json:"dropped_events"`
 }
 
 // FaultHook is invoked synchronously when a rule matches (used by Phase 4 crash controller).
@@ -104,35 +126,42 @@ type Options struct {
 	Seed         int64
 	Timeout      time.Duration
 	MaxBodyBytes int64
+	MaxEvents    int
+	ControlToken string
 	Rules        []FaultRule
 	Hook         FaultHook
 	StartTime    time.Time
 }
 
 // Proxy forwards HTTP traffic to Upstream while observing events and injecting configured faults.
-// Keep ControlHandler() bound strictly to an internal management listener, never the target app network.
+// Bind ControlHandler() strictly to a management listener and configure ControlToken.
 type Proxy struct {
 	runID        string
 	component    string
 	upstream     *url.URL
 	client       *http.Client
 	maxBodyBytes int64
+	maxEvents    int
+	controlToken []byte
 	hook         FaultHook
 	start        time.Time
 
-	mu      sync.Mutex
-	rules   []FaultRule
-	hits    []int
-	rng     *mrand.Rand
-	seq     uint64
-	events  []domain.Event
-	stats   Stats
+	mu     sync.Mutex
+	rules  []FaultRule
+	hits   []int
+	rng    *mrand.Rand
+	seq    uint64
+	events []domain.Event
+	stats  Stats
 }
 
 // New constructs a validated HTTP fault proxy.
 func New(opts Options) (*Proxy, error) {
 	if opts.Upstream == nil || (opts.Upstream.Scheme != "http" && opts.Upstream.Scheme != "https") {
 		return nil, errors.New("upstream must be a valid http or https URL")
+	}
+	if len(opts.Rules) > MaxRules {
+		return nil, fmt.Errorf("too many rules (%d > %d)", len(opts.Rules), MaxRules)
 	}
 	for i := range opts.Rules {
 		if err := opts.Rules[i].Validate(); err != nil {
@@ -146,6 +175,10 @@ func New(opts Options) (*Proxy, error) {
 	maxBody := opts.MaxBodyBytes
 	if maxBody <= 0 {
 		maxBody = DefaultMaxBodyBytes
+	}
+	maxEvents := opts.MaxEvents
+	if maxEvents <= 0 {
+		maxEvents = DefaultMaxEvents
 	}
 	component := opts.Component
 	if component == "" {
@@ -163,16 +196,24 @@ func New(opts Options) (*Proxy, error) {
 	rulesCopy := make([]FaultRule, len(opts.Rules))
 	copy(rulesCopy, opts.Rules)
 
+	var tok []byte
+	if opts.ControlToken != "" {
+		tok = []byte(opts.ControlToken)
+	}
+
 	return &Proxy{
 		runID:        opts.RunID,
 		component:    component,
 		upstream:     opts.Upstream,
 		client:       &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		maxBodyBytes: maxBody,
+		maxEvents:    maxEvents,
+		controlToken: tok,
 		hook:         opts.Hook,
 		start:        start,
 		rules:        rulesCopy,
 		hits:         make([]int, len(rulesCopy)),
+		events:       make([]domain.Event, 0),
 		rng:          mrand.New(mrand.NewPCG(uint64(seed), uint64(seed)^0x9e3779b97f4a7c15)),
 	}, nil
 }
@@ -180,6 +221,7 @@ func New(opts Options) (*Proxy, error) {
 // ServeHTTP handles data-plane proxied requests.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	corrID := correlationIDFor(r)
+	cleanPath := cleanURLPath(r.URL.Path)
 	reqHeaders := flattenHeaders(r.Header)
 
 	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, p.maxBodyBytes+1))
@@ -195,23 +237,23 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	p.record(corrID, "request_received", map[string]any{
 		"method":  r.Method,
-		"path":    r.URL.Path,
+		"path":    cleanPath,
 		"headers": telemetry.RedactHeaders(reqHeaders),
 	})
 
-	if rule, ok := p.matchAndTrigger("before_request", r.Method, r.URL.Path, 0, r.Header); ok {
-		if p.applyFault(w, r, rule, corrID, 0) {
+	if rule, ok := p.matchAndTrigger("before_request", r.Method, cleanPath, 0, r.Header); ok {
+		if p.applyFault(w, r, rule, corrID, cleanPath, 0) {
 			return
 		}
 	}
-	if rule, ok := p.matchAndTrigger("request_received", r.Method, r.URL.Path, 0, r.Header); ok {
-		if p.applyFault(w, r, rule, corrID, 0) {
+	if rule, ok := p.matchAndTrigger("request_received", r.Method, cleanPath, 0, r.Header); ok {
+		if p.applyFault(w, r, rule, corrID, cleanPath, 0) {
 			return
 		}
 	}
 
 	targetURL := *p.upstream
-	targetURL.Path = singleJoiningSlash(p.upstream.Path, r.URL.Path)
+	targetURL.Path = singleJoiningSlash(p.upstream.Path, cleanPath)
 	targetURL.RawQuery = r.URL.RawQuery
 
 	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL.String(), bytes.NewReader(bodyBytes))
@@ -228,7 +270,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		p.record(corrID, "upstream_error", map[string]any{
 			"method":      r.Method,
-			"path":        r.URL.Path,
+			"path":        cleanPath,
 			"duration_ms": durMS,
 			"error":       telemetry.SafeError(err),
 		})
@@ -253,19 +295,19 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	p.record(corrID, "response_received", map[string]any{
 		"method":      r.Method,
-		"path":        r.URL.Path,
+		"path":        cleanPath,
 		"status":      upResp.StatusCode,
 		"duration_ms": durMS,
 		"headers":     telemetry.RedactHeaders(flattenHeaders(upResp.Header)),
 	})
 
-	if rule, ok := p.matchAndTrigger("response_received", r.Method, r.URL.Path, upResp.StatusCode, r.Header); ok {
-		if p.applyFault(w, r, rule, corrID, upResp.StatusCode) {
+	if rule, ok := p.matchAndTrigger("response_received", r.Method, cleanPath, upResp.StatusCode, r.Header); ok {
+		if p.applyFault(w, r, rule, corrID, cleanPath, upResp.StatusCode) {
 			return
 		}
 	}
-	if rule, ok := p.matchAndTrigger("before_response", r.Method, r.URL.Path, upResp.StatusCode, r.Header); ok {
-		if p.applyFault(w, r, rule, corrID, upResp.StatusCode) {
+	if rule, ok := p.matchAndTrigger("before_response", r.Method, cleanPath, upResp.StatusCode, r.Header); ok {
+		if p.applyFault(w, r, rule, corrID, cleanPath, upResp.StatusCode) {
 			return
 		}
 	}
@@ -276,9 +318,14 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(respBody)
 }
 
-func (p *Proxy) matchAndTrigger(event, method, path string, status int, reqHeaders http.Header) (FaultRule, bool) {
+// matchAndTrigger advances hit counters for ALL matching rules so overlapping rules never drift,
+// and returns the first rule whose occurrence (and optional probability) fires.
+func (p *Proxy) matchAndTrigger(event, method, cleanPath string, status int, reqHeaders http.Header) (FaultRule, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+
+	var fired FaultRule
+	didFire := false
 
 	for i, rule := range p.rules {
 		if rule.Component != "" && rule.Component != p.component {
@@ -290,7 +337,7 @@ func (p *Proxy) matchAndTrigger(event, method, path string, status int, reqHeade
 		if rule.Match.Method != "" && !strings.EqualFold(rule.Match.Method, method) {
 			continue
 		}
-		if rule.Match.Path != "" && rule.Match.Path != path {
+		if rule.Match.Path != "" && cleanURLPath(rule.Match.Path) != cleanPath {
 			continue
 		}
 		if rule.Match.Status != 0 && rule.Match.Status != status {
@@ -302,27 +349,28 @@ func (p *Proxy) matchAndTrigger(event, method, path string, status int, reqHeade
 
 		p.hits[i]++
 		p.stats.MatchedEvents++
-		if p.hits[i] != rule.Occurrence {
+		if didFire || p.hits[i] != rule.Occurrence {
 			continue
 		}
 		if rule.Probability > 0 && rule.Probability < 1 && p.rng.Float64() >= rule.Probability {
 			continue
 		}
 		p.stats.TriggeredFaults++
-		return rule, true
+		fired = rule
+		didFire = true
 	}
-	return FaultRule{}, false
+	return fired, didFire
 }
 
 // applyFault executes the matched action. Returns true when response handling must stop.
-func (p *Proxy) applyFault(w http.ResponseWriter, r *http.Request, rule FaultRule, corrID string, upstreamStatus int) bool {
+func (p *Proxy) applyFault(w http.ResponseWriter, r *http.Request, rule FaultRule, corrID, cleanPath string, upstreamStatus int) bool {
 	ev := p.record(corrID, "fault_triggered", map[string]any{
 		"rule_id":         rule.ID,
 		"event":           rule.Event,
 		"action":          rule.Action,
 		"occurrence":      rule.Occurrence,
 		"method":          r.Method,
-		"path":            r.URL.Path,
+		"path":            cleanPath,
 		"upstream_status": upstreamStatus,
 		"http_status":     rule.HTTPStatus,
 		"delay":           rule.Delay,
@@ -377,7 +425,8 @@ func abruptClose(w http.ResponseWriter) {
 	_ = conn.Close()
 }
 
-// ControlHandler exposes management endpoints strictly for Faultline's control network.
+// ControlHandler exposes management endpoints strictly for Faultline's control plane.
+// When ControlToken is configured, every route requires Authorization: Bearer <token>.
 func (p *Proxy) ControlHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
@@ -397,6 +446,11 @@ func (p *Proxy) ControlHandler() http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
+		var trailing any
+		if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unexpected trailing JSON data"})
+			return
+		}
 		if err := p.SetRules(rules); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
@@ -407,11 +461,30 @@ func (p *Proxy) ControlHandler() http.Handler {
 		_ = p.SetRules(nil)
 		writeJSON(w, http.StatusOK, map[string]any{"armed": 0})
 	})
-	return mux
+
+	if len(p.controlToken) == 0 {
+		return mux
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		if !strings.HasPrefix(auth, "Bearer ") {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		provided := []byte(strings.TrimPrefix(auth, "Bearer "))
+		if subtle.ConstantTimeCompare(provided, p.controlToken) != 1 {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 // SetRules validates and replaces active fault rules, resetting occurrence counters.
 func (p *Proxy) SetRules(rules []FaultRule) error {
+	if len(rules) > MaxRules {
+		return fmt.Errorf("too many rules (%d > %d)", len(rules), MaxRules)
+	}
 	for i := range rules {
 		if err := rules[i].Validate(); err != nil {
 			return fmt.Errorf("rule %d: %w", i, err)
@@ -425,7 +498,7 @@ func (p *Proxy) SetRules(rules []FaultRule) error {
 	return nil
 }
 
-// Events returns a copy of recorded monotonic proxy events.
+// Events returns a non-nil copy of recorded monotonic proxy events.
 func (p *Proxy) Events() []domain.Event {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -461,6 +534,10 @@ func (p *Proxy) record(corrID, eventType string, payload any) domain.Event {
 		OccurredAt:    time.Now().UTC(),
 		Payload:       raw,
 	}
+	if len(p.events) >= p.maxEvents {
+		p.stats.DroppedEvents++
+		return ev
+	}
 	p.events = append(p.events, ev)
 	return ev
 }
@@ -478,8 +555,20 @@ var hopByHopHeaders = map[string]struct{}{
 }
 
 func copyHeaders(dst, src http.Header) {
+	dynamicHop := make(map[string]struct{})
+	for _, connVal := range src.Values("Connection") {
+		for _, tok := range strings.Split(connVal, ",") {
+			if name := http.CanonicalHeaderKey(strings.TrimSpace(tok)); name != "" {
+				dynamicHop[name] = struct{}{}
+			}
+		}
+	}
 	for k, vals := range src {
-		if _, skip := hopByHopHeaders[http.CanonicalHeaderKey(k)]; skip {
+		canon := http.CanonicalHeaderKey(k)
+		if _, skip := hopByHopHeaders[canon]; skip {
+			continue
+		}
+		if _, skip := dynamicHop[canon]; skip {
 			continue
 		}
 		for _, v := range vals {
@@ -496,16 +585,42 @@ func flattenHeaders(h http.Header) map[string]string {
 	return out
 }
 
-func correlationIDFor(r *http.Request) string {
-	if id := strings.TrimSpace(r.Header.Get(CorrelationHeader)); id != "" {
-		return id
+func cleanURLPath(raw string) string {
+	if raw == "" {
+		return "/"
 	}
-	if key := strings.TrimSpace(r.Header.Get("Idempotency-Key")); key != "" {
-		return key
+	cleaned := path.Clean("/" + raw)
+	if strings.HasSuffix(raw, "/") && cleaned != "/" {
+		cleaned += "/"
+	}
+	return cleaned
+}
+
+func correlationIDFor(r *http.Request) string {
+	for _, candidate := range []string{r.Header.Get(CorrelationHeader), r.Header.Get("Idempotency-Key")} {
+		if safe := sanitizeCorrID(candidate); safe != "" {
+			return safe
+		}
 	}
 	b := make([]byte, 6)
 	_, _ = crand.Read(b)
 	return "req-" + hex.EncodeToString(b)
+}
+
+func sanitizeCorrID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > MaxCorrelationIDBytes {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == ':' {
+			continue
+		}
+		return ""
+	}
+	return s
 }
 
 func singleJoiningSlash(a, b string) string {

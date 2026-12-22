@@ -3,42 +3,64 @@ package telemetry
 import (
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 )
 
 const RedactedValue = "[REDACTED]"
 
-var sensitiveKeys = map[string]struct{}{
-	"authorization":       {},
-	"proxy-authorization": {},
-	"cookie":              {},
-	"set-cookie":          {},
-	"x-api-key":           {},
-	"api-key":             {},
-	"api_key":             {},
-	"apikey":              {},
-	"password":            {},
-	"passwd":              {},
-	"secret":              {},
-	"token":               {},
-	"access_token":        {},
-	"refresh_token":       {},
-	"github_token":        {},
-	"client_secret":       {},
-	"private_key":         {},
-	"card_number":         {},
-	"cvv":                 {},
-	"cvc":                 {},
-	"pan":                 {},
-}
+var (
+	dsnURLPattern     = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://[^\s:@/]+:)([^\s@/]+)(@)`)
+	keywordPassRe     = regexp.MustCompile(`(?i)(\bpassword\s*=\s*)(?:'[^']*'|"[^"]*"|[^\s]+)`)
+	sensitiveExactSet = map[string]struct{}{
+		"authorization":       {},
+		"proxy-authorization": {},
+		"cookie":              {},
+		"set-cookie":          {},
+		"x-api-key":           {},
+		"api-key":             {},
+		"api_key":             {},
+		"apikey":              {},
+		"password":            {},
+		"passwd":              {},
+		"secret":              {},
+		"token":               {},
+		"access_token":        {},
+		"refresh_token":       {},
+		"github_token":        {},
+		"client_secret":       {},
+		"private_key":         {},
+		"card_number":         {},
+		"cvv":                 {},
+		"cvc":                 {},
+		"pan":                 {},
+	}
+	sensitiveSubstrings = []string{
+		"password",
+		"passwd",
+		"secret",
+		"token",
+		"api_key",
+		"api-key",
+		"authorization",
+		"cookie",
+		"card_number",
+		"card-number",
+		"private_key",
+		"private-key",
+		"client_secret",
+		"client-secret",
+		"signature",
+	}
+)
 
 // IsSensitiveKey reports whether a header or object key should be redacted.
 func IsSensitiveKey(key string) bool {
 	norm := strings.ToLower(strings.TrimSpace(key))
-	if _, ok := sensitiveKeys[norm]; ok {
+	if _, ok := sensitiveExactSet[norm]; ok {
 		return true
 	}
-	for _, marker := range []string{"password", "secret", "token", "api_key", "api-key", "authorization", "cookie", "card_number"} {
+	for _, marker := range sensitiveSubstrings {
 		if strings.Contains(norm, marker) {
 			return true
 		}
@@ -62,7 +84,7 @@ func RedactHeaders(headers map[string]string) map[string]string {
 	return out
 }
 
-// RedactValue recursively redacts sensitive keys and DSN passwords inside maps and slices.
+// RedactAny recursively redacts sensitive keys and DSN passwords inside maps and slices.
 func RedactAny(v any) any {
 	switch t := v.(type) {
 	case map[string]any:
@@ -75,10 +97,40 @@ func RedactAny(v any) any {
 			out[k] = RedactAny(val)
 		}
 		return out
+	case map[string]string:
+		out := make(map[string]any, len(t))
+		for k, val := range t {
+			if IsSensitiveKey(k) {
+				out[k] = RedactedValue
+				continue
+			}
+			out[k] = RedactDSN(val)
+		}
+		return out
 	case []any:
 		out := make([]any, len(t))
 		for i, item := range t {
 			out[i] = RedactAny(item)
+		}
+		return out
+	case []string:
+		out := make([]any, len(t))
+		for i, item := range t {
+			out[i] = RedactDSN(item)
+		}
+		return out
+	case url.Values:
+		out := make(map[string]any, len(t))
+		for k, vals := range t {
+			if IsSensitiveKey(k) {
+				out[k] = RedactedValue
+				continue
+			}
+			cp := make([]string, len(vals))
+			for i, s := range vals {
+				cp[i] = RedactDSN(s)
+			}
+			out[k] = cp
 		}
 		return out
 	case string:
@@ -88,22 +140,11 @@ func RedactAny(v any) any {
 	}
 }
 
-// RedactDSN masks userinfo passwords inside URL/DSN strings such as postgres://user:pass@host/db.
+// RedactDSN masks userinfo passwords in URL/DSN substrings and libpq password=... tokens anywhere in text.
 func RedactDSN(s string) string {
-	trimmed := strings.TrimSpace(s)
-	if !strings.Contains(trimmed, "://") || !strings.Contains(trimmed, "@") {
-		return s
-	}
-	u, err := url.Parse(trimmed)
-	if err != nil || u.User == nil {
-		return s
-	}
-	if _, hasPass := u.User.Password(); !hasPass {
-		return s
-	}
-	u.User = url.UserPassword(u.User.Username(), RedactedValue)
-	// url.URL percent-encodes brackets; keep marker readable.
-	return strings.ReplaceAll(u.String(), "%5BREDACTED%5D", RedactedValue)
+	out := dsnURLPattern.ReplaceAllString(s, "${1}"+RedactedValue+"${3}")
+	out = keywordPassRe.ReplaceAllString(out, "${1}"+RedactedValue)
+	return out
 }
 
 // SafeError returns an error message with embedded DSN passwords redacted.

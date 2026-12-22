@@ -16,9 +16,9 @@ Faultline is a language-independent, data-aware backend reliability testing plat
 
 ## Status
 
-**Current phase:** Phase 0 — Foundation (repository skeleton, JSON Schema Draft 2020-12 config validation, structured logging with secret redaction, CLI skeleton, Compose PostgreSQL 18 definition, CI workflow, architecture & threat model docs).
+**Current phase:** Phase 3 complete (foundation, demo apps, Docker sandbox runner, read-only invariants, HTTP fault proxy `C09`). Preparing Phase 4 (crash engine & replay artifact).
 
-Future phases (demo checkout app, Docker runner, HTTP/PG fault proxies, crash/duplicate/deploy engines, replay/minimization, API/queue, dashboard, and GitHub integration) are **not implemented yet** — see [Roadmap](#roadmap).
+See [Roadmap](#roadmap) for remaining phases.
 
 ---
 
@@ -56,9 +56,9 @@ Control-plane metadata and target application databases remain strictly separate
 
 ---
 
-## Quickstart (Phase 0)
+## Quickstart
 
-Requirements for Phase 0: **Go 1.27+** (Docker + WSL2 are required starting in Phase 1/2).
+Requirements: **Go 1.27+** (Docker is required for `faultline run`; unit tests run without Docker).
 
 ```powershell
 # Inspect environment and prerequisites

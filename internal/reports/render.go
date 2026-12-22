@@ -23,6 +23,7 @@ const htmlReportTemplate = `<!doctype html>
     .PASS { background: rgba(34,197,94,0.18); color: #22C55E; }
     .FAIL { background: rgba(239,68,68,0.18); color: #EF4444; }
     .ERROR, .INCONCLUSIVE { background: rgba(245,158,11,0.18); color: #F59E0B; }
+    .SKIPPED { background: rgba(148,163,184,0.18); color: #94A3B8; }
     table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
     th, td { text-align: left; padding: 0.55rem; border-bottom: 1px solid #293548; }
     code { font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 0.85rem; }
@@ -55,7 +56,7 @@ const htmlReportTemplate = `<!doctype html>
   <div class="card">
     <h2>Requests</h2>
     <table>
-      <thead><tr><th>#</th><th>Method</th><th>Path</th><th>Status</th><th>Duration</th><th>Key</th></tr></thead>
+      <thead><tr><th>#</th><th>Method</th><th>Path</th><th>Status</th><th>Duration</th><th>Key</th><th>Error</th></tr></thead>
       <tbody>
       {{range .Requests}}
         <tr>
@@ -65,11 +66,31 @@ const htmlReportTemplate = `<!doctype html>
           <td>{{.StatusCode}}</td>
           <td>{{.DurationMS}} ms</td>
           <td><code>{{.IdempotencyKey}}</code></td>
+          <td>{{.Error}}</td>
         </tr>
       {{end}}
       </tbody>
     </table>
   </div>
+  {{if .Containers}}
+  <div class="card">
+    <h2>Containers</h2>
+    <table>
+      <thead><tr><th>Name</th><th>Role</th><th>Status</th><th>Exit Code</th><th>OOM Killed</th></tr></thead>
+      <tbody>
+      {{range .Containers}}
+        <tr>
+          <td><code>{{.Name}}</code></td>
+          <td><code>{{.Role}}</code></td>
+          <td>{{.Status}}</td>
+          <td>{{.ExitCode}}</td>
+          <td>{{.OOMKilled}}</td>
+        </tr>
+      {{end}}
+      </tbody>
+    </table>
+  </div>
+  {{end}}
   <div class="card">
     <h2>Event Timeline ({{len .Events}} events)</h2>
     <table>
@@ -136,41 +157,51 @@ func WriteArtifacts(outDir string, r *domain.RunReport) ([]string, error) {
 	jsonPath := filepath.Join(outDir, "report.json")
 	eventsPath := filepath.Join(outDir, "events.jsonl")
 	htmlPath := filepath.Join(outDir, "report.html")
-	r.Artifacts = []string{jsonPath, eventsPath, htmlPath}
+	artifacts := []string{jsonPath, eventsPath, htmlPath}
+	prevArtifacts := r.Artifacts
+	r.Artifacts = artifacts
 
 	jBytes, err := json.MarshalIndent(r, "", "  ")
 	if err != nil {
+		r.Artifacts = prevArtifacts
 		return nil, fmt.Errorf("marshal report.json: %w", err)
 	}
 	if err := os.WriteFile(jsonPath, jBytes, 0o600); err != nil {
+		r.Artifacts = prevArtifacts
 		return nil, fmt.Errorf("write report.json: %w", err)
 	}
 
 	ef, err := os.OpenFile(eventsPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
+		r.Artifacts = prevArtifacts
 		return nil, fmt.Errorf("create events.jsonl: %w", err)
 	}
 	enc := json.NewEncoder(ef)
 	for _, ev := range r.Events {
 		if err := enc.Encode(ev); err != nil {
 			_ = ef.Close()
+			r.Artifacts = prevArtifacts
 			return nil, fmt.Errorf("write event line: %w", err)
 		}
 	}
 	if err := ef.Close(); err != nil {
+		r.Artifacts = prevArtifacts
 		return nil, fmt.Errorf("close events.jsonl: %w", err)
 	}
 
 	hf, err := os.OpenFile(htmlPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
+		r.Artifacts = prevArtifacts
 		return nil, fmt.Errorf("create report.html: %w", err)
 	}
 	if err := compiledHTML.Execute(hf, r); err != nil {
 		_ = hf.Close()
+		r.Artifacts = prevArtifacts
 		return nil, fmt.Errorf("render report.html: %w", err)
 	}
 	if err := hf.Close(); err != nil {
+		r.Artifacts = prevArtifacts
 		return nil, fmt.Errorf("close report.html: %w", err)
 	}
-	return r.Artifacts, nil
+	return artifacts, nil
 }

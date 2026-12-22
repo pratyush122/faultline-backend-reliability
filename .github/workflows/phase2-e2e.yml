@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
     paths:
+      - "go.mod"
+      - "go.sum"
       - "cmd/**"
       - "internal/**"
       - "configs/**"
@@ -12,6 +14,8 @@ on:
   pull_request:
     branches: [main]
     paths:
+      - "go.mod"
+      - "go.sum"
       - "cmd/**"
       - "internal/**"
       - "configs/**"
@@ -57,11 +61,11 @@ jobs:
           test -f artifacts/correct-run/report.html
           jq -e '.verdict == "PASS" and (.invariants | length == 4) and all(.invariants[]; .verdict == "PASS")' artifacts/correct-run/report.json
 
-      - name: Run buggy-payment with repeated identical request (expect exit 1 and violation caught)
+      - name: Verify correct checkout handles repeated identical key (exit 0)
         run: |
           sed 's/checkout-{{run_id}}-{{request_index}}/checkout-{{run_id}}-dup/' configs/examples/basic-checkout.yaml > /tmp/buggy-dup.yaml
           set +e
-          ./bin/faultline run --out artifacts/buggy-run --repeat 2 --image faultline/checkout:correct /tmp/buggy-dup.yaml
+          ./bin/faultline run --out artifacts/correct-dup-run --repeat 2 --image faultline/checkout:correct /tmp/buggy-dup.yaml
           CODE=$?
           set -e
           test "$CODE" -eq 0

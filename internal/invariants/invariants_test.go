@@ -65,6 +65,12 @@ func TestValidateSingleStatement(t *testing.T) {
 	if err := ValidateSingleStatement("SELECT ';' FROM orders;"); err != nil {
 		t.Fatalf("expected valid quoted semicolon query, got %v", err)
 	}
+	if err := ValidateSingleStatement("SELECT $$a;b$$ FROM orders;"); err != nil {
+		t.Fatalf("expected valid dollar-quoted semicolon query, got %v", err)
+	}
+	if err := ValidateSingleStatement("SELECT 1 -- comment;\n"); err != nil {
+		t.Fatalf("expected comment semicolon to be ignored, got %v", err)
+	}
 	if err := ValidateSingleStatement("SELECT 1; DROP TABLE orders"); err == nil {
 		t.Fatal("expected multi-statement SQL to be rejected")
 	}
@@ -76,6 +82,12 @@ func TestReconcileOrdersAndCharges(t *testing.T) {
 
 	if res := ReconcileOrdersAndCharges([]OrderRow{okOrder}, []ChargeRow{okCharge}); res.Verdict != domain.VerdictPass {
 		t.Fatalf("expected PASS, got %+v", res)
+	}
+
+	swappedOrder := OrderRow{ID: "o1", IdempotencyKey: "k1", AmountMinor: 50000, Currency: "INR", ChargeID: "c1", Status: "COMPLETED"}
+	swappedCharge := ChargeRow{ID: "c1", ReferenceID: "k-other", AmountMinor: 50000, Currency: "INR", Status: "succeeded"}
+	if res := ReconcileOrdersAndCharges([]OrderRow{swappedOrder}, []ChargeRow{swappedCharge}); res.Verdict != domain.VerdictFail {
+		t.Fatalf("expected FAIL for mismatched reference_id, got %+v", res)
 	}
 
 	orphan := ChargeRow{ID: "c2", ReferenceID: "k1", AmountMinor: 50000, Currency: "INR", Status: "succeeded"}
