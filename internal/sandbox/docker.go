@@ -276,12 +276,12 @@ func (m *Manager) Start(ctx context.Context, cfg *config.Config, opts StartOptio
 		appEnv = append(appEnv, fmt.Sprintf("%s=%s", cfg.Dependencies.Payment.EnvVar, paymentTarget))
 	}
 
-	// 5. Start target application STRICTLY on the internal: true network (zero internet egress).
+	// 6. Start target application STRICTLY on the internal: true network (zero internet egress).
 	if err := m.startApp(ctx, cfg, appEnv, memBytes); err != nil {
 		return err
 	}
 
-	// 6. Start lightweight static Go relay bridging 127.0.0.1:<ephemeral> -> app:<port>.
+	// 7. Start lightweight static Go relay bridging 127.0.0.1:<ephemeral> -> app:<port>.
 	relayPort, err := m.startRelay(ctx, relayImage, fmt.Sprintf("app:%d", m.appPort))
 	if err != nil {
 		return err

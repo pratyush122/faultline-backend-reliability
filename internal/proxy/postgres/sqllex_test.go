@@ -37,6 +37,13 @@ func TestClassifySQLStatements(t *testing.T) {
 		{"merge write", "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE", []StmtKind{StmtWrite}},
 		{"prepare transaction is other", "PREPARE TRANSACTION 'tx1'", []StmtKind{StmtOther}},
 		{"commit prepared is commit", "COMMIT PREPARED 'tx1'", []StmtKind{StmtCommit}},
+		{"rollback work to savepoint", "ROLLBACK WORK TO SAVEPOINT sp1", []StmtKind{StmtOther}},
+		{"rollback transaction to savepoint", "ROLLBACK TRANSACTION TO sp1", []StmtKind{StmtOther}},
+		{"abort synonym for rollback", "ABORT;", []StmtKind{StmtRollback}},
+		{"with cte insert is write", "WITH ins AS (INSERT INTO orders VALUES (1) RETURNING *) SELECT * FROM ins;", []StmtKind{StmtWrite}},
+		{"with cte update is write", "WITH upd AS (UPDATE inventory SET stock = 9 RETURNING *) SELECT * FROM upd;", []StmtKind{StmtWrite}},
+		{"with cte read-only select", "WITH x AS (SELECT 1) SELECT * FROM x;", []StmtKind{StmtRead}},
+		{"with cte string literal insert stays read", "WITH x AS (SELECT 'INSERT INTO t') SELECT * FROM x;", []StmtKind{StmtRead}},
 	}
 
 	for _, tc := range cases {

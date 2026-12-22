@@ -39,11 +39,11 @@ func ReadStartupFrame(r *bufio.Reader, maxBytes int) (StartupFrame, error) {
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		return StartupFrame{}, err
 	}
-	msgLen := int(binary.BigEndian.Uint32(hdr[:]))
-	if msgLen < 8 || msgLen > maxBytes {
+	msgLen := uint64(binary.BigEndian.Uint32(hdr[:]))
+	if msgLen < 8 || msgLen > uint64(maxBytes) {
 		return StartupFrame{}, fmt.Errorf("invalid startup packet length: %d (bounds 8..%d)", msgLen, maxBytes)
 	}
-	raw := make([]byte, msgLen)
+	raw := make([]byte, int(msgLen))
 	copy(raw[:4], hdr[:])
 	if _, err := io.ReadFull(r, raw[4:]); err != nil {
 		return StartupFrame{}, err
@@ -64,11 +64,11 @@ func ReadTypedFrame(r *bufio.Reader, maxBytes int) (TypedFrame, error) {
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		return TypedFrame{}, err
 	}
-	msgLen := int(binary.BigEndian.Uint32(hdr[1:5]))
-	if msgLen < 4 || msgLen > maxBytes {
+	msgLen := uint64(binary.BigEndian.Uint32(hdr[1:5]))
+	if msgLen < 4 || msgLen > uint64(maxBytes) {
 		return TypedFrame{}, fmt.Errorf("invalid message length %d for type %q (bounds 4..%d)", msgLen, hdr[0], maxBytes)
 	}
-	raw := make([]byte, 1+msgLen)
+	raw := make([]byte, 1+int(msgLen))
 	copy(raw[:5], hdr[:])
 	if msgLen > 4 {
 		if _, err := io.ReadFull(r, raw[5:]); err != nil {

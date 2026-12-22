@@ -97,10 +97,15 @@ jobs:
             -e POSTGRES_PASSWORD=super_pw_check \
             -e POSTGRES_DB=compat_db \
             postgres:18-alpine
+          ready=0
           for i in $(seq 1 40); do
-            docker exec pg18-compat pg_isready -U compat -d compat_db && break
+            if docker exec pg18-compat pg_isready -U compat -d compat_db; then
+              ready=1
+              break
+            fi
             sleep 0.5
           done
+          test "$ready" -eq 1
           FAULTLINE_CONTROL_TOKEN=compat-tok-1 ./bin/pgproxy \
             -listen 127.0.0.1:15433 -control 127.0.0.1:19102 \
             -upstream 127.0.0.1:15432 -run-id compat-transparent &
@@ -111,11 +116,16 @@ jobs:
             -rules '[{"id":"apg-c06","event":"after_commit_before_ack","action":"close_connection","occurrence":1}]' &
           PGP2=$!
           trap 'kill $PGP1 $PGP2 2>/dev/null || true; docker rm -f pg18-compat 2>/dev/null || true' EXIT
+          proxy_ready=0
           for i in $(seq 1 20); do
-            curl -sf -H "Authorization: Bearer compat-tok-1" http://127.0.0.1:19102/health >/dev/null && \
-            curl -sf -H "Authorization: Bearer compat-tok-2" http://127.0.0.1:19103/health >/dev/null && break
+            if curl -sf -H "Authorization: Bearer compat-tok-1" http://127.0.0.1:19102/health >/dev/null && \
+               curl -sf -H "Authorization: Bearer compat-tok-2" http://127.0.0.1:19103/health >/dev/null; then
+              proxy_ready=1
+              break
+            fi
             sleep 0.25
           done
+          test "$proxy_ready" -eq 1
           DIRECT_PG_DSN="postgresql://compat:super_pw_check@127.0.0.1:15432/compat_db" \
           PROXY_PG_DSN="postgresql://compat:super_pw_check@127.0.0.1:15433/compat_db" \
           PROXY_CTRL_URL="http://127.0.0.1:19102" \
@@ -140,8 +150,8 @@ jobs:
           echo "buggy-commit C06 kill exit code: $CODE"
           test "$CODE" -eq 1
           jq -e '.verdict == "FAIL"' artifacts/c06-kill-buggy/report.json
+          jq -e '.invariants[] | select(.name == "one_order_per_checkout") | .verdict == "FAIL"' artifacts/c06-kill-buggy/report.json
           jq -e '.invariants[] | select(.name == "one_charge_per_checkout") | .verdict == "FAIL"' artifacts/c06-kill-buggy/report.json
-          jq -e '.invariants[] | select(.name == "payment_order_reconciled") | .verdict == "FAIL"' artifacts/c06-kill-buggy/report.json
           jq -e 'any(.events[]; .component == "postgres_proxy" and .type == "fault_triggered" and .payload.boundary == "after_commit_before_ack")' artifacts/c06-kill-buggy/report.json
 
       - name: Test C06 close_connection on buggy-commit (exit 1) and correct occurrence 3 (exit 0)
@@ -155,6 +165,8 @@ jobs:
           echo "buggy-commit C06 close exit code: $BCODE"
           test "$BCODE" -eq 1
           jq -e '.verdict == "FAIL"' artifacts/c06-close-buggy/report.json
+          jq -e '.invariants[] | select(.name == "one_order_per_checkout") | .verdict == "FAIL"' artifacts/c06-close-buggy/report.json
+          jq -e '.invariants[] | select(.name == "one_charge_per_checkout") | .verdict == "FAIL"' artifacts/c06-close-buggy/report.json
 
           sed 's/occurrence: 1/occurrence: 3/' /tmp/c06-close-buggy.yaml > /tmp/c06-close-correct.yaml
           ./bin/faultline run --out artifacts/c06-close-correct /tmp/c06-close-correct.yaml
@@ -178,17 +190,30 @@ jobs:
           docker network connect test-pg-mgmt test-pgproxy
           trap 'docker rm -f test-pgproxy 2>/dev/null || true; docker network rm test-pg-iso test-pg-mgmt 2>/dev/null || true' EXIT
           sleep 1
-          if docker run --rm --network test-pg-iso python:3.12-slim python -c "import urllib.request; urllib.request.urlopen('http://postgres-proxy:19002/events', timeout=2)"; then
-            echo "ERROR: target app reached pgproxy control port 19002!"
-            exit 1
-          fi
+          # Must fail with a connection error (URLError), NOT succeed and NOT return HTTP 401/HTTPError.
+          docker run --rm --network test-pg-iso python:3.12-slim python - <<'PY'
+          import sys, urllib.error, urllib.request
+          req = urllib.request.Request("http://postgres-proxy:19002/events", headers={"Authorization": "Bearer tok-check"})
+          try:
+              urllib.request.urlopen(req, timeout=2)
+              print("ERROR: reached :19002 with 200")
+              sys.exit(1)
+          except urllib.error.HTTPError as e:
+              print(f"ERROR: reached :19002 with HTTP {e.code}")
+              sys.exit(1)
+          except urllib.error.URLError:
+              print("OK: :19002 unreachable from internal network")
+              sys.exit(0)
+          PY
 
       - name: Verify zero leaked Faultline-managed Docker resources
         if: always()
         run: |
-          test -z "$(docker ps -aq --filter label=faultline.managed=true)"
-          test -z "$(docker network ls -q --filter label=faultline.managed=true)"
+          LEAK_C="$(docker ps -aq --filter label=faultline.managed=true)"
+          LEAK_N="$(docker network ls -q --filter label=faultline.managed=true)"
           ./bin/faultline cleanup
+          test -z "$LEAK_C"
+          test -z "$LEAK_N"
 
       - name: Upload Phase 6 artifacts
         if: always()

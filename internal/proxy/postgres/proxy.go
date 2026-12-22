@@ -127,34 +127,127 @@ type pendingCmd struct {
 	syncEpoch uint64
 	batchID   uint64
 	kind      StmtKind
+	chain     bool
+}
+
+type pendingStmtOp struct {
+	syncEpoch uint64
+	name      string
+	stmts     []StmtInfo
+}
+
+type pendingPortalOp struct {
+	syncEpoch uint64
+	name      string
+	stmts     []StmtInfo
+}
+
+type pendingCloseOp struct {
+	syncEpoch  uint64
+	objectType byte
+	name       string
 }
 
 type session struct {
 	id         string
 	clientConn net.Conn
 	upConn     net.Conn
+	ctx        context.Context
+	cancel     context.CancelFunc
+	closeOnce  sync.Once
 
 	mu            sync.Mutex
+	startupDone   bool
 	txStatus      byte
 	nextBatchID   uint64
 	sendSyncEpoch uint64
 	recvSyncEpoch uint64
 	inErrorEpoch  map[uint64]bool
-	preparedStmts map[string][]StmtKind
-	portals       map[string][]StmtKind
+	preparedStmts map[string][]StmtInfo
+	portals       map[string][]StmtInfo
+	pendingParses []pendingStmtOp
+	pendingBinds  []pendingPortalOp
+	pendingCloses []pendingCloseOp
 	execFIFO      []pendingCmd
 }
 
-func newSession(id string, clientConn, upConn net.Conn) *session {
+func newSession(parent context.Context, id string, clientConn, upConn net.Conn) *session {
+	ctx, cancel := context.WithCancel(parent)
 	return &session{
 		id:            id,
 		clientConn:    clientConn,
 		upConn:        upConn,
+		ctx:           ctx,
+		cancel:        cancel,
 		txStatus:      'I',
 		inErrorEpoch:  make(map[uint64]bool),
-		preparedStmts: make(map[string][]StmtKind),
-		portals:       make(map[string][]StmtKind),
+		preparedStmts: make(map[string][]StmtInfo),
+		portals:       make(map[string][]StmtInfo),
 	}
+}
+
+func (s *session) effectiveStmtLocked(name string) []StmtInfo {
+	for i := len(s.pendingCloses) - 1; i >= 0; i-- {
+		op := s.pendingCloses[i]
+		if !s.inErrorEpoch[op.syncEpoch] && op.objectType == 'S' && op.name == name {
+			return nil
+		}
+	}
+	for i := len(s.pendingParses) - 1; i >= 0; i-- {
+		op := s.pendingParses[i]
+		if !s.inErrorEpoch[op.syncEpoch] && op.name == name {
+			return op.stmts
+		}
+	}
+	return s.preparedStmts[name]
+}
+
+func (s *session) effectivePortalLocked(name string) []StmtInfo {
+	for i := len(s.pendingCloses) - 1; i >= 0; i-- {
+		op := s.pendingCloses[i]
+		if !s.inErrorEpoch[op.syncEpoch] && op.objectType == 'P' && op.name == name {
+			return nil
+		}
+	}
+	for i := len(s.pendingBinds) - 1; i >= 0; i-- {
+		op := s.pendingBinds[i]
+		if !s.inErrorEpoch[op.syncEpoch] && op.name == name {
+			return op.stmts
+		}
+	}
+	return s.portals[name]
+}
+
+func (s *session) dropEpochOpsLocked(epoch uint64, upTo bool) {
+	keep := func(opEpoch uint64) bool {
+		if upTo {
+			return opEpoch > epoch
+		}
+		return opEpoch != epoch
+	}
+	parses := s.pendingParses[:0]
+	for _, op := range s.pendingParses {
+		if keep(op.syncEpoch) {
+			parses = append(parses, op)
+		}
+	}
+	s.pendingParses = parses
+
+	binds := s.pendingBinds[:0]
+	for _, op := range s.pendingBinds {
+		if keep(op.syncEpoch) {
+			binds = append(binds, op)
+		}
+	}
+	s.pendingBinds = binds
+
+	closes := s.pendingCloses[:0]
+	for _, op := range s.pendingCloses {
+		if keep(op.syncEpoch) {
+			closes = append(closes, op)
+		}
+	}
+	s.pendingCloses = closes
 }
 
 // Proxy transparently forwards PostgreSQL v3.0/v3.2 wire traffic while observing transaction
@@ -341,11 +434,19 @@ func (p *Proxy) handleConnection(clientConn net.Conn, connID string) {
 		}
 		switch startup.Code {
 		case SSLRequestCode:
+			if len(startup.Raw) != 8 {
+				p.recordEvent("malformed_message", connID, map[string]any{"conn_id": connID, "type": "SSLRequest", "len": len(startup.Raw)})
+				return
+			}
 			if err := WriteAll(clientConn, []byte{'N'}); err != nil {
 				return
 			}
 			p.recordEvent("ssl_request_declined", connID, map[string]any{"conn_id": connID})
 		case GSSEncRequestCode:
+			if len(startup.Raw) != 8 {
+				p.recordEvent("malformed_message", connID, map[string]any{"conn_id": connID, "type": "GSSEncRequest", "len": len(startup.Raw)})
+				return
+			}
 			if err := WriteAll(clientConn, []byte{'N'}); err != nil {
 				return
 			}
@@ -367,6 +468,9 @@ func (p *Proxy) handleConnection(clientConn net.Conn, connID string) {
 	return
 
 dialUpstream:
+	if p.ctx.Err() != nil {
+		return
+	}
 	dialer := net.Dialer{Timeout: 5 * time.Second}
 	upConn, err := dialer.DialContext(p.ctx, "tcp", p.upstreamAddr)
 	if err != nil {
@@ -374,6 +478,11 @@ dialUpstream:
 		return
 	}
 	p.mu.Lock()
+	if p.ctx.Err() != nil {
+		p.mu.Unlock()
+		_ = upConn.Close()
+		return
+	}
 	p.activeConns[upConn] = struct{}{}
 	p.mu.Unlock()
 	defer p.untrackConn(upConn)
@@ -394,13 +503,16 @@ dialUpstream:
 		return
 	}
 
-	sess := newSession(connID, clientConn, upConn)
+	sess := newSession(p.ctx, connID, clientConn, upConn)
 	closeBoth := func(resetClient bool) {
-		if resetClient {
-			setLingerZero(clientConn)
-		}
-		_ = clientConn.Close()
-		_ = upConn.Close()
+		sess.closeOnce.Do(func() {
+			sess.cancel()
+			if resetClient {
+				setLingerZero(clientConn)
+			}
+			_ = clientConn.Close()
+			_ = upConn.Close()
+		})
 	}
 
 	var dirWG sync.WaitGroup
@@ -425,11 +537,15 @@ func (p *Proxy) forwardCancelRequest(connID string, startup StartupFrame) {
 		return
 	}
 	var cr pgproto3.CancelRequest
-	meta := map[string]any{"conn_id": connID}
-	if err := cr.Decode(startup.Raw[4:]); err == nil {
-		// Never emit SecretKey bytes or hex.
-		meta["process_id"] = cr.ProcessID
-		meta["secret_key_len"] = len(cr.SecretKey)
+	if err := cr.Decode(startup.Raw[4:]); err != nil {
+		p.recordEvent("invalid_cancel_request", connID, map[string]any{"conn_id": connID, "len": len(startup.Raw)})
+		return
+	}
+	// Never emit SecretKey bytes or hex.
+	meta := map[string]any{
+		"conn_id":        connID,
+		"process_id":     cr.ProcessID,
+		"secret_key_len": len(cr.SecretKey),
 	}
 	p.mu.Lock()
 	p.stats.CancelRequests++
@@ -475,20 +591,21 @@ func (p *Proxy) pumpClientToServer(sess *session, r *bufio.Reader) (resetClient 
 				p.recordEvent("malformed_message", sess.id, map[string]any{"conn_id": sess.id, "type": "Query"})
 				return true
 			}
-			kinds := ClassifySQL(q.String)
-			if drop, reset := p.checkClientBoundary(sess, kinds); drop {
+			infos := ClassifySQLDetailed(q.String)
+			if drop, reset := p.checkClientBoundary(sess, infos); drop {
 				return reset
 			}
 			sess.mu.Lock()
 			sess.nextBatchID++
 			bid := sess.nextBatchID
 			epoch := sess.sendSyncEpoch
-			for _, k := range kinds {
+			for _, info := range infos {
 				sess.execFIFO = append(sess.execFIFO, pendingCmd{
 					mode:      "simple",
 					syncEpoch: epoch,
 					batchID:   bid,
-					kind:      k,
+					kind:      info.Kind,
+					chain:     info.Chain,
 				})
 			}
 			sess.sendSyncEpoch++
@@ -499,9 +616,15 @@ func (p *Proxy) pumpClientToServer(sess *session, r *bufio.Reader) (resetClient 
 				p.recordEvent("malformed_message", sess.id, map[string]any{"conn_id": sess.id, "type": "Parse"})
 				return true
 			}
-			kinds := ClassifySQL(parse.Query)
+			infos := ClassifySQLDetailed(parse.Query)
 			sess.mu.Lock()
-			sess.preparedStmts[parse.Name] = kinds
+			if !sess.inErrorEpoch[sess.sendSyncEpoch] {
+				sess.pendingParses = append(sess.pendingParses, pendingStmtOp{
+					syncEpoch: sess.sendSyncEpoch,
+					name:      parse.Name,
+					stmts:     infos,
+				})
+			}
 			sess.mu.Unlock()
 		case 'B':
 			var bind pgproto3.Bind
@@ -510,23 +633,32 @@ func (p *Proxy) pumpClientToServer(sess *session, r *bufio.Reader) (resetClient 
 				return true
 			}
 			sess.mu.Lock()
-			src := sess.preparedStmts[bind.PreparedStatement]
-			cp := make([]StmtKind, len(src))
-			copy(cp, src)
-			sess.portals[bind.DestinationPortal] = cp
+			if !sess.inErrorEpoch[sess.sendSyncEpoch] {
+				src := sess.effectiveStmtLocked(bind.PreparedStatement)
+				cp := make([]StmtInfo, len(src))
+				copy(cp, src)
+				sess.pendingBinds = append(sess.pendingBinds, pendingPortalOp{
+					syncEpoch: sess.sendSyncEpoch,
+					name:      bind.DestinationPortal,
+					stmts:     cp,
+				})
+			}
 			sess.mu.Unlock()
 		case 'C':
 			var cl pgproto3.Close
-			if err := cl.Decode(f.Body); err == nil {
-				sess.mu.Lock()
-				switch cl.ObjectType {
-				case 'S':
-					delete(sess.preparedStmts, cl.Name)
-				case 'P':
-					delete(sess.portals, cl.Name)
-				}
-				sess.mu.Unlock()
+			if err := cl.Decode(f.Body); err != nil {
+				p.recordEvent("malformed_message", sess.id, map[string]any{"conn_id": sess.id, "type": "Close"})
+				return true
 			}
+			sess.mu.Lock()
+			if !sess.inErrorEpoch[sess.sendSyncEpoch] {
+				sess.pendingCloses = append(sess.pendingCloses, pendingCloseOp{
+					syncEpoch:  sess.sendSyncEpoch,
+					objectType: cl.ObjectType,
+					name:       cl.Name,
+				})
+			}
+			sess.mu.Unlock()
 		case 'E':
 			var exec pgproto3.Execute
 			if err := exec.Decode(f.Body); err != nil {
@@ -534,25 +666,31 @@ func (p *Proxy) pumpClientToServer(sess *session, r *bufio.Reader) (resetClient 
 				return true
 			}
 			sess.mu.Lock()
-			kinds := sess.portals[exec.Portal]
 			epoch := sess.sendSyncEpoch
 			errActive := sess.inErrorEpoch[epoch]
+			var infos []StmtInfo
+			if !errActive {
+				src := sess.effectivePortalLocked(exec.Portal)
+				infos = make([]StmtInfo, len(src))
+				copy(infos, src)
+			}
 			sess.mu.Unlock()
 
-			if drop, reset := p.checkClientBoundary(sess, kinds); drop {
-				return reset
-			}
 			if !errActive {
-				kind := StmtOther
-				if len(kinds) > 0 {
-					kind = kinds[0]
+				if drop, reset := p.checkClientBoundary(sess, infos); drop {
+					return reset
+				}
+				info := StmtInfo{Kind: StmtOther}
+				if len(infos) > 0 {
+					info = infos[0]
 				}
 				sess.mu.Lock()
 				if !sess.inErrorEpoch[epoch] {
 					sess.execFIFO = append(sess.execFIFO, pendingCmd{
 						mode:      "extended",
 						syncEpoch: epoch,
-						kind:      kind,
+						kind:      info.Kind,
+						chain:     info.Chain,
 					})
 				}
 				sess.mu.Unlock()
@@ -602,8 +740,37 @@ func (p *Proxy) pumpServerToClient(sess *session, r *bufio.Reader) (resetClient 
 					"secret_key_len": len(bkd.SecretKey),
 				})
 			}
-		case 'I':
-			// EmptyQueryResponse pops one pending command in the active epoch.
+		case '1':
+			sess.mu.Lock()
+			if len(sess.pendingParses) > 0 {
+				op := sess.pendingParses[0]
+				sess.pendingParses = sess.pendingParses[1:]
+				sess.preparedStmts[op.name] = op.stmts
+			}
+			sess.mu.Unlock()
+		case '2':
+			sess.mu.Lock()
+			if len(sess.pendingBinds) > 0 {
+				op := sess.pendingBinds[0]
+				sess.pendingBinds = sess.pendingBinds[1:]
+				sess.portals[op.name] = op.stmts
+			}
+			sess.mu.Unlock()
+		case '3':
+			sess.mu.Lock()
+			if len(sess.pendingCloses) > 0 {
+				op := sess.pendingCloses[0]
+				sess.pendingCloses = sess.pendingCloses[1:]
+				switch op.objectType {
+				case 'S':
+					delete(sess.preparedStmts, op.name)
+				case 'P':
+					delete(sess.portals, op.name)
+				}
+			}
+			sess.mu.Unlock()
+		case 'I', 's':
+			// EmptyQueryResponse ('I') and PortalSuspended ('s') complete one pending Execute in the active epoch.
 			sess.mu.Lock()
 			if len(sess.execFIFO) > 0 && sess.execFIFO[0].syncEpoch == sess.recvSyncEpoch {
 				sess.execFIFO = sess.execFIFO[1:]
@@ -625,13 +792,24 @@ func (p *Proxy) pumpServerToClient(sess *session, r *bufio.Reader) (resetClient 
 				sess.execFIFO = sess.execFIFO[1:]
 				hasQueued = true
 			}
-			txStatus := sess.txStatus
-			sess.mu.Unlock()
-
 			effectiveKind := tagKind
-			if effectiveKind == StmtOther && hasQueued {
+			if hasQueued && effectiveKind == StmtRollback && queued.kind == StmtOther {
+				// PG replies CommandComplete("ROLLBACK") for ROLLBACK TO [SAVEPOINT].
+				effectiveKind = StmtOther
+			} else if effectiveKind == StmtOther && hasQueued {
 				effectiveKind = queued.kind
 			}
+			txStatus := sess.txStatus
+			// Track optimistic intra-batch/pipeline tx state; ReadyForQuery ('Z') remains authoritative.
+			switch effectiveKind {
+			case StmtBegin:
+				sess.txStatus = 'T'
+			case StmtCommit, StmtRollback:
+				if !queued.chain {
+					sess.txStatus = 'I'
+				}
+			}
+			sess.mu.Unlock()
 
 			switch effectiveKind {
 			case StmtCommit:
@@ -677,6 +855,7 @@ func (p *Proxy) pumpServerToClient(sess *session, r *bufio.Reader) (resetClient 
 				} else {
 					// Extended query error skips remaining messages until Sync / ReadyForQuery.
 					sess.inErrorEpoch[epoch] = true
+					sess.dropEpochOpsLocked(epoch, false)
 					kept := sess.execFIFO[:0]
 					for _, cmd := range sess.execFIFO {
 						if cmd.syncEpoch == epoch {
@@ -688,6 +867,7 @@ func (p *Proxy) pumpServerToClient(sess *session, r *bufio.Reader) (resetClient 
 				}
 			} else {
 				sess.inErrorEpoch[epoch] = true
+				sess.dropEpochOpsLocked(epoch, false)
 			}
 			sess.mu.Unlock()
 		case 'Z':
@@ -695,8 +875,15 @@ func (p *Proxy) pumpServerToClient(sess *session, r *bufio.Reader) (resetClient 
 			if len(f.Body) == 1 {
 				sess.txStatus = f.Body[0]
 			}
+			if !sess.startupDone {
+				// Initial post-auth ReadyForQuery does not correspond to a client Query/Sync.
+				sess.startupDone = true
+				sess.mu.Unlock()
+				break
+			}
 			doneEpoch := sess.recvSyncEpoch
 			delete(sess.inErrorEpoch, doneEpoch)
+			sess.dropEpochOpsLocked(doneEpoch, true)
 			kept := sess.execFIFO[:0]
 			for _, cmd := range sess.execFIFO {
 				if cmd.syncEpoch <= doneEpoch {
@@ -715,9 +902,9 @@ func (p *Proxy) pumpServerToClient(sess *session, r *bufio.Reader) (resetClient 
 	}
 }
 
-func (p *Proxy) checkClientBoundary(sess *session, kinds []StmtKind) (drop bool, resetClient bool) {
-	for _, k := range kinds {
-		switch k {
+func (p *Proxy) checkClientBoundary(sess *session, infos []StmtInfo) (drop bool, resetClient bool) {
+	for _, info := range infos {
+		switch info.Kind {
 		case StmtBegin:
 			if rule, ok := p.matchRule("before_begin"); ok {
 				if d, r := p.applyFault(sess, rule, "before_begin"); d {
@@ -780,7 +967,7 @@ func (p *Proxy) applyFault(sess *session, rule FaultRule, eventName string) (dro
 			timer := time.NewTimer(d)
 			select {
 			case <-timer.C:
-			case <-p.ctx.Done():
+			case <-sess.ctx.Done():
 				timer.Stop()
 				return true, false
 			}
@@ -821,7 +1008,7 @@ func (p *Proxy) applyFault(sess *session, rule FaultRule, eventName string) (dro
 		case <-timer.C:
 			p.removePending(trigID)
 			return true, true
-		case <-p.ctx.Done():
+		case <-sess.ctx.Done():
 			p.removePending(trigID)
 			return true, false
 		}
@@ -965,10 +1152,21 @@ func (p *Proxy) handleTriggerWait(w http.ResponseWriter, r *http.Request) {
 func (p *Proxy) handleTriggerRelease(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		TriggerID string `json:"trigger_id"`
-		Drop      bool   `json:"drop"`
+		Drop      *bool  `json:"drop"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err != nil {
+	dec := json.NewDecoder(io.LimitReader(r.Body, 64<<10))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		http.Error(w, "trailing json", http.StatusBadRequest)
+		return
+	}
+	if body.Drop == nil {
+		http.Error(w, "drop field is required", http.StatusBadRequest)
 		return
 	}
 	p.trigMu.Lock()
@@ -991,10 +1189,10 @@ func (p *Proxy) handleTriggerRelease(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	select {
-	case target.releaseCh <- body.Drop:
+	case target.releaseCh <- *body.Drop:
 	default:
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"released": target.event.TriggerID, "drop": body.Drop})
+	writeJSON(w, http.StatusOK, map[string]any{"released": target.event.TriggerID, "drop": *body.Drop})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

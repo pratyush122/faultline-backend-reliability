@@ -42,14 +42,20 @@ func main() {
 	}
 
 	resolvedControl := *controlAddr
+	controlToken := os.Getenv("FAULTLINE_CONTROL_TOKEN")
 	if *bindMgmt {
-		if _, port, err := net.SplitHostPort(*controlAddr); err == nil {
-			if ip, ipErr := defaultRouteIPv4(); ipErr == nil {
-				resolvedControl = net.JoinHostPort(ip, port)
-			} else {
-				log.Fatalf("failed resolving management interface IP: %v", ipErr)
-			}
+		if controlToken == "" {
+			log.Fatal("FAULTLINE_CONTROL_TOKEN is required when -control-bind-mgmt is set")
 		}
+		_, port, err := net.SplitHostPort(*controlAddr)
+		if err != nil {
+			log.Fatalf("invalid -control address %q: %v", *controlAddr, err)
+		}
+		ip, ipErr := defaultRouteIPv4()
+		if ipErr != nil {
+			log.Fatalf("failed resolving management interface IP: %v", ipErr)
+		}
+		resolvedControl = net.JoinHostPort(ip, port)
 	}
 
 	proxy, err := pgproxy.New(pgproxy.Options{
@@ -57,7 +63,7 @@ func main() {
 		Component:     *component,
 		UpstreamAddr:  *upstreamAddr,
 		Seed:          *seed,
-		ControlToken:  os.Getenv("FAULTLINE_CONTROL_TOKEN"),
+		ControlToken:  controlToken,
 		StartDisarmed: *startDisarmed,
 		Rules:         rules,
 	})
@@ -117,10 +123,13 @@ func defaultRouteIPv4() (string, error) {
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		fields := strings.Fields(sc.Text())
-		if len(fields) >= 2 && fields[1] == "00000000" {
+		if len(fields) >= 8 && fields[1] == "00000000" && fields[7] == "00000000" {
 			ifaceName = fields[0]
 			break
 		}
+	}
+	if err := sc.Err(); err != nil {
+		return "", err
 	}
 	if ifaceName == "" {
 		return "", fmt.Errorf("no default IPv4 route found")

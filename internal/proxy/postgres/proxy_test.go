@@ -7,7 +7,6 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -146,6 +145,10 @@ func (fp *fakePG) handleConn(conn net.Conn) {
 					fp.rolledBack.Add(1)
 					txStatus = 'I'
 					tag = "ROLLBACK"
+				case StmtOther:
+					if strings.Contains(strings.ToUpper(q.String), "ROLLBACK") {
+						tag = "ROLLBACK"
+					}
 				}
 				cc, _ := (&pgproto3.CommandComplete{CommandTag: []byte(tag)}).Encode(nil)
 				if _, err := conn.Write(cc); err != nil {
@@ -243,6 +246,7 @@ func startTestProxy(t *testing.T, upstream string, opts Options) (*Proxy, string
 	}
 	go func() { _ = p.Serve(ln) }()
 	t.Cleanup(func() {
+		_ = ln.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = p.Shutdown(ctx)
@@ -656,8 +660,103 @@ func TestProxyControlAuthAndHoldForTrigger(t *testing.T) {
 	}
 	_ = armResp.Body.Close()
 
-	// Unused io import check helper.
-	_ = io.Discard
+	// Empty {} release body missing explicit "drop" boolean must be rejected (400).
+	badRel, _ := http.NewRequest(http.MethodPost, ctrlSrv.URL+"/trigger/release", bytes.NewReader([]byte(`{}`)))
+	badRel.Header.Set("Authorization", "Bearer secret-ctrl")
+	badResp, err := http.DefaultClient.Do(badRel)
+	if err != nil || badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for missing drop field, got resp=%v err=%v", badResp, err)
+	}
+	_ = badResp.Body.Close()
+}
+
+func TestProxySavepointNotCountedAsTxRollbackAndBatchedWriteTriggers(t *testing.T) {
+	fp := startFakePG(t)
+	p, addr := startTestProxy(t, fp.ln.Addr().String(), Options{
+		Rules: []FaultRule{{
+			ID:         "c04-batch",
+			Event:      "after_write_before_commit",
+			Action:     "notify_only",
+			Occurrence: 1,
+		}},
+	})
+	c, br, _ := dialAndAuth(t, addr, false, false)
+	defer c.Close()
+
+	// 1. Batched simple query: BEGIN; INSERT; ROLLBACK TO SAVEPOINT; COMMIT;
+	q, _ := (&pgproto3.Query{String: "BEGIN; INSERT INTO orders VALUES (1); ROLLBACK TO SAVEPOINT sp1; COMMIT;"}).Encode(nil)
+	_, _ = c.Write(q)
+	for {
+		f, err := ReadTypedFrame(br, DefaultMaxMessageBytes)
+		if err != nil {
+			t.Fatalf("batched query failed: %v", err)
+		}
+		if f.Type == 'Z' {
+			break
+		}
+	}
+	stats := p.Stats()
+	if stats.RollbacksSeen != 0 {
+		t.Fatalf("ROLLBACK TO SAVEPOINT must not increment RollbacksSeen, got %d", stats.RollbacksSeen)
+	}
+	if stats.TriggeredFaults != 1 {
+		t.Fatalf("expected after_write_before_commit to fire in batched BEGIN;INSERT;COMMIT, got triggered=%d", stats.TriggeredFaults)
+	}
+}
+
+func TestProxyErroredEpochDoesNotFireExecuteAndKeepsStatements(t *testing.T) {
+	fp := startFakePG(t, func(f *fakePG) { f.errOnFirst = true })
+	p, addr := startTestProxy(t, fp.ln.Addr().String(), Options{
+		Rules: []FaultRule{{
+			ID:         "c05-err-guard",
+			Event:      "before_commit",
+			Action:     "notify_only",
+			Occurrence: 1,
+		}},
+	})
+	c, br, _ := dialAndAuth(t, addr, false, false)
+	defer c.Close()
+
+	// First Parse/Bind/Execute errs on server; send a second pipelined Execute("COMMIT") after waiting
+	// so server ErrorResponse arrives while client is still in the same Sync epoch.
+	var p1 []byte
+	p1, _ = (&pgproto3.Parse{Name: "s1", Query: "INSERT INTO missing VALUES (1)"}).Encode(p1)
+	p1, _ = (&pgproto3.Bind{PreparedStatement: "s1"}).Encode(p1)
+	p1, _ = (&pgproto3.Execute{}).Encode(p1)
+	_, _ = c.Write(p1)
+	// Read ErrorResponse directly before sending COMMIT + Sync.
+	f, err := ReadTypedFrame(br, DefaultMaxMessageBytes)
+	if err != nil || f.Type != '1' {
+		t.Fatalf("expected ParseComplete, got %v err=%v", f.Type, err)
+	}
+	f, err = ReadTypedFrame(br, DefaultMaxMessageBytes)
+	if err != nil || f.Type != '2' {
+		t.Fatalf("expected BindComplete, got %v err=%v", f.Type, err)
+	}
+	f, err = ReadTypedFrame(br, DefaultMaxMessageBytes)
+	if err != nil || f.Type != 'E' {
+		t.Fatalf("expected ErrorResponse, got %v err=%v", f.Type, err)
+	}
+
+	// Now send COMMIT + Close("s1") + Sync inside the errored epoch: must NOT trigger before_commit!
+	var p2 []byte
+	p2, _ = (&pgproto3.Parse{Name: "sc", Query: "COMMIT"}).Encode(p2)
+	p2, _ = (&pgproto3.Bind{PreparedStatement: "sc"}).Encode(p2)
+	p2, _ = (&pgproto3.Execute{}).Encode(p2)
+	p2, _ = (&pgproto3.Sync{}).Encode(p2)
+	_, _ = c.Write(p2)
+	for {
+		f, err := ReadTypedFrame(br, DefaultMaxMessageBytes)
+		if err != nil {
+			t.Fatalf("sync drain failed: %v", err)
+		}
+		if f.Type == 'Z' {
+			break
+		}
+	}
+	if p.Stats().TriggeredFaults != 0 {
+		t.Fatalf("errored epoch Execute(COMMIT) falsely fired before_commit! stats=%+v", p.Stats())
+	}
 }
 
 func hasEventType(events []domain.Event, evType string) bool {

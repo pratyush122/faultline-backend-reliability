@@ -87,12 +87,16 @@ def run_psycopg_tests() -> None:
     assert ids == {"p1", "pipe-1", "pipe-2", "pipe-3"}, f"unexpected psycopg rows: {ids}"
 
     # Verify secrets/passwords and CancelRequest secret key never appeared in proxy events.
-    events_json = json.dumps(_ctrl_get("/events"))
+    events = _ctrl_get("/events")
+    events_json = json.dumps(events)
     assert "super_pw_check" not in events_json and "password" not in events_json.lower(), events_json
+    proto_versions = sorted({e.get("payload", {}).get("protocol_version") for e in events if e.get("type") == "connection_opened"})
+    key_lens = sorted({e.get("payload", {}).get("secret_key_len") for e in events if e.get("type") == "backend_key_received"})
     stats = _ctrl_get("/stats")
     assert stats["cancel_requests"] >= 1, f"expected cancel_requests >= 1, got {stats}"
-    assert stats["commits_observed"] >= 2, f"expected commits_observed >= 2, got {stats}"
-    print(f"PASS psycopg v3 compat (stats={stats})")
+    assert stats["commits_observed"] == 3, f"expected commits_observed == 3, got {stats}"
+    assert stats["rollbacks_seen"] == 1, f"expected rollbacks_seen == 1 (savepoint must not count), got {stats}"
+    print(f"PASS psycopg v3 compat (proto={proto_versions}, key_lens={key_lens}, stats={stats})")
 
 
 async def run_asyncpg_tests() -> None:

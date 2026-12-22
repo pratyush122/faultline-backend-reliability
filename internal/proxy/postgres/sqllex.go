@@ -1,9 +1,6 @@
 package postgres
 
-import (
-	"strings"
-	"unicode"
-)
+import "strings"
 
 // StmtKind classifies a PostgreSQL SQL statement without relying on naive substring matching.
 type StmtKind string
@@ -17,30 +14,60 @@ const (
 	StmtOther    StmtKind = "OTHER"
 )
 
-// ClassifySQL lexes sql according to PostgreSQL lexical rules (single quotes, E-strings,
-// double-quoted identifiers, dollar-quoted strings, line comments, nested block comments,
-// and semicolon separators) and returns the classified kinds of non-empty statements.
+// StmtInfo carries the classified statement kind plus whether AND CHAIN keeps a transaction open.
+type StmtInfo struct {
+	Kind  StmtKind
+	Chain bool
+}
+
+// ClassifySQL returns only the StmtKind sequence for non-empty statements in sql.
 func ClassifySQL(sql string) []StmtKind {
+	detailed := ClassifySQLDetailed(sql)
+	if len(detailed) == 0 {
+		return nil
+	}
+	out := make([]StmtKind, len(detailed))
+	for i, info := range detailed {
+		out[i] = info.Kind
+	}
+	return out
+}
+
+// ClassifySQLDetailed lexes sql according to PostgreSQL lexical rules (single quotes, E-strings,
+// double-quoted identifiers, dollar-quoted strings, line comments, nested block comments,
+// semicolon separators, parenthesized WITH CTE DML detection, and ROLLBACK [WORK|TRANSACTION] TO)
+// and returns the classified info for each non-empty statement.
+func ClassifySQLDetailed(sql string) []StmtInfo {
 	n := len(sql)
-	var out []StmtKind
+	var out []StmtInfo
 	var tokens []string
-	prevWord := false
+	parenDepth := 0
+	withHasDML := false
+	hasChain := false
+	prevToken := ""
 
 	flush := func() {
 		if len(tokens) > 0 {
-			out = append(out, classifyTokens(tokens))
+			kind := classifyTokens(tokens)
+			if kind == StmtRead && tokens[0] == "WITH" && withHasDML {
+				kind = StmtWrite
+			}
+			chain := (kind == StmtCommit || kind == StmtRollback) && hasChain
+			out = append(out, StmtInfo{Kind: kind, Chain: chain})
 			tokens = tokens[:0]
 		}
-		prevWord = false
+		parenDepth = 0
+		withHasDML = false
+		hasChain = false
+		prevToken = ""
 	}
 
 	i := 0
 	for i < n {
 		c := sql[i]
 
-		// Whitespace
-		if unicode.IsSpace(rune(c)) {
-			prevWord = false
+		// PostgreSQL scan.l whitespace bytes only.
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' {
 			i++
 			continue
 		}
@@ -52,9 +79,23 @@ func ClassifySQL(sql string) []StmtKind {
 			continue
 		}
 
+		if c == '(' {
+			parenDepth++
+			prevToken = "("
+			i++
+			continue
+		}
+		if c == ')' {
+			if parenDepth > 0 {
+				parenDepth--
+			}
+			prevToken = ")"
+			i++
+			continue
+		}
+
 		// Line comment: -- ...\n
 		if c == '-' && i+1 < n && sql[i+1] == '-' {
-			prevWord = false
 			i += 2
 			for i < n && sql[i] != '\n' {
 				i++
@@ -64,7 +105,6 @@ func ClassifySQL(sql string) []StmtKind {
 
 		// Nested block comment: /* ... /* ... */ ... */
 		if c == '/' && i+1 < n && sql[i+1] == '*' {
-			prevWord = false
 			i += 2
 			depth := 1
 			for i < n && depth > 0 {
@@ -83,9 +123,9 @@ func ClassifySQL(sql string) []StmtKind {
 			continue
 		}
 
-		// E'...' or e'...' escape string literal (when E is standalone prefix)
-		if (c == 'E' || c == 'e') && !prevWord && i+1 < n && sql[i+1] == '\'' {
-			if len(tokens) < 3 {
+		// E'...' or e'...' escape string literal (standalone prefix).
+		if (c == 'E' || c == 'e') && i+1 < n && sql[i+1] == '\'' {
+			if len(tokens) < 4 {
 				tokens = append(tokens, "<str>")
 			}
 			i += 2
@@ -104,13 +144,13 @@ func ClassifySQL(sql string) []StmtKind {
 				}
 				i++
 			}
-			prevWord = false
+			prevToken = "<str>"
 			continue
 		}
 
-		// Standard single-quoted string literal '...' with '' escape
+		// Standard single-quoted string literal '...' with '' escape.
 		if c == '\'' {
-			if len(tokens) < 3 {
+			if len(tokens) < 4 {
 				tokens = append(tokens, "<str>")
 			}
 			i++
@@ -125,11 +165,11 @@ func ClassifySQL(sql string) []StmtKind {
 				}
 				i++
 			}
-			prevWord = false
+			prevToken = "<str>"
 			continue
 		}
 
-		// Double-quoted identifier "..." with "" escape
+		// Double-quoted identifier "..." with "" escape.
 		if c == '"' {
 			start := i
 			i++
@@ -144,18 +184,17 @@ func ClassifySQL(sql string) []StmtKind {
 				}
 				i++
 			}
-			if len(tokens) < 3 {
-				// Prefix sentinel prevents quoted identifiers like "COMMIT" matching keywords.
+			if len(tokens) < 4 {
 				tokens = append(tokens, "\"id\":"+sql[start:i])
 			}
-			prevWord = false
+			prevToken = "<id>"
 			continue
 		}
 
-		// Dollar-quoted string $$...$$ or $tag$...$tag$
+		// Dollar-quoted string $$...$$ or $tag$...$tag$.
 		if c == '$' {
 			if tag, ok := matchDollarTag(sql[i:]); ok {
-				if len(tokens) < 3 {
+				if len(tokens) < 4 {
 					tokens = append(tokens, "<str>")
 				}
 				i += len(tag)
@@ -165,51 +204,36 @@ func ClassifySQL(sql string) []StmtKind {
 				} else {
 					i += endIdx + len(tag)
 				}
-				prevWord = false
+				prevToken = "<str>"
 				continue
 			}
 		}
 
-		// Word / identifier / keyword
+		// Word / identifier / keyword.
 		if isWordStart(c) {
 			start := i
 			i++
 			for i < n && isWordPart(sql[i]) {
 				i++
 			}
-			// Check whether E/e immediately precedes a single quote (escape string literal).
-			word := sql[start:i]
-			if len(word) == 1 && (word == "E" || word == "e") && i < n && sql[i] == '\'' {
-				if len(tokens) < 3 {
-					tokens = append(tokens, "<str>")
-				}
-				i++
-				for i < n {
-					if sql[i] == '\\' && i+1 < n {
-						i += 2
-						continue
-					}
-					if sql[i] == '\'' {
-						if i+1 < n && sql[i+1] == '\'' {
-							i += 2
-							continue
-						}
-						i++
-						break
-					}
-					i++
-				}
-				prevWord = false
-				continue
+			upper := strings.ToUpper(sql[start:i])
+			if len(tokens) < 4 {
+				tokens = append(tokens, upper)
 			}
-			if len(tokens) < 3 {
-				tokens = append(tokens, strings.ToUpper(word))
+			if parenDepth == 1 && len(tokens) > 0 && tokens[0] == "WITH" {
+				switch upper {
+				case "INSERT", "UPDATE", "DELETE", "MERGE":
+					withHasDML = true
+				}
 			}
-			prevWord = true
+			if prevToken == "AND" && upper == "CHAIN" && parenDepth == 0 {
+				hasChain = true
+			}
+			prevToken = upper
 			continue
 		}
 
-		prevWord = false
+		prevToken = ""
 		i++
 	}
 	flush()
@@ -249,8 +273,12 @@ func matchDollarTag(s string) (string, bool) {
 func classifyTokens(tokens []string) StmtKind {
 	first := tokens[0]
 	second := ""
+	third := ""
 	if len(tokens) > 1 {
 		second = tokens[1]
+	}
+	if len(tokens) > 2 {
+		third = tokens[2]
 	}
 	switch first {
 	case "BEGIN":
@@ -262,9 +290,11 @@ func classifyTokens(tokens []string) StmtKind {
 		return StmtOther
 	case "COMMIT", "END":
 		return StmtCommit
+	case "ABORT":
+		return StmtRollback
 	case "ROLLBACK":
-		// ROLLBACK TO [SAVEPOINT] rolls back only to a savepoint, keeping the transaction open.
-		if second == "TO" {
+		// ROLLBACK [WORK|TRANSACTION] TO [SAVEPOINT] keeps the outer transaction open.
+		if second == "TO" || ((second == "WORK" || second == "TRANSACTION") && third == "TO") {
 			return StmtOther
 		}
 		return StmtRollback
@@ -290,7 +320,7 @@ func ClassifyCommandTag(tag string) StmtKind {
 		return StmtBegin
 	case "COMMIT":
 		return StmtCommit
-	case "ROLLBACK":
+	case "ROLLBACK", "ABORT":
 		return StmtRollback
 	case "INSERT", "UPDATE", "DELETE", "MERGE", "TRUNCATE", "CREATE", "ALTER", "DROP":
 		return StmtWrite
