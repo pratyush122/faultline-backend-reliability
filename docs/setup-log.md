@@ -2,7 +2,7 @@
 
 This document records **every step taken, command executed, verified output, environment change, and pending action** so any developer, IDE, or coding agent opening `d:\projects\swe project` has complete context without guessing.
 
-> **Status:** Phases 0, 1, and 2 **complete, pushed, and CI/E2E-verified green** (`ci.yml`, `demo-integration.yml`, `phase2-e2e.yml` against real Docker + PostgreSQL 18). Public GitHub repo live at `https://github.com/pratyush122/faultline-backend-reliability` with sole contributor `pratyush122` (`Pratyush Mishra`). Ready for Phase 3 approval.
+> **Status:** Phases 0, 1, 2, and 3 **complete, pushed, and CI/E2E-verified green** (`ci.yml`, `demo-integration.yml`, `phase2-e2e.yml`, `phase3-e2e.yml` against real Docker + PostgreSQL 18). Public GitHub repo live at `https://github.com/pratyush122/faultline-backend-reliability` with sole contributor `pratyush122` (`Pratyush Mishra`). Ready for Phase 4 approval.
 
 ---
 
@@ -166,9 +166,18 @@ Verified via `git config --local --list`.
   - `CI` run **`50932726368`** (`d32dd57`): **PASSED in 55s** (`go vet`, `go test -race -count=1 -v ./...`, build, validate).
   - `Phase 2 Sandbox E2E` run **`50933014567`** (`8f4bb59`): **PASSED in 1m14s** (`correct` exit `0` all 4 invariants `PASS`, `buggy-payment` exit `1` duplicate order + charge caught, artifacts uploaded, zero leaked Docker resources).
 
+### Step 11 — Completed & CI/E2E-Verified Phase 3 (HTTP Fault Proxy & `C09`)
+- Implemented `internal/proxy/http/` (reverse proxy, `X-Faultline-Correlation-ID`, occurrence matching, seeded `math/rand/v2`, `delay_response`, `drop_response`/`close_connection` via `http.Hijacker` + `SetLinger(0)`, synthetic `429`/`500`/`502`/`503`/`504`, `notify_only` hook, `1 MiB` body guard, hop-by-hop header stripping, secret redaction, separate management control API on `:19001`).
+- Implemented `cmd/httpproxy/` (`FROM scratch`, UID `10001`), wired `payment_proxy` into `internal/sandbox/docker.go` + `internal/runner/runner.go` (fixed `collectAndCleanup` order so proxy events + container states land inside written `report.json`/`events.jsonl`/`report.html`), added `--proxy-image` CLI flag (`0.3.0-phase3`), and added `configs/examples/payment-response-dropped.yaml`.
+- Added SHA-pinned `.github/workflows/phase3-e2e.yml` and `docs/phases/phase-3.md`.
+- GitHub Actions verification (`acf9066`):
+  - `CI` run **`50934887721`**: **PASSED** (`go vet`, `go test -race -count=1 -v ./...`, build, validate).
+  - `Phase 2 Sandbox E2E` run **`50934887756`**: **PASSED in 1m16s** (zero regressions).
+  - `Phase 3 HTTP Proxy E2E` run **`50934887684`**: **PASSED in 1m33s** (`C09` drop on `correct` exit `0`, `C09` drop on `buggy-payment` exit `1` duplicate charge caught, synthetic `504` on `correct` exit `0`, `fault_triggered` recorded, zero leaked resources).
+
 ---
 
-## 4. Next Steps (Starting Phase 3 When Approved)
+## 4. Next Steps (Starting Phase 4 When Approved)
 
-1. Implement **Phase 3 — HTTP Fault Proxy** (`cmd/httpproxy`, `internal/proxy/http`): reverse proxy replacing raw TCP forwarding for HTTP + payment boundaries, correlation IDs, request/response matching, latency injection, response drop (`C09` payment accepted but response hidden!), connection close, synthetic `429`/`500`/`502`/`503`/`504`, deterministic occurrence matching, secret redaction, and bounded timeouts.
-2. Verify Phase 3 end-to-end in GitHub Actions against real Docker sandboxes (`payment_proxy` hides `201` from app while independent `payment_db` records the real charge!).
+1. Implement **Phase 4 — Crash Engine & Monotonic Event Timeline** (`internal/faults/`, webhook/callback crash controller triggered by `httpproxy` `notify_only` or synchronous kill hook, `kill_application`/`stop_application`/`send_sigterm`/`send_sigkill`/`restart_application`, readiness recovery wait, retry original request, `crash-after-payment.yaml` E2E on `buggy-payment` vs `correct`, and replay artifact `replay.yaml` emission).
+2. Verify Phase 4 end-to-end against real Docker containers + PostgreSQL 18 in GitHub Actions.

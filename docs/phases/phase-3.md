@@ -10,7 +10,7 @@
 
 ## Acceptance Criteria
 
-- [ ] `go vet ./...`, `go test -race -count=1 ./...`, and builds (`faultline`, `netrelay`, `httpproxy`) pass cleanly.
-- [ ] `C09` `payment-response-dropped.yaml` passes on `correct` (exit `0`) and fails on `buggy-payment` (exit `1`, `one_charge_per_checkout: FAIL`).
-- [ ] Synthetic `504` fault passes on `correct` (exit `0`) with `fault_triggered` recorded in `report.json`.
-- [ ] Zero leaked `faultline.managed=true` containers or networks remain.
+- [x] `go vet ./...`, `go test -race -count=1 ./...` (CI run `50934887721`), and builds (`faultline`, `netrelay`, `httpproxy`) pass cleanly.
+- [x] `C09` `payment-response-dropped.yaml` passes on `correct` (exit `0`) and fails on `buggy-payment` (exit `1`, `one_charge_per_checkout: FAIL`).
+- [x] Synthetic `504` fault passes on `correct` (exit `0`) with `fault_triggered` recorded in `report.json`.
+- [x] Zero leaked `faultline.managed=true` containers or networks remain (Phase 3 E2E run `50934887684`, 1m33s; Phase 2 E2E run `50934887756`, 1m16s).
