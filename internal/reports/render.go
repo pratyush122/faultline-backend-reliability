@@ -1,0 +1,176 @@
+package reports
+
+import (
+	"encoding/json"
+	"fmt"
+	"html/template"
+	"io"
+	"os"
+	"path/filepath"
+
+	"github.com/pratyush122/faultline-backend-reliability/internal/domain"
+)
+
+const htmlReportTemplate = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Faultline Report — {{.RunID}}</title>
+  <style>
+    body { background: #0B1020; color: #F1F5F9; font-family: Inter, system-ui, sans-serif; margin: 0; padding: 2rem; }
+    .card { background: #182235; border: 1px solid #293548; border-radius: 10px; padding: 1.25rem; margin-bottom: 1rem; }
+    .badge { display: inline-block; padding: 0.2rem 0.6rem; border-radius: 6px; font-weight: 700; font-size: 0.8rem; }
+    .PASS { background: rgba(34,197,94,0.18); color: #22C55E; }
+    .FAIL { background: rgba(239,68,68,0.18); color: #EF4444; }
+    .ERROR, .INCONCLUSIVE { background: rgba(245,158,11,0.18); color: #F59E0B; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+    th, td { text-align: left; padding: 0.55rem; border-bottom: 1px solid #293548; }
+    code { font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 0.85rem; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <span class="badge {{.Verdict}}">{{.Verdict}}</span>
+    <h1>{{.Scenario}} — <code>{{.RunID}}</code></h1>
+    <p>Project: <strong>{{.Project}}</strong> · Image: <code>{{.AppImage}}</code> · Seed: <code>{{.Seed}}</code> · Duration: <code>{{.DurationMS}} ms</code></p>
+    {{if .InfraError}}<p style="color:#EF4444">Infrastructure error: {{.InfraError}}</p>{{end}}
+  </div>
+  <div class="card">
+    <h2>Invariants</h2>
+    <table>
+      <thead><tr><th>Name</th><th>Verdict</th><th>Expected</th><th>Actual</th><th>Message</th></tr></thead>
+      <tbody>
+      {{range .Invariants}}
+        <tr>
+          <td><code>{{.Name}}</code></td>
+          <td><span class="badge {{.Verdict}}">{{.Verdict}}</span></td>
+          <td>{{.Expected}}</td>
+          <td>{{.Actual}}</td>
+          <td>{{.Message}}</td>
+        </tr>
+      {{end}}
+      </tbody>
+    </table>
+  </div>
+  <div class="card">
+    <h2>Requests</h2>
+    <table>
+      <thead><tr><th>#</th><th>Method</th><th>Path</th><th>Status</th><th>Duration</th><th>Key</th></tr></thead>
+      <tbody>
+      {{range .Requests}}
+        <tr>
+          <td>{{.Index}}</td>
+          <td><code>{{.Method}}</code></td>
+          <td><code>{{.Path}}</code></td>
+          <td>{{.StatusCode}}</td>
+          <td>{{.DurationMS}} ms</td>
+          <td><code>{{.IdempotencyKey}}</code></td>
+        </tr>
+      {{end}}
+      </tbody>
+    </table>
+  </div>
+  <div class="card">
+    <h2>Event Timeline ({{len .Events}} events)</h2>
+    <table>
+      <thead><tr><th>Seq</th><th>Offset (ms)</th><th>Component</th><th>Event</th><th>Correlation</th></tr></thead>
+      <tbody>
+      {{range .Events}}
+        <tr>
+          <td>{{.Sequence}}</td>
+          <td>{{offsetMS .OffsetNS}}</td>
+          <td><code>{{.Component}}</code></td>
+          <td><code>{{.Type}}</code></td>
+          <td><code>{{.CorrelationID}}</code></td>
+        </tr>
+      {{end}}
+      </tbody>
+    </table>
+  </div>
+</body>
+</html>
+`
+
+var compiledHTML = template.Must(template.New("report").Funcs(template.FuncMap{
+	"offsetMS": func(ns int64) string {
+		return fmt.Sprintf("%.2f", float64(ns)/1e6)
+	},
+}).Parse(htmlReportTemplate))
+
+// FormatTerminal writes a human-readable CLI summary matching Faultline's report convention.
+func FormatTerminal(w io.Writer, r *domain.RunReport) {
+	fmt.Fprintf(w, "FAULTLINE %s\n", r.FaultlineVersion)
+	fmt.Fprintf(w, "Run ID:   %s\n", r.RunID)
+	fmt.Fprintf(w, "Scenario: %s (%s)\n", r.Scenario, r.ScenarioType)
+	fmt.Fprintf(w, "Target:   %s (%s)\n", r.Project, r.AppImage)
+	fmt.Fprintf(w, "Seed:     %d\n", r.Seed)
+	fmt.Fprintf(w, "Duration: %d ms\n\n", r.DurationMS)
+
+	if r.InfraError != "" {
+		fmt.Fprintf(w, "[ERROR] infrastructure: %s\n", r.InfraError)
+	}
+	for _, inv := range r.Invariants {
+		fmt.Fprintf(w, "[%-12s] %s", inv.Verdict, inv.Name)
+		if inv.Actual != "" {
+			fmt.Fprintf(w, " — %s", inv.Actual)
+		} else if inv.Message != "" {
+			fmt.Fprintf(w, " — %s", inv.Message)
+		}
+		fmt.Fprintln(w)
+		if inv.Expected != "" && inv.Verdict != domain.VerdictPass {
+			fmt.Fprintf(w, "               expected: %s\n", inv.Expected)
+		}
+	}
+	fmt.Fprintf(w, "\nRESULT: %s (exit %d)\n", r.Verdict, r.ExitCode)
+	if len(r.Artifacts) > 0 {
+		fmt.Fprintf(w, "Artifacts: %s\n", filepath.Dir(r.Artifacts[0]))
+	}
+}
+
+// WriteArtifacts saves report.json, events.jsonl, and report.html into outDir.
+func WriteArtifacts(outDir string, r *domain.RunReport) ([]string, error) {
+	if err := os.MkdirAll(outDir, 0o750); err != nil {
+		return nil, fmt.Errorf("create artifact directory: %w", err)
+	}
+
+	jsonPath := filepath.Join(outDir, "report.json")
+	eventsPath := filepath.Join(outDir, "events.jsonl")
+	htmlPath := filepath.Join(outDir, "report.html")
+	r.Artifacts = []string{jsonPath, eventsPath, htmlPath}
+
+	jBytes, err := json.MarshalIndent(r, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("marshal report.json: %w", err)
+	}
+	if err := os.WriteFile(jsonPath, jBytes, 0o600); err != nil {
+		return nil, fmt.Errorf("write report.json: %w", err)
+	}
+
+	ef, err := os.OpenFile(eventsPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("create events.jsonl: %w", err)
+	}
+	enc := json.NewEncoder(ef)
+	for _, ev := range r.Events {
+		if err := enc.Encode(ev); err != nil {
+			_ = ef.Close()
+			return nil, fmt.Errorf("write event line: %w", err)
+		}
+	}
+	if err := ef.Close(); err != nil {
+		return nil, fmt.Errorf("close events.jsonl: %w", err)
+	}
+
+	hf, err := os.OpenFile(htmlPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("create report.html: %w", err)
+	}
+	if err := compiledHTML.Execute(hf, r); err != nil {
+		_ = hf.Close()
+		return nil, fmt.Errorf("render report.html: %w", err)
+	}
+	if err := hf.Close(); err != nil {
+		return nil, fmt.Errorf("close report.html: %w", err)
+	}
+	return r.Artifacts, nil
+}

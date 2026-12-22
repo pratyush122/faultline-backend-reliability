@@ -2,29 +2,27 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/pratyush122/faultline-backend-reliability/internal/config"
+	"github.com/pratyush122/faultline-backend-reliability/internal/domain"
+	"github.com/pratyush122/faultline-backend-reliability/internal/reports"
+	"github.com/pratyush122/faultline-backend-reliability/internal/runner"
+	"github.com/pratyush122/faultline-backend-reliability/internal/sandbox"
 )
 
-const (
-	Version = "0.1.0-phase0"
-
-	ExitPass         = 0
-	ExitInvariant    = 1
-	ExitInvalidInput = 2
-	ExitInfraError   = 3
-	ExitInconclusive = 4
-	ExitCancelled    = 5
-)
+const Version = "0.2.0-phase2"
 
 const defaultConfigTemplate = `version: "1"
 project:
@@ -70,29 +68,30 @@ func main() {
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		printUsage(stderr)
-		return ExitInvalidInput
+		return domain.ExitInvalidInput
 	}
 
 	switch args[0] {
 	case "version", "--version", "-v":
 		fmt.Fprintf(stdout, "faultline %s (%s/%s, %s)\n", Version, runtime.GOOS, runtime.GOARCH, runtime.Version())
-		return ExitPass
+		return domain.ExitPass
 	case "help", "--help", "-h":
 		printUsage(stdout)
-		return ExitPass
+		return domain.ExitPass
 	case "init":
 		return cmdInit(args[1:], stdout, stderr)
 	case "validate":
 		return cmdValidate(args[1:], stdout, stderr)
 	case "doctor":
 		return cmdDoctor(args[1:], stdout, stderr)
+	case "run":
+		return cmdRun(args[1:], stdout, stderr)
 	case "cleanup":
-		fmt.Fprintln(stdout, "cleanup: no managed sandbox containers created yet (Docker runner lands in Phase 2).")
-		return ExitPass
+		return cmdCleanup(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown command: %q\n\n", args[0])
 		printUsage(stderr)
-		return ExitInvalidInput
+		return domain.ExitInvalidInput
 	}
 }
 
@@ -103,8 +102,9 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  faultline version                  Show CLI version and runtime")
 	fmt.Fprintln(w, "  faultline init [--out path]        Generate a starter faultline.yaml")
 	fmt.Fprintln(w, "  faultline validate <file>          Validate config against JSON Schema and security bounds")
+	fmt.Fprintln(w, "  faultline run [flags] <file>       Execute scenario in isolated Docker sandbox")
 	fmt.Fprintln(w, "  faultline doctor [--strict]        Check local toolchain and prerequisites")
-	fmt.Fprintln(w, "  faultline cleanup                  Clean up Faultline-managed sandbox resources (Phase 2+)")
+	fmt.Fprintln(w, "  faultline cleanup [--run id]       Remove Faultline-managed Docker resources")
 }
 
 func cmdInit(args []string, stdout, stderr io.Writer) int {
@@ -113,36 +113,134 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 	outPath := fs.String("out", "faultline.yaml", "Output configuration path")
 	force := fs.Bool("force", false, "Overwrite existing file")
 	if err := fs.Parse(args); err != nil {
-		return ExitInvalidInput
+		return domain.ExitInvalidInput
 	}
 	cleaned := filepath.Clean(*outPath)
 	if !*force {
 		if _, err := os.Stat(cleaned); err == nil {
 			fmt.Fprintf(stderr, "refusing to overwrite existing %q (pass --force to replace)\n", cleaned)
-			return ExitInvalidInput
+			return domain.ExitInvalidInput
 		}
 	}
 	if err := os.WriteFile(cleaned, []byte(defaultConfigTemplate), 0o600); err != nil {
 		fmt.Fprintf(stderr, "failed to write %q: %v\n", cleaned, err)
-		return ExitInfraError
+		return domain.ExitInfraError
 	}
 	fmt.Fprintf(stdout, "wrote starter configuration to %s\n", cleaned)
-	return ExitPass
+	return domain.ExitPass
 }
 
 func cmdValidate(args []string, stdout, stderr io.Writer) int {
 	if len(args) != 1 {
 		fmt.Fprintln(stderr, "usage: faultline validate <config-file>")
-		return ExitInvalidInput
+		return domain.ExitInvalidInput
 	}
 	cfg, err := config.LoadFile(args[0])
 	if err != nil {
 		fmt.Fprintf(stderr, "INVALID %s: %v\n", args[0], err)
-		return ExitInvalidInput
+		return domain.ExitInvalidInput
 	}
 	fmt.Fprintf(stdout, "VALID %s (project=%s scenario=%s type=%s invariants=%d)\n",
 		args[0], cfg.Project.Name, cfg.Scenario.Name, cfg.Scenario.Type, len(cfg.Scenario.Verification.Invariants))
-	return ExitPass
+	return domain.ExitPass
+}
+
+func cmdRun(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	outDir := fs.String("out", "", "Directory for report.json, events.jsonl, and report.html")
+	format := fs.String("format", "terminal", "Output format: terminal|json")
+	seedFlag := fs.Int64("seed", -1, "Override scenario random seed")
+	imageFlag := fs.String("image", "", "Override target application image")
+	relayImage := fs.String("relay-image", sandbox.RelayImageDefault, "Image for isolated loopback netrelay")
+	repeat := fs.Int("repeat", 1, "Number of sequential requests to send")
+	if err := fs.Parse(args); err != nil {
+		return domain.ExitInvalidInput
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(stderr, "usage: faultline run [flags] <config-file>")
+		return domain.ExitInvalidInput
+	}
+	if *repeat < 1 || *repeat > 50 {
+		fmt.Fprintln(stderr, "--repeat must be between 1 and 50")
+		return domain.ExitInvalidInput
+	}
+
+	cfg, err := config.LoadFile(fs.Arg(0))
+	if err != nil {
+		fmt.Fprintf(stderr, "INVALID %s: %v\n", fs.Arg(0), err)
+		return domain.ExitInvalidInput
+	}
+
+	opts := runner.Options{
+		FaultlineVersion: Version,
+		OutDir:           *outDir,
+		ImageOverride:    *imageFlag,
+		RelayImage:       *relayImage,
+		RepeatCount:      *repeat,
+		KeepArtifacts:    true,
+	}
+	if *seedFlag >= 0 {
+		s := *seedFlag
+		opts.SeedOverride = &s
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	report, err := runner.Execute(ctx, cfg, opts)
+	if report != nil {
+		switch strings.ToLower(*format) {
+		case "json":
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(report)
+		default:
+			reports.FormatTerminal(stdout, report)
+		}
+		if err != nil && report.InfraError == "" {
+			fmt.Fprintf(stderr, "run error: %v\n", err)
+		}
+		return report.ExitCode
+	}
+	fmt.Fprintf(stderr, "run failed: %v\n", err)
+	return domain.ExitInfraError
+}
+
+func cmdCleanup(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("cleanup", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	runID := fs.String("run", "", "Clean up only resources matching this faultline.run_id")
+	if err := fs.Parse(args); err != nil {
+		return domain.ExitInvalidInput
+	}
+
+	if _, err := exec.LookPath("docker"); err != nil {
+		fmt.Fprintln(stdout, "cleanup: docker not found in PATH; nothing to clean up locally.")
+		return domain.ExitPass
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	cli, err := sandbox.NewDockerClient()
+	if err != nil {
+		fmt.Fprintf(stderr, "cleanup failed to connect to Docker: %v\n", err)
+		return domain.ExitInfraError
+	}
+	defer cli.Close()
+
+	if *runID != "" {
+		err = sandbox.CleanupRun(ctx, cli, *runID)
+	} else {
+		err = sandbox.CleanupAllManaged(ctx, cli)
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "cleanup errors: %v\n", err)
+		return domain.ExitInfraError
+	}
+	fmt.Fprintln(stdout, "cleanup: removed all matching Faultline-managed Docker resources.")
+	return domain.ExitPass
 }
 
 type probe struct {
@@ -155,9 +253,9 @@ type probe struct {
 func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	strict := fs.Bool("strict", false, "Exit non-zero if Docker (required for Phase 1/2+) is unavailable")
+	strict := fs.Bool("strict", false, "Exit non-zero if Docker (required for Phase 2+) is unavailable")
 	if err := fs.Parse(args); err != nil {
-		return ExitInvalidInput
+		return domain.ExitInvalidInput
 	}
 
 	checks := []probe{
@@ -174,7 +272,7 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 		checks = append(checks, probeCommand("wsl", false, "wsl", "--status"))
 	}
 
-	fmt.Fprintln(stdout, "Faultline Doctor (Phase 0)")
+	fmt.Fprintln(stdout, "Faultline Doctor (Phase 2)")
 	fmt.Fprintln(stdout, "--------------------------")
 	failedRequired := false
 	for _, c := range checks {
@@ -184,9 +282,9 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	if failedRequired {
-		return ExitInfraError
+		return domain.ExitInfraError
 	}
-	return ExitPass
+	return domain.ExitPass
 }
 
 func probeCommand(name string, required bool, bin string, args ...string) probe {

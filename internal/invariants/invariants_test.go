@@ -1,0 +1,99 @@
+package invariants
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/pratyush122/faultline-backend-reliability/internal/domain"
+)
+
+func TestOverallVerdictPrecedence(t *testing.T) {
+	cases := []struct {
+		name     string
+		results  []domain.InvariantResult
+		wantV    domain.Verdict
+		wantCode int
+	}{
+		{
+			name:     "empty is inconclusive",
+			results:  nil,
+			wantV:    domain.VerdictInconclusive,
+			wantCode: domain.ExitInconclusive,
+		},
+		{
+			name: "error beats fail",
+			results: []domain.InvariantResult{
+				{Name: "a", Verdict: domain.VerdictFail},
+				{Name: "b", Verdict: domain.VerdictError},
+			},
+			wantV:    domain.VerdictError,
+			wantCode: domain.ExitInfraError,
+		},
+		{
+			name: "fail beats inconclusive and pass",
+			results: []domain.InvariantResult{
+				{Name: "a", Verdict: domain.VerdictPass},
+				{Name: "b", Verdict: domain.VerdictInconclusive},
+				{Name: "c", Verdict: domain.VerdictFail},
+			},
+			wantV:    domain.VerdictFail,
+			wantCode: domain.ExitInvariant,
+		},
+		{
+			name: "pass with skipped passes",
+			results: []domain.InvariantResult{
+				{Name: "a", Verdict: domain.VerdictPass},
+				{Name: "b", Verdict: domain.VerdictSkipped},
+			},
+			wantV:    domain.VerdictPass,
+			wantCode: domain.ExitPass,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			v, code := domain.OverallVerdict(tc.results)
+			if v != tc.wantV || code != tc.wantCode {
+				t.Fatalf("got (%s, %d), want (%s, %d)", v, code, tc.wantV, tc.wantCode)
+			}
+		})
+	}
+}
+
+func TestValidateSingleStatement(t *testing.T) {
+	if err := ValidateSingleStatement("SELECT ';' FROM orders;"); err != nil {
+		t.Fatalf("expected valid quoted semicolon query, got %v", err)
+	}
+	if err := ValidateSingleStatement("SELECT 1; DROP TABLE orders"); err == nil {
+		t.Fatal("expected multi-statement SQL to be rejected")
+	}
+}
+
+func TestReconcileOrdersAndCharges(t *testing.T) {
+	okOrder := OrderRow{ID: "o1", IdempotencyKey: "k1", AmountMinor: 50000, Currency: "INR", ChargeID: "c1", Status: "COMPLETED"}
+	okCharge := ChargeRow{ID: "c1", ReferenceID: "k1", AmountMinor: 50000, Currency: "INR", Status: "succeeded"}
+
+	if res := ReconcileOrdersAndCharges([]OrderRow{okOrder}, []ChargeRow{okCharge}); res.Verdict != domain.VerdictPass {
+		t.Fatalf("expected PASS, got %+v", res)
+	}
+
+	orphan := ChargeRow{ID: "c2", ReferenceID: "k1", AmountMinor: 50000, Currency: "INR", Status: "succeeded"}
+	res := ReconcileOrdersAndCharges([]OrderRow{okOrder}, []ChargeRow{okCharge, orphan})
+	if res.Verdict != domain.VerdictFail || !strings.Contains(res.Message, "orphan") {
+		t.Fatalf("expected orphan FAIL, got %+v", res)
+	}
+
+	mismatch := OrderRow{ID: "o1", IdempotencyKey: "k1", AmountMinor: 40000, Currency: "INR", ChargeID: "c1", Status: "COMPLETED"}
+	res = ReconcileOrdersAndCharges([]OrderRow{mismatch}, []ChargeRow{okCharge})
+	if res.Verdict != domain.VerdictFail || !strings.Contains(res.Message, "amount/currency") {
+		t.Fatalf("expected amount mismatch FAIL, got %+v", res)
+	}
+}
+
+func TestUnknownInvariantReturnsError(t *testing.T) {
+	res := EvaluateWithSettle(context.Background(), DefaultRegistry(), []string{"does_not_exist"}, domain.Evidence{}, 10*time.Millisecond)
+	if len(res) != 1 || res[0].Verdict != domain.VerdictError {
+		t.Fatalf("expected ERROR for unknown invariant, got %+v", res)
+	}
+}

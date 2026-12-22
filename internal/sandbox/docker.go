@@ -1,0 +1,535 @@
+package sandbox
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/filters"
+	"github.com/docker/docker/api/types/network"
+	"github.com/docker/docker/client"
+	"github.com/docker/go-connections/nat"
+	"github.com/pratyush122/faultline-backend-reliability/internal/config"
+	"github.com/pratyush122/faultline-backend-reliability/internal/domain"
+	"github.com/jackc/pgx/v5"
+)
+
+const (
+	LabelManaged = "faultline.managed"
+	LabelRunID   = "faultline.run_id"
+	LabelRole    = "faultline.role"
+
+	RelayImageDefault = "faultline/netrelay:local"
+
+	pgAdminUser    = "faultline"
+	pgAdminPass    = "faultline_local_dev_only"
+	pgCheckoutUser = "checkout_app"
+	pgCheckoutPass = "checkout_local_dev_only"
+	pgPaymentUser  = "payment_app"
+	pgPaymentPass  = "payment_local_dev_only"
+	pgROUser       = "faultline_ro"
+	pgROPass       = "faultline_ro_local_dev_only"
+)
+
+// NewRunID generates a compact cryptographically random run identifier.
+func NewRunID() (string, error) {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return "run-" + hex.EncodeToString(b), nil
+}
+
+// ResourceLabels builds standard labels so orphaned resources can always be cleaned up.
+func ResourceLabels(runID, role string) map[string]string {
+	labels := map[string]string{
+		LabelManaged: "true",
+		LabelRunID:   runID,
+	}
+	if role != "" {
+		labels[LabelRole] = role
+	}
+	return labels
+}
+
+// BuildHardenedHostConfig returns a locked-down HostConfig for untrusted target containers.
+// Target containers never get privileged mode, host networking, Docker socket, or host mounts.
+func BuildHardenedHostConfig(cpuLimit float64, memBytes, pidsLimit int64, dropAllCaps bool, portBindings nat.PortMap) *container.HostConfig {
+	hc := &container.HostConfig{
+		Privileged:   false,
+		NetworkMode:  "",
+		SecurityOpt:  []string{"no-new-privileges:true"},
+		PortBindings: portBindings,
+		Tmpfs: map[string]string{
+			"/tmp": "rw,noexec,nosuid,size=64m",
+		},
+		Resources: container.Resources{
+			NanoCPUs:  int64(cpuLimit * 1e9),
+			Memory:    memBytes,
+			PidsLimit: &pidsLimit,
+		},
+	}
+	if dropAllCaps {
+		hc.CapDrop = []string{"ALL"}
+	}
+	return hc
+}
+
+// Manager owns isolated Docker networks and containers for a single test run.
+type Manager struct {
+	cli *client.Client
+
+	runID           string
+	internalNetID   string
+	internalNetName string
+	mgmtNetID       string
+	mgmtNetName     string
+
+	pgContainerID      string
+	paymentContainerID string
+	appContainerID     string
+	relayContainerID   string
+
+	AppBaseURL      string
+	PaymentBaseURL  string
+	CheckoutROURL   string
+	PaymentROURL    string
+	PostgresHostURL string
+
+	appPort       int
+	readinessPath string
+	startupLimit  time.Duration
+}
+
+// NewDockerClient creates a Docker Engine SDK client using environment defaults and API negotiation.
+func NewDockerClient() (*client.Client, error) {
+	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	if err != nil {
+		return nil, fmt.Errorf("create docker client: %w", err)
+	}
+	return cli, nil
+}
+
+// NewManager initializes a sandbox manager for a single run ID.
+func NewManager(cli *client.Client, runID string) *Manager {
+	return &Manager{
+		cli:             cli,
+		runID:           runID,
+		internalNetName: "faultline-run-" + runID,
+		mgmtNetName:     "faultline-mgmt-" + runID,
+	}
+}
+
+// Start provisions isolated networks, PostgreSQL 18, optional fake payment provider,
+// target application (attached ONLY to internal: true network), and loopback netrelay.
+func (m *Manager) Start(ctx context.Context, cfg *config.Config, relayImage string) error {
+	if relayImage == "" {
+		relayImage = RelayImageDefault
+	}
+	m.appPort = cfg.Project.Application.Port
+	m.readinessPath = cfg.Project.Application.ReadinessPath
+	dur, err := time.ParseDuration(cfg.Project.Application.StartupTimeout)
+	if err != nil {
+		return fmt.Errorf("parse startup_timeout: %w", err)
+	}
+	m.startupLimit = dur
+
+	memBytes, err := config.ParseMemoryBytes(cfg.Sandbox.MemoryLimit)
+	if err != nil {
+		return err
+	}
+
+	// 1. Create isolated internal network (no outbound internet egress for target app).
+	intNet, err := m.cli.NetworkCreate(ctx, m.internalNetName, network.CreateOptions{
+		Driver:   "bridge",
+		Internal: true,
+		Labels:   ResourceLabels(m.runID, "internal"),
+	})
+	if err != nil {
+		return fmt.Errorf("create internal network: %w", err)
+	}
+	m.internalNetID = intNet.ID
+
+	// 2. Create management network strictly for loopback port bindings on DB/payment/relay.
+	mgmtNet, err := m.cli.NetworkCreate(ctx, m.mgmtNetName, network.CreateOptions{
+		Driver:   "bridge",
+		Internal: false,
+		Labels:   ResourceLabels(m.runID, "mgmt"),
+	})
+	if err != nil {
+		return fmt.Errorf("create management network: %w", err)
+	}
+	m.mgmtNetID = mgmtNet.ID
+
+	// 3. Start PostgreSQL 18 container (keep default entrypoint caps needed by postgres init).
+	pgImage := fmt.Sprintf("postgres:%s-alpine", cfg.Dependencies.Database.Version)
+	pgHostPort, err := m.startPostgres(ctx, pgImage)
+	if err != nil {
+		return err
+	}
+	m.PostgresHostURL = fmt.Sprintf("postgresql://%s:%s@127.0.0.1:%s/postgres", pgAdminUser, pgAdminPass, pgHostPort)
+	m.CheckoutROURL = fmt.Sprintf("postgresql://%s:%s@127.0.0.1:%s/checkout_db", pgROUser, pgROPass, pgHostPort)
+	m.PaymentROURL = fmt.Sprintf("postgresql://%s:%s@127.0.0.1:%s/payment_db", pgROUser, pgROPass, pgHostPort)
+
+	if err := m.initDatabases(ctx); err != nil {
+		return err
+	}
+
+	// 4. Optional fake payment provider with independent ledger DB.
+	appEnv := []string{
+		fmt.Sprintf("%s=postgresql://%s:%s@postgres:5432/checkout_db", cfg.Dependencies.Database.EnvVar, pgCheckoutUser, pgCheckoutPass),
+		"FAULTLINE_DEMO_MODE=true",
+	}
+	if cfg.Dependencies.Payment != nil {
+		payHostPort, err := m.startPaymentProvider(ctx, cfg.Dependencies.Payment.Image)
+		if err != nil {
+			return err
+		}
+		m.PaymentBaseURL = fmt.Sprintf("http://127.0.0.1:%s", payHostPort)
+		if err := waitHTTPReady(ctx, m.PaymentBaseURL+"/ready", m.startupLimit); err != nil {
+			return fmt.Errorf("payment-provider readiness: %w", err)
+		}
+		appEnv = append(appEnv, fmt.Sprintf("%s=http://payment-provider:8001", cfg.Dependencies.Payment.EnvVar))
+	}
+
+	// 5. Start target application STRICTLY on the internal: true network (zero internet egress).
+	if err := m.startApp(ctx, cfg, appEnv, memBytes); err != nil {
+		return err
+	}
+
+	// 6. Start lightweight static Go relay bridging 127.0.0.1:<ephemeral> -> app:<port>.
+	relayPort, err := m.startRelay(ctx, relayImage, fmt.Sprintf("app:%d", m.appPort))
+	if err != nil {
+		return err
+	}
+	m.AppBaseURL = fmt.Sprintf("http://127.0.0.1:%s", relayPort)
+
+	return m.WaitReady(ctx)
+}
+
+func (m *Manager) startPostgres(ctx context.Context, image string) (string, error) {
+	pgPort := nat.Port("5432/tcp")
+	hc := BuildHardenedHostConfig(1.0, 512<<20, 128, false, nat.PortMap{
+		pgPort: {{HostIP: "127.0.0.1", HostPort: ""}},
+	})
+	resp, err := m.cli.ContainerCreate(ctx, &container.Config{
+		Image: image,
+		Env: []string{
+			"POSTGRES_USER=" + pgAdminUser,
+			"POSTGRES_PASSWORD=" + pgAdminPass,
+			"POSTGRES_DB=postgres",
+		},
+		ExposedPorts: nat.PortSet{pgPort: {}},
+		Labels:       ResourceLabels(m.runID, "postgres"),
+	}, hc, &network.NetworkingConfig{
+		EndpointsConfig: map[string]*network.EndpointSettings{
+			m.internalNetName: {NetworkID: m.internalNetID, Aliases: []string{"postgres"}},
+		},
+	}, nil, "faultline-"+m.runID+"-postgres")
+	if err != nil {
+		return "", fmt.Errorf("create postgres container: %w", err)
+	}
+	m.pgContainerID = resp.ID
+
+	if err := m.cli.NetworkConnect(ctx, m.mgmtNetID, resp.ID, &network.EndpointSettings{}); err != nil {
+		return "", fmt.Errorf("connect postgres to mgmt network: %w", err)
+	}
+	if err := m.cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
+		return "", fmt.Errorf("start postgres container: %w", err)
+	}
+	return m.hostPort(ctx, resp.ID, pgPort)
+}
+
+func (m *Manager) initDatabases(ctx context.Context) error {
+	deadline := time.Now().Add(m.startupLimit)
+	var adminConn *pgx.Conn
+	for {
+		c, err := pgx.Connect(ctx, m.PostgresHostURL)
+		if err == nil {
+			adminConn = c
+			break
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("postgres did not accept connections within %s: %w", m.startupLimit, err)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	defer adminConn.Close(ctx)
+
+	bootstrap := []string{
+		`CREATE DATABASE checkout_db`,
+		`CREATE DATABASE payment_db`,
+		fmt.Sprintf(`CREATE USER %s WITH PASSWORD '%s'`, pgCheckoutUser, pgCheckoutPass),
+		fmt.Sprintf(`CREATE USER %s WITH PASSWORD '%s'`, pgPaymentUser, pgPaymentPass),
+		fmt.Sprintf(`CREATE USER %s WITH PASSWORD '%s'`, pgROUser, pgROPass),
+		fmt.Sprintf(`GRANT ALL PRIVILEGES ON DATABASE checkout_db TO %s`, pgCheckoutUser),
+		fmt.Sprintf(`GRANT ALL PRIVILEGES ON DATABASE payment_db TO %s`, pgPaymentUser),
+		fmt.Sprintf(`ALTER ROLE %s SET default_transaction_read_only = on`, pgROUser),
+		fmt.Sprintf(`ALTER ROLE %s SET statement_timeout = '5s'`, pgROUser),
+	}
+	for _, stmt := range bootstrap {
+		if _, err := adminConn.Exec(ctx, stmt); err != nil {
+			return fmt.Errorf("postgres bootstrap failed (%s): %w", stmt, err)
+		}
+	}
+
+	grantDefaults := func(dbName, owner string) error {
+		dsn := strings.Replace(m.PostgresHostURL, "/postgres", "/"+dbName, 1)
+		c, err := pgx.Connect(ctx, dsn)
+		if err != nil {
+			return err
+		}
+		defer c.Close(ctx)
+		stmts := []string{
+			fmt.Sprintf(`GRANT USAGE, CREATE ON SCHEMA public TO %s`, owner),
+			fmt.Sprintf(`GRANT USAGE ON SCHEMA public TO %s`, pgROUser),
+			fmt.Sprintf(`ALTER DEFAULT PRIVILEGES FOR ROLE %s IN SCHEMA public GRANT SELECT ON TABLES TO %s`, owner, pgROUser),
+		}
+		for _, s := range stmts {
+			if _, err := c.Exec(ctx, s); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := grantDefaults("checkout_db", pgCheckoutUser); err != nil {
+		return fmt.Errorf("grant checkout_db defaults: %w", err)
+	}
+	if err := grantDefaults("payment_db", pgPaymentUser); err != nil {
+		return fmt.Errorf("grant payment_db defaults: %w", err)
+	}
+	return nil
+}
+
+func (m *Manager) startPaymentProvider(ctx context.Context, image string) (string, error) {
+	payPort := nat.Port("8001/tcp")
+	hc := BuildHardenedHostConfig(0.5, 256<<20, 128, true, nat.PortMap{
+		payPort: {{HostIP: "127.0.0.1", HostPort: ""}},
+	})
+	resp, err := m.cli.ContainerCreate(ctx, &container.Config{
+		Image: image,
+		Env: []string{
+			fmt.Sprintf("PAYMENT_DATABASE_URL=postgresql://%s:%s@postgres:5432/payment_db", pgPaymentUser, pgPaymentPass),
+			"FAULTLINE_DEMO_MODE=true",
+		},
+		ExposedPorts: nat.PortSet{payPort: {}},
+		Labels:       ResourceLabels(m.runID, "payment-provider"),
+	}, hc, &network.NetworkingConfig{
+		EndpointsConfig: map[string]*network.EndpointSettings{
+			m.internalNetName: {NetworkID: m.internalNetID, Aliases: []string{"payment-provider"}},
+		},
+	}, nil, "faultline-"+m.runID+"-payment")
+	if err != nil {
+		return "", fmt.Errorf("create payment-provider container: %w", err)
+	}
+	m.paymentContainerID = resp.ID
+
+	if err := m.cli.NetworkConnect(ctx, m.mgmtNetID, resp.ID, &network.EndpointSettings{}); err != nil {
+		return "", fmt.Errorf("connect payment-provider to mgmt network: %w", err)
+	}
+	if err := m.cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
+		return "", fmt.Errorf("start payment-provider container: %w", err)
+	}
+	return m.hostPort(ctx, resp.ID, payPort)
+}
+
+func (m *Manager) startApp(ctx context.Context, cfg *config.Config, env []string, memBytes int64) error {
+	hc := BuildHardenedHostConfig(cfg.Sandbox.CPULimit, memBytes, int64(cfg.Sandbox.PIDsLimit), true, nil)
+	resp, err := m.cli.ContainerCreate(ctx, &container.Config{
+		Image:  cfg.Project.Application.Image,
+		Env:    env,
+		Labels: ResourceLabels(m.runID, "app"),
+	}, hc, &network.NetworkingConfig{
+		EndpointsConfig: map[string]*network.EndpointSettings{
+			m.internalNetName: {NetworkID: m.internalNetID, Aliases: []string{"app"}},
+		},
+	}, nil, "faultline-"+m.runID+"-app")
+	if err != nil {
+		return fmt.Errorf("create app container: %w", err)
+	}
+	m.appContainerID = resp.ID
+	return m.StartApp(ctx)
+}
+
+func (m *Manager) startRelay(ctx context.Context, image, targetAddr string) (string, error) {
+	relayPort := nat.Port("18000/tcp")
+	hc := BuildHardenedHostConfig(0.25, 64<<20, 64, true, nat.PortMap{
+		relayPort: {{HostIP: "127.0.0.1", HostPort: ""}},
+	})
+	resp, err := m.cli.ContainerCreate(ctx, &container.Config{
+		Image:        image,
+		Cmd:          []string{"-listen", ":18000", "-target", targetAddr},
+		ExposedPorts: nat.PortSet{relayPort: {}},
+		Labels:       ResourceLabels(m.runID, "relay"),
+	}, hc, &network.NetworkingConfig{
+		EndpointsConfig: map[string]*network.EndpointSettings{
+			m.internalNetName: {NetworkID: m.internalNetID, Aliases: []string{"netrelay"}},
+		},
+	}, nil, "faultline-"+m.runID+"-relay")
+	if err != nil {
+		return "", fmt.Errorf("create netrelay container: %w", err)
+	}
+	m.relayContainerID = resp.ID
+
+	if err := m.cli.NetworkConnect(ctx, m.mgmtNetID, resp.ID, &network.EndpointSettings{}); err != nil {
+		return "", fmt.Errorf("connect netrelay to mgmt network: %w", err)
+	}
+	if err := m.cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
+		return "", fmt.Errorf("start netrelay container: %w", err)
+	}
+	return m.hostPort(ctx, resp.ID, relayPort)
+}
+
+func (m *Manager) hostPort(ctx context.Context, containerID string, port nat.Port) (string, error) {
+	info, err := m.cli.ContainerInspect(ctx, containerID)
+	if err != nil {
+		return "", fmt.Errorf("inspect container %s: %w", containerID, err)
+	}
+	bindings := info.NetworkSettings.Ports[port]
+	if len(bindings) == 0 || bindings[0].HostPort == "" {
+		return "", fmt.Errorf("container %s has no published host port for %s", containerID, port)
+	}
+	return bindings[0].HostPort, nil
+}
+
+// StartApp starts the target application container.
+func (m *Manager) StartApp(ctx context.Context) error {
+	return m.cli.ContainerStart(ctx, m.appContainerID, container.StartOptions{})
+}
+
+// StopApp gracefully stops the target application container (SIGTERM + timeout).
+func (m *Manager) StopApp(ctx context.Context) error {
+	timeout := 10
+	return m.cli.ContainerStop(ctx, m.appContainerID, container.StopOptions{Timeout: &timeout})
+}
+
+// KillApp forcefully terminates the target application container (SIGKILL).
+func (m *Manager) KillApp(ctx context.Context) error {
+	return m.cli.ContainerKill(ctx, m.appContainerID, "SIGKILL")
+}
+
+// RestartApp restarts the target application container.
+func (m *Manager) RestartApp(ctx context.Context) error {
+	timeout := 10
+	return m.cli.ContainerRestart(ctx, m.appContainerID, container.StopOptions{Timeout: &timeout})
+}
+
+// WaitReady waits until the target app readiness endpoint returns HTTP 200 via the isolated relay.
+func (m *Manager) WaitReady(ctx context.Context) error {
+	return waitHTTPReady(ctx, m.AppBaseURL+m.readinessPath, m.startupLimit)
+}
+
+// InspectContainers returns runtime states (including OOMKilled) for all managed run containers.
+func (m *Manager) InspectContainers(ctx context.Context) []domain.ContainerState {
+	ids := []struct {
+		id   string
+		role string
+	}{
+		{m.pgContainerID, "postgres"},
+		{m.paymentContainerID, "payment-provider"},
+		{m.appContainerID, "app"},
+		{m.relayContainerID, "relay"},
+	}
+	out := make([]domain.ContainerState, 0, len(ids))
+	for _, entry := range ids {
+		if entry.id == "" {
+			continue
+		}
+		info, err := m.cli.ContainerInspect(ctx, entry.id)
+		if err != nil {
+			continue
+		}
+		cs := domain.ContainerState{
+			Name: strings.TrimPrefix(info.Name, "/"),
+			Role: entry.role,
+		}
+		if info.State != nil {
+			cs.Status = info.State.Status
+			cs.ExitCode = info.State.ExitCode
+			cs.OOMKilled = info.State.OOMKilled
+		}
+		out = append(out, cs)
+	}
+	return out
+}
+
+func waitHTTPReady(ctx context.Context, url string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	hc := &http.Client{Timeout: 2 * time.Second}
+	var lastErr error
+	for {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return err
+		}
+		resp, err := hc.Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return nil
+			}
+			lastErr = fmt.Errorf("status %d", resp.StatusCode)
+		} else {
+			lastErr = err
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%s not ready within %s: %w", url, timeout, lastErr)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
+// CleanupRun removes all containers and networks labeled with the given runID.
+func CleanupRun(ctx context.Context, cli *client.Client, runID string) error {
+	return cleanupByFilters(ctx, cli, filters.NewArgs(
+		filters.Arg("label", LabelManaged+"=true"),
+		filters.Arg("label", LabelRunID+"="+runID),
+	))
+}
+
+// CleanupAllManaged removes all containers, networks, and volumes created by Faultline.
+func CleanupAllManaged(ctx context.Context, cli *client.Client) error {
+	return cleanupByFilters(ctx, cli, filters.NewArgs(
+		filters.Arg("label", LabelManaged+"=true"),
+	))
+}
+
+func cleanupByFilters(ctx context.Context, cli *client.Client, f filters.Args) error {
+	var errs []error
+	containers, err := cli.ContainerList(ctx, container.ListOptions{All: true, Filters: f})
+	if err != nil {
+		errs = append(errs, fmt.Errorf("list containers: %w", err))
+	} else {
+		for _, c := range containers {
+			if err := cli.ContainerRemove(ctx, c.ID, container.RemoveOptions{Force: true, RemoveVolumes: true}); err != nil {
+				errs = append(errs, fmt.Errorf("remove container %s: %w", c.ID[:min(12, len(c.ID))], err))
+			}
+		}
+	}
+
+	nets, err := cli.NetworkList(ctx, network.ListOptions{Filters: f})
+	if err != nil {
+		errs = append(errs, fmt.Errorf("list networks: %w", err))
+	} else {
+		for _, n := range nets {
+			if err := cli.NetworkRemove(ctx, n.ID); err != nil {
+				errs = append(errs, fmt.Errorf("remove network %s: %w", n.Name, err))
+			}
+		}
+	}
+	return errors.Join(errs...)
+}

@@ -1,0 +1,96 @@
+name: Phase 2 Sandbox E2E
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "cmd/**"
+      - "internal/**"
+      - "configs/**"
+      - "demo/**"
+      - ".github/workflows/phase2-e2e.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "cmd/**"
+      - "internal/**"
+      - "configs/**"
+      - "demo/**"
+      - ".github/workflows/phase2-e2e.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phase2-e2e-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docker-sandbox-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build Faultline CLI and sandbox images
+        run: |
+          go build -o bin/faultline ./cmd/faultline
+          docker build -t faultline/payment-provider:local ./demo/payment-provider
+          docker build -t faultline/checkout:correct ./demo/checkout
+          docker build -f cmd/netrelay/Dockerfile -t faultline/netrelay:local .
+
+      - name: Run correct checkout (expect exit 0 and all 4 invariants PASS)
+        run: |
+          ./bin/faultline run --out artifacts/correct-run --repeat 2 configs/examples/basic-checkout.yaml
+          test -f artifacts/correct-run/report.json
+          test -f artifacts/correct-run/events.jsonl
+          test -f artifacts/correct-run/report.html
+          jq -e '.verdict == "PASS" and (.invariants | length == 4) and all(.invariants[]; .verdict == "PASS")' artifacts/correct-run/report.json
+
+      - name: Run buggy-payment with repeated identical request (expect exit 1 and violation caught)
+        run: |
+          sed 's/checkout-{{run_id}}-{{request_index}}/checkout-{{run_id}}-dup/' configs/examples/basic-checkout.yaml > /tmp/buggy-dup.yaml
+          set +e
+          ./bin/faultline run --out artifacts/buggy-run --repeat 2 --image faultline/checkout:correct /tmp/buggy-dup.yaml
+          CODE=$?
+          set -e
+          test "$CODE" -eq 0
+
+          # Now run buggy-payment using CHECKOUT_VARIANT=buggy-payment env over the same image.
+          printf 'FROM faultline/checkout:correct\nENV CHECKOUT_VARIANT=buggy-payment\n' | docker build -t faultline/checkout:buggy-payment -
+
+          set +e
+          ./bin/faultline run --out artifacts/buggy-payment-run --repeat 2 --image faultline/checkout:buggy-payment /tmp/buggy-dup.yaml
+          BCODE=$?
+          set -e
+          echo "buggy-payment exit code: $BCODE"
+          test "$BCODE" -eq 1
+          jq -e '.verdict == "FAIL"' artifacts/buggy-payment-run/report.json
+          jq -e '.invariants[] | select(.name == "one_order_per_checkout") | .verdict == "FAIL"' artifacts/buggy-payment-run/report.json
+          jq -e '.invariants[] | select(.name == "one_charge_per_checkout") | .verdict == "FAIL"' artifacts/buggy-payment-run/report.json
+
+      - name: Verify zero leaked Faultline-managed Docker resources
+        run: |
+          LEAKED_C="$(docker ps -aq --filter label=faultline.managed=true)"
+          LEAKED_N="$(docker network ls -q --filter label=faultline.managed=true)"
+          test -z "$LEAKED_C"
+          test -z "$LEAKED_N"
+          ./bin/faultline cleanup
+
+      - name: Upload Phase 2 artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: phase2-reports
+          path: artifacts/
+          retention-days: 7

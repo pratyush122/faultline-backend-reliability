@@ -45,3 +45,4 @@ scenario:
       - one_order_per_checkout
       - one_charge_per_checkout
       - inventory_consistent
+      - payment_order_reconciled
