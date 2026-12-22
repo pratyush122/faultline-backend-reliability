@@ -25,6 +25,12 @@ const (
 	MaxSandboxTimeout    = 30 * time.Minute
 	MaxSettleTimeout     = 5 * time.Minute
 	MaxFaultDelay        = 60 * time.Second
+	MaxDeployDuration    = 2 * time.Minute
+	MinDeployInterval    = 10 * time.Millisecond
+	MaxDeployInterval    = 5 * time.Second
+	MinDrainTimeout      = 1 * time.Second
+	MaxDrainTimeout      = 30 * time.Second
+	MaxDeployWorkers     = 32
 	MaxSandboxMemoryByte = 4 << 30 // 4 GiB
 )
 
@@ -114,6 +120,7 @@ type Scenario struct {
 	Seed         *int64       `yaml:"seed,omitempty" json:"seed,omitempty"`
 	Request      RequestSpec  `yaml:"request" json:"request"`
 	Concurrency  *Concurrency `yaml:"concurrency,omitempty" json:"concurrency,omitempty"`
+	Deploy       *DeploySpec  `yaml:"deploy,omitempty" json:"deploy,omitempty"`
 	Fault        *FaultSpec   `yaml:"fault,omitempty" json:"fault,omitempty"`
 	Recovery     *Recovery    `yaml:"recovery,omitempty" json:"recovery,omitempty"`
 	Verification Verification `yaml:"verification" json:"verification"`
@@ -130,6 +137,15 @@ type Concurrency struct {
 	Requests   int  `yaml:"requests" json:"requests"`
 	Workers    int  `yaml:"workers" json:"workers"`
 	UseBarrier bool `yaml:"use_barrier" json:"use_barrier"`
+}
+
+type DeploySpec struct {
+	Duration        string `yaml:"duration,omitempty" json:"duration,omitempty"`
+	RequestInterval string `yaml:"request_interval,omitempty" json:"request_interval,omitempty"`
+	Workers         int    `yaml:"workers,omitempty" json:"workers,omitempty"`
+	TriggerAfter    string `yaml:"trigger_after,omitempty" json:"trigger_after,omitempty"`
+	DrainTimeout    string `yaml:"drain_timeout,omitempty" json:"drain_timeout,omitempty"`
+	KeepAlive       *bool  `yaml:"keep_alive,omitempty" json:"keep_alive,omitempty"`
 }
 
 type FaultSpec struct {
@@ -341,7 +357,24 @@ func validateSemantics(cfg *Config) error {
 		return errors.New("scenario.fault is required for crash scenarios")
 	}
 
+	if cfg.Scenario.Deploy != nil && cfg.Scenario.Type != "deploy" {
+		return fmt.Errorf("scenario.deploy is only valid when scenario.type is \"deploy\" (got %q)", cfg.Scenario.Type)
+	}
+	if cfg.Scenario.Type == "deploy" {
+		if err := ValidateDeployConfig(cfg); err != nil {
+			return err
+		}
+	}
+
 	if f := cfg.Scenario.Fault; f != nil {
+		if cfg.Scenario.Type != "deploy" {
+			if f.Component == "app_container" {
+				return errors.New("scenario.fault.component \"app_container\" is only valid for deploy scenarios")
+			}
+			if f.Event == "during_shutdown" {
+				return errors.New("scenario.fault.event \"during_shutdown\" is only valid for deploy scenarios")
+			}
+		}
 		if f.Match != nil && f.Match.Path != "" {
 			if err := checkSafePath("scenario.fault.match.path", f.Match.Path); err != nil {
 				return err
@@ -363,6 +396,73 @@ func validateSemantics(cfg *Config) error {
 		}
 	}
 
+	return nil
+}
+
+// ValidateDeployConfig validates deploy-scenario fault constraints and bounded timing parameters.
+// Exported so runner.ValidateExecutionSupport enforces identical bounds for programmatic callers.
+func ValidateDeployConfig(cfg *Config) error {
+	if cfg == nil {
+		return errors.New("config is nil")
+	}
+	if cfg.Scenario.Fault == nil {
+		return errors.New("scenario.fault is required for deploy scenarios")
+	}
+	f := cfg.Scenario.Fault
+	if f.Component != "app_container" {
+		return fmt.Errorf("deploy scenarios require fault.component \"app_container\" (got %q)", f.Component)
+	}
+	if f.Event != "during_shutdown" {
+		return fmt.Errorf("deploy scenarios require fault.event \"during_shutdown\" (got %q)", f.Event)
+	}
+	switch f.Action {
+	case "send_sigterm", "send_sigkill", "stop_application", "kill_application", "restart_application":
+	default:
+		return fmt.Errorf("deploy scenarios require a container lifecycle fault action (got %q)", f.Action)
+	}
+	if f.Delay != "" || f.HTTPStatus != 0 || f.Match != nil {
+		return errors.New("deploy scenarios do not support fault.delay, fault.http_status, or fault.match")
+	}
+	if d := cfg.Scenario.Deploy; d != nil {
+		dur := 6 * time.Second
+		if d.Duration != "" {
+			if err := checkBoundedDuration("scenario.deploy.duration", d.Duration, MaxDeployDuration); err != nil {
+				return err
+			}
+			dur, _ = time.ParseDuration(d.Duration)
+		}
+		if d.RequestInterval != "" {
+			if err := checkBoundedDuration("scenario.deploy.request_interval", d.RequestInterval, MaxDeployInterval); err != nil {
+				return err
+			}
+			interval, _ := time.ParseDuration(d.RequestInterval)
+			if interval < MinDeployInterval {
+				return fmt.Errorf("scenario.deploy.request_interval (%s) must be at least %s", interval, MinDeployInterval)
+			}
+		}
+		trig := 1200 * time.Millisecond
+		if d.TriggerAfter != "" {
+			if err := checkBoundedDuration("scenario.deploy.trigger_after", d.TriggerAfter, MaxDeployDuration); err != nil {
+				return err
+			}
+			trig, _ = time.ParseDuration(d.TriggerAfter)
+		}
+		if trig >= dur {
+			return fmt.Errorf("scenario.deploy.trigger_after (%s) must be less than scenario.deploy.duration (%s)", trig, dur)
+		}
+		if d.DrainTimeout != "" {
+			if err := checkBoundedDuration("scenario.deploy.drain_timeout", d.DrainTimeout, MaxDrainTimeout); err != nil {
+				return err
+			}
+			dt, _ := time.ParseDuration(d.DrainTimeout)
+			if dt < MinDrainTimeout {
+				return fmt.Errorf("scenario.deploy.drain_timeout (%s) must be at least %s", dt, MinDrainTimeout)
+			}
+		}
+		if d.Workers < 0 || d.Workers > MaxDeployWorkers {
+			return fmt.Errorf("scenario.deploy.workers (%d) must be between 1 and %d", d.Workers, MaxDeployWorkers)
+		}
+	}
 	return nil
 }
 

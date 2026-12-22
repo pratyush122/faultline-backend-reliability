@@ -69,10 +69,6 @@ func TestEventRecorderMergeRemapsParentAndKeepsMonotonic(t *testing.T) {
 }
 
 func TestValidateExecutionSupportRejectsUnsupported(t *testing.T) {
-	deployCfg := &config.Config{Scenario: config.Scenario{Name: "dep", Type: "deploy"}}
-	if err := ValidateExecutionSupport(deployCfg); err == nil || !strings.Contains(err.Error(), "deploy") {
-		t.Fatalf("expected rejection for deploy scenario type, got %v", err)
-	}
 	httpCfg := &config.Config{Scenario: config.Scenario{Name: "hp", Type: "crash", Fault: &config.FaultSpec{Component: "http_proxy", Event: "before_request", Action: "close_connection", Occurrence: 1}}}
 	if err := ValidateExecutionSupport(httpCfg); err == nil || !strings.Contains(err.Error(), "http_proxy") {
 		t.Fatalf("expected rejection for http_proxy, got %v", err)
@@ -81,9 +77,40 @@ func TestValidateExecutionSupportRejectsUnsupported(t *testing.T) {
 	if err := ValidateExecutionSupport(pgBadCfg); err == nil {
 		t.Fatal("expected rejection for invalid postgres_proxy event")
 	}
-	_, err := Execute(context.Background(), deployCfg, Options{FaultlineVersion: "test"})
+	appBadCfg := &config.Config{Scenario: config.Scenario{Name: "ab", Type: "crash", Fault: &config.FaultSpec{Component: "app_container", Event: "during_shutdown", Action: "send_sigterm", Occurrence: 1}}}
+	if err := ValidateExecutionSupport(appBadCfg); err == nil {
+		t.Fatal("expected rejection for app_container on crash scenario")
+	}
+	_, err := Execute(context.Background(), httpCfg, Options{FaultlineVersion: "test"})
 	if err == nil {
 		t.Fatal("expected Execute to fail fast on unsupported config")
+	}
+}
+
+func TestValidateExecutionSupportAcceptsDeployAndRejectsOverrides(t *testing.T) {
+	for _, path := range []string{
+		"../../configs/examples/deploy-sigterm-graceful.yaml",
+		"../../configs/examples/deploy-sigterm-buggy.yaml",
+		"../../configs/examples/deploy-sigkill.yaml",
+	} {
+		depCfg, err := config.LoadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ValidateExecutionSupport(depCfg); err != nil {
+			t.Fatalf("expected %s to be supported in Phase 8, got %v", path, err)
+		}
+	}
+	depCfg, _ := config.LoadFile("../../configs/examples/deploy-sigterm-graceful.yaml")
+	if _, err := Execute(context.Background(), depCfg, Options{RepeatCount: 2}); err == nil {
+		t.Fatal("expected rejection for --repeat > 1 on deploy scenario")
+	}
+	if _, err := Execute(context.Background(), depCfg, Options{RequestsOverride: []replay.ReplayRequest{}}); err == nil {
+		t.Fatal("expected rejection for RequestsOverride on deploy scenario")
+	}
+	depCfg.Scenario.Recovery = &config.Recovery{RetrySameRequest: true, MaxRetries: 1}
+	if err := ValidateExecutionSupport(depCfg); err == nil {
+		t.Fatal("expected rejection for retry_same_request on deploy scenario")
 	}
 }
 

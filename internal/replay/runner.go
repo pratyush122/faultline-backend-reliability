@@ -267,6 +267,14 @@ func cloneConfig(src *config.Config) *config.Config {
 		c := *src.Scenario.Concurrency
 		cp.Scenario.Concurrency = &c
 	}
+	if src.Scenario.Deploy != nil {
+		d := *src.Scenario.Deploy
+		if src.Scenario.Deploy.KeepAlive != nil {
+			ka := *src.Scenario.Deploy.KeepAlive
+			d.KeepAlive = &ka
+		}
+		cp.Scenario.Deploy = &d
+	}
 	if src.Scenario.Fault != nil {
 		f := *src.Scenario.Fault
 		if f.Match != nil {

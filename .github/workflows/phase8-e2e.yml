@@ -1,0 +1,124 @@
+name: Phase 8 Deploy & Shutdown E2E
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "go.mod"
+      - "go.sum"
+      - "cmd/faultline/**"
+      - "cmd/netrelay/**"
+      - "internal/config/**"
+      - "internal/domain/**"
+      - "internal/driver/**"
+      - "internal/faults/**"
+      - "internal/invariants/**"
+      - "internal/replay/**"
+      - "internal/reports/**"
+      - "internal/runner/**"
+      - "internal/sandbox/**"
+      - "internal/telemetry/**"
+      - "configs/schemas/**"
+      - "configs/examples/deploy-*.yaml"
+      - "demo/**"
+      - ".github/workflows/phase8-e2e.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "go.mod"
+      - "go.sum"
+      - "cmd/faultline/**"
+      - "cmd/netrelay/**"
+      - "internal/config/**"
+      - "internal/domain/**"
+      - "internal/driver/**"
+      - "internal/faults/**"
+      - "internal/invariants/**"
+      - "internal/replay/**"
+      - "internal/reports/**"
+      - "internal/runner/**"
+      - "internal/sandbox/**"
+      - "internal/telemetry/**"
+      - "configs/schemas/**"
+      - "configs/examples/deploy-*.yaml"
+      - "demo/**"
+      - ".github/workflows/phase8-e2e.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phase8-e2e-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deploy-shutdown-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build CLI and sandbox images
+        run: |
+          go build -o bin/faultline ./cmd/faultline
+          docker build -t faultline/payment-provider:local ./demo/payment-provider
+          docker build -t faultline/checkout:correct ./demo/checkout
+          printf 'FROM faultline/checkout:correct\nENV CHECKOUT_VARIANT=buggy-shutdown\n' | docker build -t faultline/checkout:buggy-shutdown -
+          docker build -f cmd/netrelay/Dockerfile -t faultline/netrelay:local .
+
+      - name: Run SIGTERM graceful shutdown (expect exit 0, zero interrupted in-flight)
+        run: |
+          ./bin/faultline run --demo-mode --out artifacts/deploy-graceful configs/examples/deploy-sigterm-graceful.yaml
+          jq -e '.verdict == "PASS" and .deploy.signal == "SIGTERM" and .deploy.app_state_observed == true and .deploy.app_exit_code == 0 and .deploy.app_oom_killed == false and .deploy.drain_timeout_exceeded == false and .deploy.in_flight_at_shutdown >= 1 and .deploy.in_flight_interrupted == 0 and .deploy.readiness_gap_ms > 0 and .deploy.recovery_time_ms > 0 and .deploy.data_violations == 0 and ((.deploy.outcome_counts | add) == .deploy.requests_attempted)' artifacts/deploy-graceful/report.json
+          jq -e '(.invariants | length == 4) and ([.invariants[] | select(.verdict != "PASS")] | length == 0)' artifacts/deploy-graceful/report.json
+
+      - name: Run SIGTERM buggy-shutdown (expect exit 1, app_exit_code 1, orphan charge violation)
+        run: |
+          set +e
+          ./bin/faultline run --demo-mode --out artifacts/deploy-buggy configs/examples/deploy-sigterm-buggy.yaml
+          CODE=$?
+          set -e
+          echo "deploy-buggy exit: $CODE"
+          test "$CODE" -eq 1
+          jq -e '.verdict == "FAIL" and .deploy.signal == "SIGTERM" and .deploy.app_state_observed == true and .deploy.app_exit_code == 1 and .deploy.app_oom_killed == false and .deploy.in_flight_at_shutdown >= 1 and .deploy.in_flight_interrupted >= 1 and .deploy.readiness_gap_ms > 0 and .deploy.data_violations >= 1 and ((.deploy.outcome_counts | add) == .deploy.requests_attempted)' artifacts/deploy-buggy/report.json
+          jq -e '.invariants[] | select(.name == "payment_order_reconciled" and .verdict == "FAIL")' artifacts/deploy-buggy/report.json
+
+      - name: Run SIGKILL forced termination on correct app (expect exit 1, app_exit_code 137)
+        run: |
+          set +e
+          ./bin/faultline run --demo-mode --out artifacts/deploy-sigkill configs/examples/deploy-sigkill.yaml
+          CODE=$?
+          set -e
+          echo "deploy-sigkill exit: $CODE"
+          test "$CODE" -eq 1
+          jq -e '.verdict == "FAIL" and .deploy.signal == "SIGKILL" and .deploy.app_state_observed == true and .deploy.app_exit_code == 137 and .deploy.app_oom_killed == false and .deploy.in_flight_at_shutdown >= 1 and .deploy.in_flight_interrupted >= 1 and .deploy.readiness_gap_ms > 0 and .deploy.data_violations >= 1 and ((.deploy.outcome_counts | add) == .deploy.requests_attempted)' artifacts/deploy-sigkill/report.json
+          jq -e '.invariants[] | select(.name == "payment_order_reconciled" and .verdict == "FAIL")' artifacts/deploy-sigkill/report.json
+
+      - name: Verify zero leaked Faultline-managed Docker resources
+        if: always()
+        run: |
+          LEAKED_C="$(docker ps -aq --filter label=faultline.managed=true)"
+          LEAKED_N="$(docker network ls -q --filter label=faultline.managed=true)"
+          echo "leaked containers: ${LEAKED_C:-none}"
+          echo "leaked networks: ${LEAKED_N:-none}"
+          ./bin/faultline cleanup || true
+          test -z "$LEAKED_C"
+          test -z "$LEAKED_N"
+
+      - name: Upload Phase 8 artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: phase8-deploy-shutdown
+          path: artifacts/
+          retention-days: 14

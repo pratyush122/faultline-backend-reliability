@@ -15,6 +15,9 @@ func TestExampleConfigsValid(t *testing.T) {
 		filepath.Join("..", "..", "configs", "examples", "concurrent-last-item.yaml"),
 		filepath.Join("..", "..", "configs", "examples", "commit-ack-dropped.yaml"),
 		filepath.Join("..", "..", "configs", "examples", "before-commit-dropped.yaml"),
+		filepath.Join("..", "..", "configs", "examples", "deploy-sigterm-graceful.yaml"),
+		filepath.Join("..", "..", "configs", "examples", "deploy-sigterm-buggy.yaml"),
+		filepath.Join("..", "..", "configs", "examples", "deploy-sigkill.yaml"),
 	}
 	for _, p := range examples {
 		cfg, err := LoadFile(p)
@@ -114,6 +117,150 @@ sandbox:
     settle_timeout: 5s
     invariants: [one_order_per_checkout]`),
 			wantErr: "unsafe path sequence",
+		},
+		{
+			name: "reject deploy block on smoke scenario",
+			yaml: base(`scenario:
+  name: smoke-test
+  type: smoke
+  request:
+    method: POST
+    path: /checkout
+  deploy:
+    duration: 5s
+  verification:
+    settle_timeout: 5s
+    invariants: [one_order_per_checkout]`),
+			wantErr: "only valid when scenario.type is \"deploy\"",
+		},
+		{
+			name: "reject deploy without fault",
+			yaml: base(`scenario:
+  name: dep-test
+  type: deploy
+  request:
+    method: POST
+    path: /checkout
+  verification:
+    settle_timeout: 5s
+    invariants: [one_order_per_checkout]`),
+			wantErr: "scenario.fault is required for deploy",
+		},
+		{
+			name: "reject deploy trigger_after >= duration",
+			yaml: base(`scenario:
+  name: dep-test
+  type: deploy
+  request:
+    method: POST
+    path: /checkout
+  deploy:
+    duration: 5s
+    trigger_after: 5s
+  fault:
+    component: app_container
+    event: during_shutdown
+    action: send_sigterm
+    occurrence: 1
+  verification:
+    settle_timeout: 5s
+    invariants: [one_order_per_checkout]`),
+			wantErr: "must be less than",
+		},
+		{
+			name: "reject deploy non-lifecycle fault action",
+			yaml: base(`scenario:
+  name: dep-test
+  type: deploy
+  request:
+    method: POST
+    path: /checkout
+  fault:
+    component: app_container
+    event: during_shutdown
+    action: drop_response
+    occurrence: 1
+  verification:
+    settle_timeout: 5s
+    invariants: [one_order_per_checkout]`),
+			wantErr: "lifecycle fault action",
+		},
+		{
+			name: "reject app_container outside deploy",
+			yaml: base(`scenario:
+  name: crash-bad
+  type: crash
+  request:
+    method: POST
+    path: /checkout
+  fault:
+    component: app_container
+    event: response_received
+    action: kill_application
+    occurrence: 1
+  verification:
+    settle_timeout: 5s
+    invariants: [one_order_per_checkout]`),
+			wantErr: "only valid for deploy",
+		},
+		{
+			name: "reject during_shutdown outside deploy",
+			yaml: base(`scenario:
+  name: crash-bad-ev
+  type: crash
+  request:
+    method: POST
+    path: /checkout
+  fault:
+    component: payment_proxy
+    event: during_shutdown
+    action: drop_response
+    occurrence: 1
+  verification:
+    settle_timeout: 5s
+    invariants: [one_order_per_checkout]`),
+			wantErr: "only valid for deploy",
+		},
+		{
+			name: "reject deploy default trigger_after >= duration",
+			yaml: base(`scenario:
+  name: dep-short
+  type: deploy
+  request:
+    method: POST
+    path: /checkout
+  deploy:
+    duration: 1s
+  fault:
+    component: app_container
+    event: during_shutdown
+    action: send_sigterm
+    occurrence: 1
+  verification:
+    settle_timeout: 5s
+    invariants: [one_order_per_checkout]`),
+			wantErr: "must be less than",
+		},
+		{
+			name: "reject deploy drain_timeout below 1s",
+			yaml: base(`scenario:
+  name: dep-drain
+  type: deploy
+  request:
+    method: POST
+    path: /checkout
+  deploy:
+    duration: 5s
+    drain_timeout: 500ms
+  fault:
+    component: app_container
+    event: during_shutdown
+    action: send_sigterm
+    occurrence: 1
+  verification:
+    settle_timeout: 5s
+    invariants: [one_order_per_checkout]`),
+			wantErr: "at least 1s",
 		},
 		{
 			name: "reject forbidden env var",

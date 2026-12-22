@@ -190,6 +190,36 @@
             }
           }
         },
+        "deploy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "duration": {
+              "type": "string",
+              "pattern": "^[0-9]+(ms|s|m)$"
+            },
+            "request_interval": {
+              "type": "string",
+              "pattern": "^[0-9]+(ms|s)$"
+            },
+            "workers": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 32
+            },
+            "trigger_after": {
+              "type": "string",
+              "pattern": "^[0-9]+(ms|s)$"
+            },
+            "drain_timeout": {
+              "type": "string",
+              "pattern": "^[0-9]+(ms|s)$"
+            },
+            "keep_alive": {
+              "type": "boolean"
+            }
+          }
+        },
         "fault": {
           "type": "object",
           "additionalProperties": false,

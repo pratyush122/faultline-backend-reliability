@@ -54,15 +54,46 @@ type Event struct {
 
 // RequestRecord stores sanitized HTTP request execution telemetry.
 type RequestRecord struct {
-	Index          int               `json:"index"`
-	CorrelationID  string            `json:"correlation_id"`
-	Method         string            `json:"method"`
-	Path           string            `json:"path"`
-	IdempotencyKey string            `json:"idempotency_key,omitempty"`
-	Headers        map[string]string `json:"headers,omitempty"`
-	StatusCode     int               `json:"status_code,omitempty"`
-	DurationMS     int64             `json:"duration_ms"`
-	Error          string            `json:"error,omitempty"`
+	Index              int               `json:"index"`
+	CorrelationID      string            `json:"correlation_id"`
+	Method             string            `json:"method"`
+	Path               string            `json:"path"`
+	IdempotencyKey     string            `json:"idempotency_key,omitempty"`
+	Headers            map[string]string `json:"headers,omitempty"`
+	StatusCode         int               `json:"status_code,omitempty"`
+	DurationMS         int64             `json:"duration_ms"`
+	Error              string            `json:"error,omitempty"`
+	Outcome            string            `json:"outcome,omitempty"`
+	InFlightAtShutdown bool              `json:"in_flight_at_shutdown,omitempty"`
+}
+
+// DeploySummary captures transport availability, drain behavior, and container exit evidence
+// separately from persistent-data invariant violations.
+type DeploySummary struct {
+	Signal               string         `json:"signal"`
+	AppStateObserved     bool           `json:"app_state_observed"`
+	AppExitCode          int            `json:"app_exit_code"`
+	AppOOMKilled         bool           `json:"app_oom_killed"`
+	DrainDurationMS      int64          `json:"drain_duration_ms"`
+	DrainTimeoutExceeded bool           `json:"drain_timeout_exceeded"`
+	ReadinessGapMS       int64          `json:"readiness_gap_ms"`
+	ReadinessUnrestored  bool           `json:"readiness_unrestored,omitempty"`
+	RecoveryTimeMS       int64          `json:"recovery_time_ms"`
+	RequestsAttempted    int            `json:"requests_attempted"`
+	RequestsCompleted    int            `json:"requests_completed"`
+	RequestsFailed       int            `json:"requests_failed"`
+	RequestsTimedOut     int            `json:"requests_timed_out"`
+	RequestsRetried      int            `json:"requests_retried"`
+	RequestsRecovered    int            `json:"requests_recovered"`
+	InFlightAtShutdown   int            `json:"in_flight_at_shutdown"`
+	InFlightInterrupted  int            `json:"in_flight_interrupted"`
+	InFlightCompleted    int            `json:"in_flight_completed"`
+	DataViolations       int            `json:"data_violations"`
+	AvailabilityPct      float64        `json:"availability_pct"`
+	LatencyP50MS         int64          `json:"latency_p50_ms"`
+	LatencyP95MS         int64          `json:"latency_p95_ms"`
+	LatencyP99MS         int64          `json:"latency_p99_ms"`
+	OutcomeCounts        map[string]int `json:"outcome_counts"`
 }
 
 // ContainerState captures final container status to distinguish OOM kills from injected faults.
@@ -93,6 +124,7 @@ type RunReport struct {
 	Requests         []RequestRecord   `json:"requests"`
 	Invariants       []InvariantResult `json:"invariants"`
 	Containers       []ContainerState  `json:"containers,omitempty"`
+	Deploy           *DeploySummary    `json:"deploy,omitempty"`
 	Events           []Event           `json:"events"`
 	Artifacts        []string          `json:"artifacts,omitempty"`
 }

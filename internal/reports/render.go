@@ -53,6 +53,26 @@ const htmlReportTemplate = `<!doctype html>
       </tbody>
     </table>
   </div>
+  {{if .Deploy}}
+  <div class="card">
+    <h2>Deploy Summary</h2>
+    <p>
+      Signal: <code>{{.Deploy.Signal}}</code> ·
+      App Exit: <code>{{.Deploy.AppExitCode}}</code> ·
+      OOM Killed: <code>{{.Deploy.AppOOMKilled}}</code> ·
+      Drain: <code>{{.Deploy.DrainDurationMS}} ms</code>{{if .Deploy.DrainTimeoutExceeded}} <span class="badge FAIL">DRAIN TIMEOUT</span>{{end}} ·
+      Readiness Gap: <code>{{.Deploy.ReadinessGapMS}} ms</code> ·
+      Recovery: <code>{{.Deploy.RecoveryTimeMS}} ms</code>
+    </p>
+    <p>
+      Requests: <code>{{.Deploy.RequestsCompleted}}/{{.Deploy.RequestsAttempted}}</code> completed (<code>{{.Deploy.AvailabilityPct}}%</code>) ·
+      In-flight interrupted: <code>{{.Deploy.InFlightInterrupted}}/{{.Deploy.InFlightAtShutdown}}</code> ·
+      Recovered: <code>{{.Deploy.RequestsRecovered}}</code> ·
+      Data violations: <code>{{.Deploy.DataViolations}}</code> ·
+      Latency p50/p95/p99: <code>{{.Deploy.LatencyP50MS}}/{{.Deploy.LatencyP95MS}}/{{.Deploy.LatencyP99MS}} ms</code>
+    </p>
+  </div>
+  {{end}}
   <div class="card">
     <h2>Requests</h2>
     <table>
@@ -129,6 +149,14 @@ func FormatTerminal(w io.Writer, r *domain.RunReport) {
 
 	if r.InfraError != "" {
 		fmt.Fprintf(w, "[ERROR] infrastructure: %s\n", r.InfraError)
+	}
+	if d := r.Deploy; d != nil {
+		fmt.Fprintf(w, "Deploy: signal=%s exit=%d oom_killed=%t drain=%dms drain_timeout=%t readiness_gap=%dms recovery=%dms\n",
+			d.Signal, d.AppExitCode, d.AppOOMKilled, d.DrainDurationMS, d.DrainTimeoutExceeded, d.ReadinessGapMS, d.RecoveryTimeMS)
+		fmt.Fprintf(w, "Traffic: attempted=%d completed=%d failed=%d timed_out=%d recovered=%d in_flight=%d (interrupted=%d completed=%d) availability=%.2f%% p50/p95/p99=%d/%d/%dms data_violations=%d\n\n",
+			d.RequestsAttempted, d.RequestsCompleted, d.RequestsFailed, d.RequestsTimedOut, d.RequestsRecovered,
+			d.InFlightAtShutdown, d.InFlightInterrupted, d.InFlightCompleted, d.AvailabilityPct,
+			d.LatencyP50MS, d.LatencyP95MS, d.LatencyP99MS, d.DataViolations)
 	}
 	for _, inv := range r.Invariants {
 		fmt.Fprintf(w, "[%-12s] %s", inv.Verdict, inv.Name)

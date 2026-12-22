@@ -8,6 +8,7 @@
 [![Phase 5 Duplicate Engine E2E](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase5-e2e.yml/badge.svg)](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase5-e2e.yml)
 [![Phase 6 PostgreSQL Proxy E2E](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase6-e2e.yml/badge.svg)](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase6-e2e.yml)
 [![Phase 7 Replay & Minimize E2E](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase7-e2e.yml/badge.svg)](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase7-e2e.yml)
+[![Phase 8 Deploy & Shutdown E2E](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase8-e2e.yml/badge.svg)](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase8-e2e.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 **Crash-test your backend before production does.**
@@ -20,7 +21,7 @@ Faultline is a language-independent, data-aware backend reliability testing plat
 
 ## Status
 
-**Current phase:** Phase 7 complete (digest-pinned `faultline replay` with `m/k` flakiness rate + causal-preserving `ddmin` `faultline minimize`). Ready for Phase 8 (deploy & graceful-shutdown testing).
+**Current phase:** Phase 8 complete (deploy & graceful-shutdown testing: `SIGTERM` vs `SIGKILL`, readiness gaps, `OOMKilled`, request outcome classification). Ready for Phase 9 (control-plane REST API & PostgreSQL `SKIP LOCKED` job queue).
 
 See [Roadmap](#roadmap) for remaining phases.
 
@@ -121,7 +122,7 @@ Faultline is built to run and showcase completely free with zero credit card req
 | 5 | Duplicate-request engine (barrier concurrency) + static trace snapshot export | **Done (E2E green)** |
 | 6 | PostgreSQL 18 / Protocol 3.2 proxy & commit-ack suppression (`C05`/`C06`) | **Done (E2E green)** |
 | 7 | Digest-pinned replay & causal-preserving delta debugging (`ddmin`) | **Done (E2E green)** |
-| 8 | Deploy & graceful-shutdown testing (`SIGTERM` vs `SIGKILL`) | Planned |
+| 8 | Deploy & graceful-shutdown testing (`SIGTERM` vs `SIGKILL`) | **Done (E2E pending)** |
 | 9 | Control-plane REST API & PostgreSQL `SKIP LOCKED` job queue | Planned |
 | 10 | React dashboard (`live` API + `static-demo` GitHub Pages mode) | Planned |
 | 11 | GitHub PR integration & `.devcontainer` | Planned |

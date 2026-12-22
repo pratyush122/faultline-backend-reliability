@@ -57,3 +57,57 @@ func TestFormatTerminalAndWriteArtifacts(t *testing.T) {
 		t.Fatal("expected escaped script tag in HTML report")
 	}
 }
+
+func TestRenderDeploySummaryTerminalAndHTML(t *testing.T) {
+	rep := &domain.RunReport{
+		SchemaVersion:    "1",
+		FaultlineVersion: "0.8.0-phase8",
+		RunID:            "run-deploy",
+		Project:          "checkout-demo",
+		Scenario:         "deploy-sigterm",
+		ScenarioType:     "deploy",
+		AppImage:         "faultline/checkout:correct",
+		Verdict:          domain.VerdictPass,
+		ExitCode:         domain.ExitPass,
+		Deploy: &domain.DeploySummary{
+			Signal:               "SIGTERM",
+			AppExitCode:          137,
+			AppOOMKilled:         false,
+			DrainDurationMS:      10010,
+			DrainTimeoutExceeded: true,
+			ReadinessGapMS:       1250,
+			RecoveryTimeMS:       11400,
+			RequestsAttempted:    10,
+			RequestsCompleted:    8,
+			RequestsFailed:       2,
+			InFlightAtShutdown:   2,
+			InFlightInterrupted:  1,
+			InFlightCompleted:    1,
+			RequestsRecovered:    3,
+			AvailabilityPct:      80,
+			LatencyP50MS:         120,
+			LatencyP95MS:         850,
+			LatencyP99MS:         900,
+			DataViolations:       0,
+			OutcomeCounts:        map[string]int{"completed": 8, "in_flight_interruption": 1, "readiness_gap": 1},
+		},
+	}
+
+	var term bytes.Buffer
+	FormatTerminal(&term, rep)
+	if !strings.Contains(term.String(), "signal=SIGTERM") || !strings.Contains(term.String(), "drain_timeout=true") || !strings.Contains(term.String(), "data_violations=0") {
+		t.Fatalf("unexpected deploy terminal summary:\n%s", term.String())
+	}
+
+	outDir := filepath.Join(t.TempDir(), "deploy")
+	if _, err := WriteArtifacts(outDir, rep); err != nil {
+		t.Fatal(err)
+	}
+	htmlBytes, err := os.ReadFile(filepath.Join(outDir, "report.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(htmlBytes), "Deploy Summary") || !strings.Contains(string(htmlBytes), "DRAIN TIMEOUT") {
+		t.Fatalf("expected Deploy Summary and DRAIN TIMEOUT badge in report.html")
+	}
+}

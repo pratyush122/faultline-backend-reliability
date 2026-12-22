@@ -165,11 +165,22 @@ func ValidateExecutionSupport(cfg *config.Config) error {
 		if cfg.Scenario.Recovery != nil && cfg.Scenario.Recovery.RetrySameRequest {
 			return fmt.Errorf("scenario.type %q does not support recovery.retry_same_request", cfg.Scenario.Type)
 		}
+	case "deploy":
+		if err := config.ValidateDeployConfig(cfg); err != nil {
+			return err
+		}
+		if cfg.Scenario.Recovery != nil && cfg.Scenario.Recovery.RetrySameRequest {
+			return errors.New("scenario.type \"deploy\" does not support recovery.retry_same_request")
+		}
 	default:
 		return fmt.Errorf("scenario.type %q is not yet supported by this runner build", cfg.Scenario.Type)
 	}
 	if f := cfg.Scenario.Fault; f != nil {
 		switch f.Component {
+		case "app_container":
+			if cfg.Scenario.Type != "deploy" {
+				return errors.New("fault.component \"app_container\" is only supported for scenario.type \"deploy\"")
+			}
 		case "payment_proxy":
 			rule := buildPaymentRule(cfg)
 			if err := rule.Validate(); err != nil {
@@ -306,6 +317,85 @@ func buildDuplicateItemsFromReplay(cfg *config.Config, appBaseURL, runID string,
 	return items, len(distinctKeys), workers, nil
 }
 
+func buildDeployOptions(cfg *config.Config, appBaseURL, runID string, onEvent driver.EventCallback) (driver.DeployOptions, error) {
+	if err := config.ValidateSafePath("scenario.request.path", cfg.Scenario.Request.Path); err != nil {
+		return driver.DeployOptions{}, err
+	}
+	var bodyBytes []byte
+	if cfg.Scenario.Request.Body != nil {
+		b, err := json.Marshal(cfg.Scenario.Request.Body)
+		if err != nil {
+			return driver.DeployOptions{}, fmt.Errorf("marshal request body: %w", err)
+		}
+		bodyBytes = b
+	}
+	opts := driver.DeployOptions{
+		Action:               cfg.Scenario.Fault.Action,
+		Duration:             6 * time.Second,
+		RequestInterval:      300 * time.Millisecond,
+		Workers:              2,
+		TriggerAfter:         1200 * time.Millisecond,
+		DrainTimeout:         10 * time.Second,
+		KeepAlive:            true,
+		RestartAfterShutdown: cfg.Scenario.Recovery == nil || cfg.Scenario.Recovery.RestartApplication,
+		OnEvent:              onEvent,
+	}
+	if d := cfg.Scenario.Deploy; d != nil {
+		if d.Duration != "" {
+			dur, err := time.ParseDuration(d.Duration)
+			if err != nil {
+				return driver.DeployOptions{}, fmt.Errorf("parse scenario.deploy.duration: %w", err)
+			}
+			opts.Duration = dur
+		}
+		if d.RequestInterval != "" {
+			iv, err := time.ParseDuration(d.RequestInterval)
+			if err != nil {
+				return driver.DeployOptions{}, fmt.Errorf("parse scenario.deploy.request_interval: %w", err)
+			}
+			opts.RequestInterval = iv
+		}
+		if d.Workers > 0 {
+			opts.Workers = d.Workers
+		}
+		if d.TriggerAfter != "" {
+			ta, err := time.ParseDuration(d.TriggerAfter)
+			if err != nil {
+				return driver.DeployOptions{}, fmt.Errorf("parse scenario.deploy.trigger_after: %w", err)
+			}
+			opts.TriggerAfter = ta
+		}
+		if d.DrainTimeout != "" {
+			dt, err := time.ParseDuration(d.DrainTimeout)
+			if err != nil {
+				return driver.DeployOptions{}, fmt.Errorf("parse scenario.deploy.drain_timeout: %w", err)
+			}
+			opts.DrainTimeout = dt
+		}
+		if d.KeepAlive != nil {
+			opts.KeepAlive = *d.KeepAlive
+		}
+	}
+	reqURL := appBaseURL + cfg.Scenario.Request.Path
+	opts.BuildRequest = func(idx int) driver.RequestItem {
+		headers := RenderHeaders(cfg.Scenario.Request.Headers, runID, idx)
+		corrID := driver.HeaderValue(headers, "Idempotency-Key")
+		if corrID == "" {
+			corrID = fmt.Sprintf("%s-req-%d", runID, idx)
+		}
+		return driver.RequestItem{
+			Index:         idx,
+			CorrelationID: corrID,
+			Method:        cfg.Scenario.Request.Method,
+			URL:           reqURL,
+			Path:          cfg.Scenario.Request.Path,
+			Headers:       headers,
+			Body:          bodyBytes,
+		}
+	}
+	return opts, nil
+}
+
 func buildDuplicateItems(cfg *config.Config, appBaseURL, runID string) ([]driver.RequestItem, int, error) {
 	var bodyBytes []byte
 	if cfg.Scenario.Request.Body != nil {
@@ -345,6 +435,12 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 	}
 	if cfg.Scenario.Type == "duplicate" && opts.RepeatCount > 1 {
 		return nil, errors.New("--repeat > 1 is not supported for duplicate scenarios; configure scenario.concurrency.requests")
+	}
+	if cfg.Scenario.Type == "deploy" && opts.RepeatCount > 1 {
+		return nil, errors.New("--repeat > 1 is not supported for deploy scenarios; configure scenario.deploy.duration")
+	}
+	if cfg.Scenario.Type == "deploy" && opts.RequestsOverride != nil {
+		return nil, errors.New("static request replay override is not yet supported for deploy scenarios")
 	}
 	if opts.RepeatCount > 1 && cfg.Scenario.Recovery != nil && cfg.Scenario.Recovery.RetrySameRequest {
 		return nil, errors.New("--repeat > 1 cannot be combined with recovery.retry_same_request")
@@ -579,6 +675,26 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 		}, items)
 		report.Requests = dRes.Records
 		succeededCount = dRes.SucceededHTTPCount
+	} else if cfg.Scenario.Type == "deploy" {
+		dOpts, err := buildDeployOptions(cfg, mgr.AppBaseURL, runID, func(comp, evType, corrID string, payload any) {
+			rec.Record(comp, evType, corrID, payload)
+		})
+		if err != nil {
+			_ = stopCrashWatcher()
+			collectAndCleanup()
+			return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, err)
+		}
+		dRes, dErr := driver.RunDeploy(runCtx, dOpts, mgr)
+		report.Requests = dRes.Records
+		summary := dRes.Summary
+		report.Deploy = &summary
+		succeededCount = dRes.SucceededHTTPCount
+		expectedCheckouts = dRes.SucceededHTTPCount
+		if dErr != nil {
+			_ = stopCrashWatcher()
+			collectAndCleanup()
+			return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, dErr)
+		}
 	} else {
 		httpClient := &http.Client{
 			Timeout:       15 * time.Second,
@@ -744,6 +860,15 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 	results := invariants.EvaluateWithSettle(runCtx, invariants.DefaultRegistry(), cfg.Scenario.Verification.Invariants, ev, settleTimeout)
 	report.Invariants = results
 	report.Verdict, report.ExitCode = domain.OverallVerdict(results)
+	if report.Deploy != nil {
+		violations := 0
+		for _, r := range results {
+			if r.Verdict == domain.VerdictFail {
+				violations++
+			}
+		}
+		report.Deploy.DataViolations = violations
+	}
 	rec.Record("checker", "verification_finished", "", map[string]any{"verdict": report.Verdict})
 
 	collectAndCleanup()

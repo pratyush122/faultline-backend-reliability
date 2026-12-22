@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -124,6 +125,7 @@ type Manager struct {
 	appPort       int
 	readinessPath string
 	startupLimit  time.Duration
+	readyClient   *http.Client
 }
 
 // StartOptions configures optional proxy containers attached to the sandbox.
@@ -153,6 +155,10 @@ func NewManager(cli *client.Client, runID string) *Manager {
 		runID:           runID,
 		internalNetName: "faultline-run-" + runID,
 		mgmtNetName:     "faultline-mgmt-" + runID,
+		readyClient: &http.Client{
+			Timeout:       1 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
 	}
 }
 
@@ -713,8 +719,19 @@ func (m *Manager) StartApp(ctx context.Context) error {
 
 // StopApp gracefully stops the target application container (SIGTERM + timeout).
 func (m *Manager) StopApp(ctx context.Context) error {
-	timeout := 10
-	return m.cli.ContainerStop(ctx, m.appContainerID, container.StopOptions{Timeout: &timeout})
+	return m.StopAppWithTimeout(ctx, 10*time.Second)
+}
+
+// StopAppWithTimeout gracefully stops the target application container with a bounded SIGTERM drain deadline.
+func (m *Manager) StopAppWithTimeout(ctx context.Context, timeout time.Duration) error {
+	secs := int(math.Ceil(timeout.Seconds()))
+	if timeout > 0 && secs < 1 {
+		secs = 1
+	}
+	if secs < 0 {
+		secs = 0
+	}
+	return m.cli.ContainerStop(ctx, m.appContainerID, container.StopOptions{Timeout: &secs})
 }
 
 // KillApp forcefully terminates the target application container (SIGKILL).
@@ -731,6 +748,53 @@ func (m *Manager) RestartApp(ctx context.Context) error {
 // WaitReady waits until the target app readiness endpoint returns HTTP 200 via the isolated relay.
 func (m *Manager) WaitReady(ctx context.Context) error {
 	return waitHTTPReady(ctx, m.AppBaseURL+m.readinessPath, "", m.startupLimit)
+}
+
+// CheckReady executes a single bounded readiness probe without following redirects.
+func (m *Manager) CheckReady(ctx context.Context) bool {
+	if m.AppBaseURL == "" {
+		return false
+	}
+	hc := m.readyClient
+	if hc == nil {
+		hc = &http.Client{
+			Timeout:       1 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.AppBaseURL+m.readinessPath, nil)
+	if err != nil {
+		return false
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return false
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
+}
+
+// InspectAppState captures the target app container state (including ExitCode and OOMKilled)
+// right after termination, before a restart resets Docker state fields.
+func (m *Manager) InspectAppState(ctx context.Context) (domain.ContainerState, bool) {
+	if m.appContainerID == "" {
+		return domain.ContainerState{}, false
+	}
+	info, err := m.cli.ContainerInspect(ctx, m.appContainerID)
+	if err != nil {
+		return domain.ContainerState{}, false
+	}
+	cs := domain.ContainerState{
+		Name: strings.TrimPrefix(info.Name, "/"),
+		Role: "app",
+	}
+	if info.State != nil {
+		cs.Status = info.State.Status
+		cs.ExitCode = info.State.ExitCode
+		cs.OOMKilled = info.State.OOMKilled
+	}
+	return cs, true
 }
 
 // InspectContainers returns runtime states (including OOMKilled) for all managed run containers.
