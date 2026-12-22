@@ -189,8 +189,17 @@ Verified via `git config --local --list`.
 - Initial Phase 4 run (`1694215`): `CI` (`50938633988`, 18s), `Phase 2 E2E` (`50938633893`), `Phase 3 E2E` (`50938633919`, 1m38s), `Phase 4 Crash Engine E2E` (`50938633931`, 1m21s) all passed.
 - Dispatched fresh independent Phase 4 Code Reviewer and fixed Critical/Important findings via TDD: mutex-protected `EventRecorder` (`-race` safe), unified `stopCrashWatcher()` drain on every exit path, `snake_case` YAML-tagged `ReplayEvent`/`ReplayRequest` with decoded `payload` maps, FIFO `trigger_id` queue on `httpproxy`, cancel re-check + bounded `releaseHeld`, derived `crashWaitTimeout` (`10s + startupTimeout + 10s`), `replay.yaml` listed inside `report.json` `artifacts`, `ctrlSrv.WriteTimeout=35s`, and stronger `phase4-e2e.yml` assertions.
 
+### Step 14 — Completed Phase 5 (Duplicate-Request Engine & Static Snapshot Export) + Review Fixes
+- Planned in `docs/superpowers/plans/2026-12-22-phase-5-duplicate-engine.md` and implemented in `51af980`: `internal/driver/concurrent.go`, `internal/reports/snapshot.go`, `faultline snapshot`, `configs/examples/{duplicate-checkout,concurrent-last-item}.yaml`, `runner.go` `duplicate` dispatch (`0.5.0-phase5`), `docs/phases/phase-5.md`, `.github/workflows/phase5-e2e.yml`.
+- Initial Phase 5 CI (`51af980`): `CI` (`50940324843`), `Phase 2 E2E` (`50940324802`), `Phase 3 E2E` (`50940324829`), `Phase 4 E2E` (`50940324733`), and `Phase 5 Duplicate Engine E2E` (`50940324814`) all passed.
+- Dispatched fresh independent Phase 5 Code Reviewer (`0` Critical, `3` Important, `8` Minor) and fixed all Important + targeted Minor findings via strict TDD (RED → GREEN):
+  - Replaced `barrierWG` + watcher goroutines with lock-free `arrived atomic.Int32` + `releaseOnce sync.Once` (no goroutine leak or post-return `OnEvent` race on multi-worker cancel), added `driver.HeaderValue` (deterministic case-insensitive lookup), `sort.SliceStable`, and sanitized paths.
+  - Extracted `telemetry.SanitizePath` (reused in `replay`, `driver`, `reports`), wrapped `invariants.errorResult` in `telemetry.SafeError`, extended `sanitizeRunReport` to redact `Invariants`, `Requests`, `Events` (`UseNumber()`), and strip host `Artifacts` paths to basenames across POSIX/Windows, added atomic temp-file rename (`0o600`), duplicate `run_id` / `schema_version` / aggregate-size caps, and `ErrSnapshotIO` → CLI exit `3`.
+  - Hardened `runner.ValidateExecutionSupport` to reject `duplicate` with `Concurrency == nil`, invalid bounds, lifecycle `payment_proxy` faults, and `recovery.retry_same_request`, rejected `--repeat > 1` on `duplicate`, and deferred `httpClient` allocation to sequential mode.
+  - Strengthened `.github/workflows/phase5-e2e.yml` (`configs/schemas/**` trigger, `.verdict == "FAIL"` + `barrier_released` checks on buggy runs, `snapshot.json` secret/host-path assertions, `if: always()` leak check) and updated `README.md` and `docs/phases/phase-5.md`.
+
 ---
 
-## 4. Next Steps (Starting Phase 5 When Approved)
+## 4. Next Steps (Starting Phase 6 When Approved)
 
-1. Implement **Phase 5 — Duplicate-Request Engine & Static Trace Snapshot Export** (`internal/driver/` barrier-synchronized concurrent requests, `scenario.type: duplicate`, `concurrency` config wiring, `buggy-race` / `buggy-inventory` / `buggy-key-conflict` / `correct` Docker E2E, and `snapshot.json` trace export for Phase 10's `$0` GitHub Pages demo).
+1. Implement **Phase 6 — PostgreSQL 18 / Protocol 3.2 Wire Proxy** (`cmd/pgproxy`, `internal/proxy/postgres`, framing guard + `pgproto3` + Protocol 3.2 256-bit `BackendKeyData` + `SSLRequest`/`GSSEncRequest`/`CancelRequest` + extended query/pipelining FIFO state + `C05`/`C06` commit-ack suppression + `psycopg` v3 & `asyncpg` protocol tests).

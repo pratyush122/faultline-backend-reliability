@@ -80,12 +80,82 @@ func TestValidateExecutionSupportRejectsUnsupported(t *testing.T) {
 }
 
 func TestValidateExecutionSupportAcceptsDuplicate(t *testing.T) {
-	dupCfg, err := config.LoadFile("../../configs/examples/duplicate-checkout.yaml")
+	for _, path := range []string{
+		"../../configs/examples/duplicate-checkout.yaml",
+		"../../configs/examples/concurrent-last-item.yaml",
+	} {
+		dupCfg, err := config.LoadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ValidateExecutionSupport(dupCfg); err != nil {
+			t.Fatalf("expected %s to be supported in Phase 5, got %v", path, err)
+		}
+	}
+}
+
+func TestValidateExecutionSupportRejectsInvalidDuplicateCombos(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  *config.Config
+	}{
+		{
+			name: "nil concurrency",
+			cfg:  &config.Config{Scenario: config.Scenario{Name: "d", Type: "duplicate"}},
+		},
+		{
+			name: "zero requests",
+			cfg:  &config.Config{Scenario: config.Scenario{Name: "d", Type: "duplicate", Concurrency: &config.Concurrency{Requests: 0, Workers: 1}}},
+		},
+		{
+			name: "workers exceed requests",
+			cfg:  &config.Config{Scenario: config.Scenario{Name: "d", Type: "duplicate", Concurrency: &config.Concurrency{Requests: 2, Workers: 5}}},
+		},
+		{
+			name: "duplicate with lifecycle fault",
+			cfg: &config.Config{Scenario: config.Scenario{
+				Name:        "d",
+				Type:        "duplicate",
+				Concurrency: &config.Concurrency{Requests: 5, Workers: 5},
+				Fault:       &config.FaultSpec{Component: "payment_proxy", Event: "response_received", Action: "kill_application", Occurrence: 1},
+			}},
+		},
+		{
+			name: "duplicate with retry_same_request",
+			cfg: &config.Config{Scenario: config.Scenario{
+				Name:        "d",
+				Type:        "duplicate",
+				Concurrency: &config.Concurrency{Requests: 5, Workers: 5},
+				Recovery:    &config.Recovery{RetrySameRequest: true, MaxRetries: 1},
+			}},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ValidateExecutionSupport(tc.cfg); err == nil {
+				t.Fatalf("expected rejection for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestBuildDuplicateItemsCaseInsensitiveKey(t *testing.T) {
+	cfg := &config.Config{
+		Scenario: config.Scenario{
+			Concurrency: &config.Concurrency{Requests: 3, Workers: 3},
+			Request: config.RequestSpec{
+				Method:  "POST",
+				Path:    "/checkout",
+				Headers: map[string]string{"idempotency-key": "same-{{run_id}}"},
+			},
+		},
+	}
+	items, expected, err := buildDuplicateItems(cfg, "http://app", "run-9")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := ValidateExecutionSupport(dupCfg); err != nil {
-		t.Fatalf("expected duplicate-checkout.yaml to be supported in Phase 5, got %v", err)
+	if len(items) != 3 || expected != 1 {
+		t.Fatalf("expected 3 items and 1 distinct checkout key, got len=%d expected=%d", len(items), expected)
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pratyush122/faultline-backend-reliability/internal/domain"
+	"github.com/pratyush122/faultline-backend-reliability/internal/telemetry"
 )
 
 // OrderRow is the minimal order projection needed for reconciliation checks.
@@ -454,7 +455,7 @@ func errorResult(name string, start time.Time, err error) domain.InvariantResult
 	return domain.InvariantResult{
 		Name:       name,
 		Verdict:    domain.VerdictError,
-		Message:    err.Error(),
+		Message:    telemetry.SafeError(err),
 		DurationMS: time.Since(start).Milliseconds(),
 	}
 }

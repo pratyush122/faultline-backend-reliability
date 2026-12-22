@@ -8,6 +8,7 @@ on:
       - "go.sum"
       - "cmd/**"
       - "internal/**"
+      - "configs/schemas/**"
       - "configs/examples/duplicate-checkout.yaml"
       - "configs/examples/concurrent-last-item.yaml"
       - "demo/**"
@@ -19,6 +20,7 @@ on:
       - "go.sum"
       - "cmd/**"
       - "internal/**"
+      - "configs/schemas/**"
       - "configs/examples/duplicate-checkout.yaml"
       - "configs/examples/concurrent-last-item.yaml"
       - "demo/**"
@@ -71,6 +73,8 @@ jobs:
           set -e
           echo "buggy-race exit code: $CODE"
           test "$CODE" -eq 1
+          jq -e '.verdict == "FAIL" and (.requests | length == 10)' artifacts/dup-buggy-race/report.json
+          jq -e 'any(.events[]; .type == "barrier_released" and .payload.participants == 10)' artifacts/dup-buggy-race/report.json
           jq -e '.invariants[] | select(.name == "one_order_per_checkout") | .verdict == "FAIL"' artifacts/dup-buggy-race/report.json
           jq -e '.invariants[] | select(.name == "one_charge_per_checkout") | .verdict == "FAIL"' artifacts/dup-buggy-race/report.json
 
@@ -87,6 +91,8 @@ jobs:
           set -e
           echo "buggy-inventory exit code: $ICODE"
           test "$ICODE" -eq 1
+          jq -e '.verdict == "FAIL" and (.requests | length == 10)' artifacts/last-item-buggy/report.json
+          jq -e 'any(.events[]; .type == "barrier_released" and .payload.participants == 10)' artifacts/last-item-buggy/report.json
           jq -e '.invariants[] | select(.name == "inventory_consistent") | .verdict == "FAIL"' artifacts/last-item-buggy/report.json
 
       - name: Export static demo snapshot.json from real CI runs
@@ -96,9 +102,13 @@ jobs:
             artifacts/dup-buggy-race/report.json \
             artifacts/last-item-correct/report.json \
             artifacts/last-item-buggy/report.json
-          jq -e '.schema_version == "1" and (.runs | length == 4) and (.generated_at | length > 0)' artifacts/snapshot.json
+          jq -e '.schema_version == "1" and (.faultline_version | length > 0) and (.runs | length == 4) and (.generated_at | length > 0)' artifacts/snapshot.json
+          jq -e '([.runs[].verdict] | sort) == ["FAIL", "FAIL", "PASS", "PASS"]' artifacts/snapshot.json
+          jq -e 'all(.runs[].artifacts[]?; (contains("/") or contains("\\")) | not)' artifacts/snapshot.json
+          ! grep -Eqi 'local_dev_only|Bearer |password=[^["]|"authorization"[[:space:]]*:[[:space:]]*"[^["]' artifacts/snapshot.json
 
       - name: Verify zero leaked Faultline-managed Docker resources
+        if: always()
         run: |
           test -z "$(docker ps -aq --filter label=faultline.managed=true)"
           test -z "$(docker network ls -q --filter label=faultline.managed=true)"

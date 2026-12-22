@@ -141,7 +141,26 @@ func (e *EventRecorder) Events() []domain.Event {
 // requests a scenario type, fault component, or proxy rule not yet supported by this runner build.
 func ValidateExecutionSupport(cfg *config.Config) error {
 	switch cfg.Scenario.Type {
-	case "smoke", "crash", "duplicate":
+	case "smoke", "crash":
+	case "duplicate":
+		if cfg.Scenario.Concurrency == nil {
+			return errors.New("scenario.concurrency is required for duplicate scenarios")
+		}
+		if cfg.Scenario.Concurrency.Requests < 1 {
+			return errors.New("scenario.concurrency.requests must be at least 1")
+		}
+		if cfg.Scenario.Concurrency.Workers < 1 {
+			return errors.New("scenario.concurrency.workers must be at least 1")
+		}
+		if cfg.Scenario.Concurrency.Workers > cfg.Scenario.Concurrency.Requests {
+			return errors.New("scenario.concurrency.workers cannot exceed scenario.concurrency.requests")
+		}
+		if cfg.Scenario.Fault != nil && faults.IsLifecycleAction(cfg.Scenario.Fault.Action) {
+			return fmt.Errorf("scenario.type %q does not yet support lifecycle fault action %q", cfg.Scenario.Type, cfg.Scenario.Fault.Action)
+		}
+		if cfg.Scenario.Recovery != nil && cfg.Scenario.Recovery.RetrySameRequest {
+			return fmt.Errorf("scenario.type %q does not support recovery.retry_same_request", cfg.Scenario.Type)
+		}
 	default:
 		return fmt.Errorf("scenario.type %q is not yet supported by this runner build", cfg.Scenario.Type)
 	}
@@ -186,10 +205,45 @@ func buildPaymentRule(cfg *config.Config) httpproxy.FaultRule {
 	return rule
 }
 
+func buildDuplicateItems(cfg *config.Config, appBaseURL, runID string) ([]driver.RequestItem, int, error) {
+	var bodyBytes []byte
+	if cfg.Scenario.Request.Body != nil {
+		b, err := json.Marshal(cfg.Scenario.Request.Body)
+		if err != nil {
+			return nil, 0, fmt.Errorf("marshal request body: %w", err)
+		}
+		bodyBytes = b
+	}
+	items := make([]driver.RequestItem, cfg.Scenario.Concurrency.Requests)
+	distinctKeys := make(map[string]struct{})
+	for i := 0; i < cfg.Scenario.Concurrency.Requests; i++ {
+		idx := i + 1
+		headers := RenderHeaders(cfg.Scenario.Request.Headers, runID, idx)
+		corrID := driver.HeaderValue(headers, "Idempotency-Key")
+		if corrID == "" {
+			corrID = fmt.Sprintf("%s-req-%d", runID, idx)
+		}
+		distinctKeys[corrID] = struct{}{}
+		items[i] = driver.RequestItem{
+			Index:         idx,
+			CorrelationID: corrID,
+			Method:        cfg.Scenario.Request.Method,
+			URL:           appBaseURL + cfg.Scenario.Request.Path,
+			Path:          cfg.Scenario.Request.Path,
+			Headers:       headers,
+			Body:          bodyBytes,
+		}
+	}
+	return items, len(distinctKeys), nil
+}
+
 // Execute runs a configured scenario end-to-end inside an isolated Docker sandbox and returns the report.
 func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.RunReport, error) {
 	if err := ValidateExecutionSupport(cfg); err != nil {
 		return nil, err
+	}
+	if cfg.Scenario.Type == "duplicate" && opts.RepeatCount > 1 {
+		return nil, errors.New("--repeat > 1 is not supported for duplicate scenarios; configure scenario.concurrency.requests")
 	}
 
 	runID, err := sandbox.NewRunID()
@@ -346,41 +400,16 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 		return nil
 	}
 
-	httpClient := &http.Client{Timeout: 15 * time.Second}
 	var succeededCount int
 	expectedCheckouts := repeat
-	if cfg.Scenario.Type == "duplicate" && cfg.Scenario.Concurrency != nil {
-		var bodyBytes []byte
-		if cfg.Scenario.Request.Body != nil {
-			b, err := json.Marshal(cfg.Scenario.Request.Body)
-			if err != nil {
-				_ = stopCrashWatcher()
-				collectAndCleanup()
-				return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, fmt.Errorf("marshal request body: %w", err))
-			}
-			bodyBytes = b
+	if cfg.Scenario.Type == "duplicate" {
+		items, distinctCount, err := buildDuplicateItems(cfg, mgr.AppBaseURL, runID)
+		if err != nil {
+			_ = stopCrashWatcher()
+			collectAndCleanup()
+			return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, err)
 		}
-		items := make([]driver.RequestItem, cfg.Scenario.Concurrency.Requests)
-		distinctKeys := make(map[string]struct{})
-		for i := 0; i < cfg.Scenario.Concurrency.Requests; i++ {
-			idx := i + 1
-			headers := RenderHeaders(cfg.Scenario.Request.Headers, runID, idx)
-			corrID := headers["Idempotency-Key"]
-			if corrID == "" {
-				corrID = fmt.Sprintf("%s-req-%d", runID, idx)
-			}
-			distinctKeys[corrID] = struct{}{}
-			items[i] = driver.RequestItem{
-				Index:         idx,
-				CorrelationID: corrID,
-				Method:        cfg.Scenario.Request.Method,
-				URL:           mgr.AppBaseURL + cfg.Scenario.Request.Path,
-				Path:          cfg.Scenario.Request.Path,
-				Headers:       headers,
-				Body:          bodyBytes,
-			}
-		}
-		expectedCheckouts = len(distinctKeys)
+		expectedCheckouts = distinctCount
 		dRes := driver.RunConcurrent(runCtx, driver.Options{
 			Workers:    cfg.Scenario.Concurrency.Workers,
 			UseBarrier: cfg.Scenario.Concurrency.UseBarrier,
@@ -392,6 +421,7 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 		report.Requests = dRes.Records
 		succeededCount = dRes.SucceededHTTPCount
 	} else {
+		httpClient := &http.Client{Timeout: 15 * time.Second}
 		var stickyHeaders map[string]string
 		for i := 1; i <= totalRequests; i++ {
 			var headers map[string]string
@@ -403,7 +433,8 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 					stickyHeaders = headers
 				}
 			}
-			corrID := headers["Idempotency-Key"]
+			idemKey := driver.HeaderValue(headers, "Idempotency-Key")
+			corrID := idemKey
 			if corrID == "" {
 				corrID = fmt.Sprintf("%s-req-%d", runID, i)
 			}
@@ -433,7 +464,8 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 				req.Header.Set(k, v)
 			}
 
-			rec.Record("driver", "request_sent", corrID, map[string]any{"index": i, "method": req.Method, "path": cfg.Scenario.Request.Path})
+			safePath := telemetry.SanitizePath(cfg.Scenario.Request.Path)
+			rec.Record("driver", "request_sent", corrID, map[string]any{"index": i, "method": req.Method, "path": safePath})
 			reqStart := time.Now()
 			resp, reqErr := httpClient.Do(req)
 			durMS := time.Since(reqStart).Milliseconds()
@@ -442,8 +474,8 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 				Index:          i,
 				CorrelationID:  corrID,
 				Method:         req.Method,
-				Path:           cfg.Scenario.Request.Path,
-				IdempotencyKey: headers["Idempotency-Key"],
+				Path:           safePath,
+				IdempotencyKey: idemKey,
 				Headers:        telemetry.RedactHeaders(headers),
 				DurationMS:     durMS,
 			}

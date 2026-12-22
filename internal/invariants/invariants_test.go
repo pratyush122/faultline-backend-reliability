@@ -2,6 +2,7 @@ package invariants
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -107,5 +108,12 @@ func TestUnknownInvariantReturnsError(t *testing.T) {
 	res := EvaluateWithSettle(context.Background(), DefaultRegistry(), []string{"does_not_exist"}, domain.Evidence{}, 10*time.Millisecond)
 	if len(res) != 1 || res[0].Verdict != domain.VerdictError {
 		t.Fatalf("expected ERROR for unknown invariant, got %+v", res)
+	}
+}
+
+func TestErrorResultRedactsDSNPassword(t *testing.T) {
+	res := errorResult("one_order_per_checkout", time.Now(), errors.New("connect failed: postgres://ro:secretpw@db:5432/app"))
+	if strings.Contains(res.Message, "secretpw") {
+		t.Fatalf("DSN password leaked in invariant error result: %q", res.Message)
 	}
 }

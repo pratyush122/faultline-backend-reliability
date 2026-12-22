@@ -147,6 +147,30 @@ func RedactDSN(s string) string {
 	return out
 }
 
+// SanitizePath redacts sensitive query parameter values and embedded DSN passwords in URL paths.
+func SanitizePath(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return RedactDSN(raw)
+	}
+	if u.RawQuery == "" {
+		return RedactDSN(raw)
+	}
+	q := u.Query()
+	for k, vals := range q {
+		if IsSensitiveKey(k) {
+			q.Set(k, RedactedValue)
+			continue
+		}
+		for i, v := range vals {
+			vals[i] = RedactDSN(v)
+		}
+		q[k] = vals
+	}
+	u.RawQuery = q.Encode()
+	return RedactDSN(u.String())
+}
+
 // SafeError returns an error message with embedded DSN passwords redacted.
 func SafeError(err error) string {
 	if err == nil {

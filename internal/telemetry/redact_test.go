@@ -108,3 +108,17 @@ func TestRedactAnyStringMapAndHyphenatedKeys(t *testing.T) {
 		t.Fatalf("safe key modified: %#v", got)
 	}
 }
+
+func TestSanitizePathRedactsSensitiveQueryParams(t *testing.T) {
+	in := "/checkout?token=secret123&dsn=postgres%3A%2F%2Fu%3Apw99%40db%2Fapp&item=book"
+	got := SanitizePath(in)
+	if strings.Contains(got, "secret123") || strings.Contains(got, "pw99") {
+		t.Fatalf("sensitive query value leaked: %q", got)
+	}
+	if !strings.Contains(got, "item=book") {
+		t.Fatalf("safe query parameter lost: %q", got)
+	}
+	if plain := SanitizePath("/checkout"); plain != "/checkout" {
+		t.Fatalf("plain path modified: %q", plain)
+	}
+}

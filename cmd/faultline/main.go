@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -246,6 +247,9 @@ func cmdSnapshot(args []string, stdout, stderr io.Writer) int {
 	snap, err := reports.WriteDemoSnapshot(*outPath, Version, fs.Args())
 	if err != nil {
 		fmt.Fprintf(stderr, "snapshot failed: %v\n", err)
+		if errors.Is(err, reports.ErrSnapshotIO) {
+			return domain.ExitInfraError
+		}
 		return domain.ExitInvalidInput
 	}
 	fmt.Fprintf(stdout, "wrote snapshot %s (%d run(s))\n", *outPath, len(snap.Runs))

@@ -5,6 +5,7 @@
 [![Phase 2 Sandbox E2E](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase2-e2e.yml/badge.svg)](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase2-e2e.yml)
 [![Phase 3 HTTP Proxy E2E](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase3-e2e.yml/badge.svg)](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase3-e2e.yml)
 [![Phase 4 Crash Engine E2E](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase4-e2e.yml/badge.svg)](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase4-e2e.yml)
+[![Phase 5 Duplicate Engine E2E](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase5-e2e.yml/badge.svg)](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase5-e2e.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 **Crash-test your backend before production does.**
@@ -17,7 +18,7 @@ Faultline is a language-independent, data-aware backend reliability testing plat
 
 ## Status
 
-**Current phase:** Phase 4 complete (crash engine, `hold_for_trigger`, `replay.yaml`, plus Phases 0–3 hardened after independent code review). Ready for Phase 5 (duplicate-request concurrency engine).
+**Current phase:** Phase 5 complete (barrier-synchronized duplicate-request concurrency engine + redacted multi-run `snapshot.json` exporter for GitHub Pages static demo). Ready for Phase 6 (PostgreSQL 18 / Protocol 3.2 wire proxy).
 
 See [Roadmap](#roadmap) for remaining phases.
 
@@ -71,6 +72,8 @@ go run ./cmd/faultline version
 # Validate example configurations against JSON Schema + security rules
 go run ./cmd/faultline validate configs/examples/basic-checkout.yaml
 go run ./cmd/faultline validate configs/examples/crash-after-payment.yaml
+go run ./cmd/faultline validate configs/examples/duplicate-checkout.yaml
+go run ./cmd/faultline validate configs/examples/concurrent-last-item.yaml
 
 # Run unit tests with race detector
 go test -race -count=1 ./...
@@ -111,7 +114,7 @@ Faultline is built to run and showcase completely free with zero credit card req
 | 2 | Docker SDK sandbox runner & read-only invariant checker | **Done (E2E green)** |
 | 3 | HTTP fault proxy & payment response suppression | **Done (E2E green)** |
 | 4 | Crash engine & monotonic event timeline | **Done (E2E green)** |
-| 5 | Duplicate-request engine (barrier concurrency) + static trace snapshot export | Planned |
+| 5 | Duplicate-request engine (barrier concurrency) + static trace snapshot export | **Done (E2E green)** |
 | 6 | PostgreSQL 18 / Protocol 3.2 proxy & commit-ack suppression (`C05`/`C06`) | Planned |
 | 7 | Digest-pinned replay & causal-preserving delta debugging (`ddmin`) | Planned |
 | 8 | Deploy & graceful-shutdown testing (`SIGTERM` vs `SIGKILL`) | Planned |

@@ -3,7 +3,6 @@ package replay
 import (
 	"encoding/json"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -65,7 +64,7 @@ func BuildArtifact(cfg *config.Config, report *domain.RunReport, imageDigest str
 	var safeCfg config.Config
 	if cfg != nil {
 		safeCfg = *cfg
-		safeCfg.Scenario.Request.Path = sanitizePath(cfg.Scenario.Request.Path)
+		safeCfg.Scenario.Request.Path = telemetry.SanitizePath(cfg.Scenario.Request.Path)
 		safeCfg.Scenario.Request.Headers = telemetry.RedactHeaders(cfg.Scenario.Request.Headers)
 		if cfg.Scenario.Request.Body != nil {
 			if red, ok := telemetry.RedactAny(cfg.Scenario.Request.Body).(map[string]any); ok {
@@ -101,7 +100,7 @@ func BuildArtifact(cfg *config.Config, report *domain.RunReport, imageDigest str
 			Index:          r.Index,
 			CorrelationID:  r.CorrelationID,
 			Method:         r.Method,
-			Path:           sanitizePath(r.Path),
+			Path:           telemetry.SanitizePath(r.Path),
 			IdempotencyKey: r.IdempotencyKey,
 			Headers:        telemetry.RedactHeaders(r.Headers),
 			StatusCode:     r.StatusCode,
@@ -164,21 +163,6 @@ func BuildArtifact(cfg *config.Config, report *domain.RunReport, imageDigest str
 		Requests:         reqs,
 		FaultSchedule:    faultEvents,
 	}
-}
-
-func sanitizePath(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil || u.RawQuery == "" {
-		return raw
-	}
-	q := u.Query()
-	for k := range q {
-		if telemetry.IsSensitiveKey(k) {
-			q.Set(k, telemetry.RedactedValue)
-		}
-	}
-	u.RawQuery = q.Encode()
-	return u.String()
 }
 
 func computeFailureSignature(results []domain.InvariantResult) string {

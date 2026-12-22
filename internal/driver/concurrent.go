@@ -6,7 +6,9 @@ import (
 	"io"
 	"net/http"
 	"sort"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pratyush122/faultline-backend-reliability/internal/domain"
@@ -14,6 +16,28 @@ import (
 )
 
 const MaxResponseBodyBytes = 1 << 20 // 1 MiB
+
+// HeaderValue returns the value of the named HTTP header using exact match first,
+// then a deterministic case-insensitive fallback.
+func HeaderValue(headers map[string]string, name string) string {
+	if len(headers) == 0 {
+		return ""
+	}
+	if v, ok := headers[name]; ok {
+		return v
+	}
+	keys := make([]string, 0, len(headers))
+	for k := range headers {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if strings.EqualFold(k, name) {
+			return headers[k]
+		}
+	}
+	return ""
+}
 
 // RequestItem defines a single pre-rendered HTTP request for concurrent dispatch.
 type RequestItem struct {
@@ -86,24 +110,10 @@ func RunConcurrent(ctx context.Context, opts Options, items []RequestItem) Resul
 	}
 	close(jobs)
 
-	var barrierWG sync.WaitGroup
+	var arrived atomic.Int32
+	var releaseOnce sync.Once
 	release := make(chan struct{})
-	if opts.UseBarrier {
-		barrierWG.Add(workers)
-		go func() {
-			doneWait := make(chan struct{})
-			go func() {
-				barrierWG.Wait()
-				close(doneWait)
-			}()
-			select {
-			case <-doneWait:
-				emit("barrier_released", "", map[string]any{"participants": workers, "requests": len(items)})
-			case <-ctx.Done():
-			}
-			close(release)
-		}()
-	} else {
+	if !opts.UseBarrier {
 		close(release)
 	}
 
@@ -134,31 +144,42 @@ func RunConcurrent(ctx context.Context, opts Options, items []RequestItem) Resul
 
 				if opts.UseBarrier && first {
 					first = false
-					barrierWG.Done()
-					select {
-					case <-release:
-					case <-ctx.Done():
+					if ctx.Err() == nil {
+						if arrived.Add(1) == int32(workers) {
+							releaseOnce.Do(func() {
+								if ctx.Err() == nil {
+									emit("barrier_released", "", map[string]any{"participants": workers, "requests": len(items)})
+								}
+								close(release)
+							})
+						} else {
+							select {
+							case <-release:
+							case <-ctx.Done():
+							}
+						}
 					}
 				}
 
+				safePath := telemetry.SanitizePath(item.Path)
 				rr := domain.RequestRecord{
 					Index:          item.Index,
-					CorrelationID:  item.CorrelationID,
+					CorrelationID:  telemetry.RedactDSN(item.CorrelationID),
 					Method:         item.Method,
-					Path:           item.Path,
-					IdempotencyKey: item.Headers["Idempotency-Key"],
+					Path:           safePath,
+					IdempotencyKey: telemetry.RedactDSN(HeaderValue(item.Headers, "Idempotency-Key")),
 					Headers:        telemetry.RedactHeaders(item.Headers),
 				}
 				if buildErr != nil {
 					rr.Error = telemetry.SafeError(buildErr)
-					emit("request_error", item.CorrelationID, map[string]any{"index": item.Index, "error": rr.Error})
+					emit("request_error", rr.CorrelationID, map[string]any{"index": item.Index, "error": rr.Error})
 					mu.Lock()
 					records = append(records, rr)
 					mu.Unlock()
 					continue
 				}
 
-				emit("request_sent", item.CorrelationID, map[string]any{"index": item.Index, "method": item.Method, "path": item.Path})
+				emit("request_sent", rr.CorrelationID, map[string]any{"index": item.Index, "method": item.Method, "path": safePath})
 				start := time.Now()
 				resp, reqErr := client.Do(req)
 				durMS := time.Since(start).Milliseconds()
@@ -166,7 +187,7 @@ func RunConcurrent(ctx context.Context, opts Options, items []RequestItem) Resul
 
 				if reqErr != nil {
 					rr.Error = telemetry.SafeError(reqErr)
-					emit("request_error", item.CorrelationID, map[string]any{"index": item.Index, "error": rr.Error})
+					emit("request_error", rr.CorrelationID, map[string]any{"index": item.Index, "error": rr.Error})
 				} else {
 					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, MaxResponseBodyBytes))
 					_ = resp.Body.Close()
@@ -176,7 +197,7 @@ func RunConcurrent(ctx context.Context, opts Options, items []RequestItem) Resul
 						succeeded++
 						mu.Unlock()
 					}
-					emit("response_received", item.CorrelationID, map[string]any{"index": item.Index, "status": resp.StatusCode, "duration_ms": durMS})
+					emit("response_received", rr.CorrelationID, map[string]any{"index": item.Index, "status": resp.StatusCode, "duration_ms": durMS})
 				}
 
 				mu.Lock()
@@ -187,7 +208,7 @@ func RunConcurrent(ctx context.Context, opts Options, items []RequestItem) Resul
 	}
 	wg.Wait()
 
-	sort.Slice(records, func(i, j int) bool {
+	sort.SliceStable(records, func(i, j int) bool {
 		return records[i].Index < records[j].Index
 	})
 	return Result{Records: records, SucceededHTTPCount: succeeded}
