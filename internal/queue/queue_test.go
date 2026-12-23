@@ -1,0 +1,78 @@
+package queue
+
+import (
+	"testing"
+	"time"
+)
+
+func TestUUIDAndValidation(t *testing.T) {
+	id, err := NewUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !IsValidUUID(id) {
+		t.Fatalf("generated UUID %q failed IsValidUUID", id)
+	}
+	if _, err := NormalizeUUID("NOT-A-UUID"); err == nil {
+		t.Fatal("expected error for malformed UUID")
+	}
+	got, err := NormalizeUUID("  " + id + " ")
+	if err != nil || got != id {
+		t.Fatalf("NormalizeUUID failed: got=%q err=%v", got, err)
+	}
+}
+
+func TestRetryBackoffBoundedWithJitter(t *testing.T) {
+	d1 := RetryBackoff(1, time.Second, func() float64 { return 0.5 })
+	if d1 != time.Second {
+		t.Fatalf("attempt 1 midpoint backoff=%s, want 1s", d1)
+	}
+	dLow := RetryBackoff(1, time.Second, func() float64 { return 0.0 })
+	if dLow != 500*time.Millisecond {
+		t.Fatalf("attempt 1 low jitter=%s, want 500ms", dLow)
+	}
+	dCap := RetryBackoff(20, time.Second, func() float64 { return 1.0 })
+	if dCap > maxRetryBackoff {
+		t.Fatalf("capped backoff=%s exceeded %s", dCap, maxRetryBackoff)
+	}
+}
+
+func TestRunFingerprintDeterministicAndSensitive(t *testing.T) {
+	f1 := runFingerprint("p1", "sid1", "s1", "abc", 42, 0, 3, []byte(`{"a":1}`))
+	f2 := runFingerprint("p1", "sid1", "s1", "abc", 42, 0, 3, []byte(`{"a":1}`))
+	f3 := runFingerprint("p1", "sid1", "s1", "abc", 43, 0, 3, []byte(`{"a":1}`))
+	f4 := runFingerprint("p1", "sid2", "s1", "abc", 42, 0, 3, []byte(`{"a":1}`))
+	f5 := runFingerprint("p1", "sid1", "s1", "abc", 42, 5, 3, []byte(`{"a":1}`))
+	f6 := runFingerprint("p1", "sid1", "s1", "abc", 42, 0, 5, []byte(`{"a":1}`))
+	if f1 != f2 {
+		t.Fatal("expected identical fingerprints")
+	}
+	for name, other := range map[string]string{"seed": f3, "scenario_id": f4, "priority": f5, "max_attempts": f6} {
+		if f1 == other {
+			t.Fatalf("expected different fingerprint when %s changes", name)
+		}
+	}
+}
+
+func TestRedactErrorTextScrubsBearerAndDSN(t *testing.T) {
+	got := redactErrorText("failed Bearer eyJhbGciOiJIUzI1NiJ9.abc postgres://u:supersecret@db/app")
+	if got == "" || got == "failed Bearer eyJhbGciOiJIUzI1NiJ9.abc postgres://u:supersecret@db/app" {
+		t.Fatalf("expected redaction, got %q", got)
+	}
+	if len(got) > 0 && (contains(got, "eyJhbGci") || contains(got, "supersecret")) {
+		t.Fatalf("secret leaked in redacted error: %q", got)
+	}
+}
+
+func contains(s, sub string) bool {
+	return len(sub) > 0 && len(s) >= len(sub) && indexOf(s, sub) >= 0
+}
+
+func indexOf(s, sub string) int {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return i
+		}
+	}
+	return -1
+}

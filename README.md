@@ -9,6 +9,7 @@
 [![Phase 6 PostgreSQL Proxy E2E](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase6-e2e.yml/badge.svg)](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase6-e2e.yml)
 [![Phase 7 Replay & Minimize E2E](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase7-e2e.yml/badge.svg)](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase7-e2e.yml)
 [![Phase 8 Deploy & Shutdown E2E](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase8-e2e.yml/badge.svg)](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase8-e2e.yml)
+[![Phase 9 API & Queue E2E](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase9-e2e.yml/badge.svg)](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase9-e2e.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 **Crash-test your backend before production does.**
@@ -21,7 +22,7 @@ Faultline is a language-independent, data-aware backend reliability testing plat
 
 ## Status
 
-**Current phase:** Phase 8 complete (deploy & graceful-shutdown testing: `SIGTERM` vs `SIGKILL`, readiness gaps, `OOMKilled`, request outcome classification). Ready for Phase 9 (control-plane REST API & PostgreSQL `SKIP LOCKED` job queue).
+**Current phase:** Phase 9 complete (control-plane REST API + PostgreSQL `SKIP LOCKED` fenced job queue + `goose` v3 migrations + `cmd/api` & `cmd/worker`). Ready for Phase 10 (React dashboard in `live` API + `static-demo` GitHub Pages mode).
 
 See [Roadmap](#roadmap) for remaining phases.
 
@@ -123,7 +124,7 @@ Faultline is built to run and showcase completely free with zero credit card req
 | 6 | PostgreSQL 18 / Protocol 3.2 proxy & commit-ack suppression (`C05`/`C06`) | **Done (E2E green)** |
 | 7 | Digest-pinned replay & causal-preserving delta debugging (`ddmin`) | **Done (E2E green)** |
 | 8 | Deploy & graceful-shutdown testing (`SIGTERM` vs `SIGKILL`) | **Done (E2E green)** |
-| 9 | Control-plane REST API & PostgreSQL `SKIP LOCKED` job queue | Planned |
+| 9 | Control-plane REST API & PostgreSQL `SKIP LOCKED` job queue | **Done (E2E pending)** |
 | 10 | React dashboard (`live` API + `static-demo` GitHub Pages mode) | Planned |
 | 11 | GitHub PR integration & `.devcontainer` | Planned |
 | 12 | Hardening (auth, rate limits, fuzz tests, benchmarks, demo media) | Planned |
@@ -134,6 +135,7 @@ Faultline is built to run and showcase completely free with zero credit card req
 
 - [AGENTS.md](AGENTS.md) — Engineering constraints & instructions for developers and IDEs
 - [docs/setup-log.md](docs/setup-log.md) — Chronological machine setup & command verification log
+- [docs/api.md](docs/api.md) — Control-plane REST API v1 contract & auth model
 - [docs/architecture.md](docs/architecture.md) — System boundaries, components, and invariants
 - [docs/threat-model.md](docs/threat-model.md) — Sandbox security model & trust boundaries
 - [docs/configuration.md](docs/configuration.md) — v1 YAML configuration contract

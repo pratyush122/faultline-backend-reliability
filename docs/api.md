@@ -1,0 +1,56 @@
+# Faultline Control-Plane REST API (`v1`)
+
+Base path: `/api/v1` · Strict JSON (`1 MiB` max body, unknown fields rejected) · Security headers: `X-Request-Id`, `X-Content-Type-Options: nosniff`.
+
+## Authentication (Fail-Closed)
+
+- **API endpoints** require `Authorization: Bearer <FAULTLINE_API_TOKEN>`.
+- **Internal worker registration/heartbeat endpoints** require a **distinct** `Authorization: Bearer <FAULTLINE_WORKER_TOKEN>`.
+- Public probes: `GET /health/live`, `GET /health/ready`, `GET /metrics` (low-cardinality Prometheus metrics; no `run_id` labels).
+- The API refuses to start if either token is missing or equal.
+
+## Error Format
+
+```json
+{
+  "error": {
+    "code": "invalid_input",
+    "message": "idempotency_key reused with different run payload",
+    "request_id": "..."
+  }
+}
+```
+
+## Endpoints
+
+| Method | Path | Auth | Notes |
+| --- | --- | --- | --- |
+| `GET` | `/health/live` | Public | Liveness check |
+| `GET` | `/health/ready` | Public | DB ping + queue depth (`503` if DB unavailable) |
+| `GET` | `/metrics` | Public | Prometheus exposition (`faultline_api_requests_total`, `faultline_runs_created_total`, `faultline_job_queue_depth`) |
+| `POST` | `/api/v1/projects` | API | Create project (`201`) |
+| `GET` | `/api/v1/projects` | API | List projects (`limit`, `offset`) |
+| `GET` | `/api/v1/projects/{id}` | API | Get project |
+| `PATCH` | `/api/v1/projects/{id}` | API | Update repo URL, branch, config |
+| `DELETE` | `/api/v1/projects/{id}` | API | Delete project (`204`) |
+| `POST` | `/api/v1/projects/{id}/scenarios` | API | Create validated scenario (`201`) |
+| `GET` | `/api/v1/projects/{id}/scenarios` | API | List scenarios |
+| `GET` | `/api/v1/scenarios/{id}` | API | Get scenario |
+| `PUT` | `/api/v1/scenarios/{id}` | API | Replace validated scenario |
+| `DELETE` | `/api/v1/scenarios/{id}` | API | Delete scenario (`204`) |
+| `POST` | `/api/v1/scenarios/validate` | API | Schema + runner support validation |
+| `POST` | `/api/v1/projects/{id}/runs` | API | Enqueue run (`202` new, `200` idempotent replay, `409` key payload mismatch) |
+| `GET` | `/api/v1/runs` | API | List runs (`project_id`, `status`, `verdict`, `limit`, `offset`) |
+| `GET` | `/api/v1/runs/{id}` | API | Get run |
+| `POST` | `/api/v1/runs/{id}/cancel` | API | Immediate cancel if queued; sets `cancel_requested` for active jobs |
+| `POST` | `/api/v1/runs/{id}/replay` | API | Enqueue fresh run with frozen config + seed |
+| `GET` | `/api/v1/runs/{id}/events` | API | Paginated timeline (`after_seq`, `component`, `correlation_id`, `limit`) |
+| `GET` | `/api/v1/runs/{id}/requests` | API | Sanitized request records from stored report |
+| `GET` | `/api/v1/runs/{id}/invariants` | API | Stored invariant results |
+| `GET` | `/api/v1/runs/{id}/artifacts` | API | Artifact metadata |
+| `GET` | `/api/v1/runs/{id}/artifacts/{filename}` | API | Allowlisted download (`Content-Disposition: attachment`) |
+| `GET` | `/api/v1/runs/{id}/report` | API | Stored `report.json` (`404` while pending) |
+| `GET` | `/api/v1/workers` | API | List registered workers |
+| `GET` | `/api/v1/workers/{id}` | API | Get worker details |
+| `POST` | `/api/v1/workers/register` | Worker | Register/refresh worker |
+| `POST` | `/api/v1/workers/{id}/heartbeat` | Worker | Update worker status & heartbeat |

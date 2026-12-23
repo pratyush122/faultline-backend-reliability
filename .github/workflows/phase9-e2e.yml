@@ -1,0 +1,179 @@
+name: Phase 9 Control-Plane API & Queue E2E
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "go.mod"
+      - "go.sum"
+      - "cmd/api/**"
+      - "cmd/worker/**"
+      - "cmd/faultline/**"
+      - "internal/api/**"
+      - "internal/artifacts/**"
+      - "internal/config/**"
+      - "internal/domain/**"
+      - "internal/queue/**"
+      - "internal/runner/**"
+      - "internal/telemetry/**"
+      - "internal/worker/**"
+      - "migrations/**"
+      - "configs/examples/basic-checkout.yaml"
+      - ".github/workflows/phase9-e2e.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "go.mod"
+      - "go.sum"
+      - "cmd/api/**"
+      - "cmd/worker/**"
+      - "cmd/faultline/**"
+      - "internal/api/**"
+      - "internal/artifacts/**"
+      - "internal/config/**"
+      - "internal/domain/**"
+      - "internal/queue/**"
+      - "internal/runner/**"
+      - "internal/telemetry/**"
+      - "internal/worker/**"
+      - "migrations/**"
+      - "configs/examples/basic-checkout.yaml"
+      - ".github/workflows/phase9-e2e.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phase9-e2e-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  api-queue-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: faultline
+          POSTGRES_PASSWORD: faultline_ci_only_password
+          POSTGRES_DB: faultline_control
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd="pg_isready -U faultline -d faultline_control"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+    env:
+      TEST_DATABASE_URL: postgresql://faultline:faultline_ci_only_password@127.0.0.1:5432/faultline_control?sslmode=disable
+      DATABASE_URL: postgresql://faultline:faultline_ci_only_password@127.0.0.1:5432/faultline_control?sslmode=disable
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run PostgreSQL 18 integration tests with race detector
+        run: go test -race -count=1 -v -tags=integration ./internal/queue/...
+
+      - name: Build api, worker, and CLI binaries
+        run: |
+          go build -o bin/api ./cmd/api
+          go build -o bin/worker ./cmd/worker
+          go build -o bin/faultline ./cmd/faultline
+
+      - name: Smoke-test live REST API auth, idempotency, cancel, worker lifecycle, and metrics
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts artifacts/store
+          API_TOK="$(openssl rand -hex 24)"
+          WRK_TOK="$(openssl rand -hex 24)"
+          export FAULTLINE_API_TOKEN="$API_TOK"
+          export FAULTLINE_WORKER_TOKEN="$WRK_TOK"
+
+          ./bin/api -listen 127.0.0.1:18080 -artifact-dir ./artifacts/store -reaper-interval 5s > artifacts/api.log 2>&1 &
+          API_PID=$!
+          WRK_PID=""
+          cleanup() {
+            STATUS=$?
+            if [ -n "$WRK_PID" ]; then kill -TERM "$WRK_PID" 2>/dev/null || true; wait "$WRK_PID" 2>/dev/null || true; fi
+            kill -TERM "$API_PID" 2>/dev/null || true; wait "$API_PID" 2>/dev/null || true
+            if [ "$STATUS" -ne 0 ]; then
+              echo "=== api.log ==="
+              cat artifacts/api.log || true
+              echo "=== worker.log ==="
+              cat artifacts/worker.log || true
+            fi
+          }
+          trap cleanup EXIT
+
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:18080/health/ready > /dev/null; then break; fi
+            sleep 0.5
+          done
+          curl -sf http://127.0.0.1:18080/health/ready | jq -e '.status == "ready"'
+
+          # Auth enforcement: missing token & wrong token must return 401.
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/v1/projects)" -eq 401
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $WRK_TOK" http://127.0.0.1:18080/api/v1/projects)" -eq 401
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $API_TOK" -d '{"id":"w-bad"}' http://127.0.0.1:18080/api/v1/workers/register)" -eq 401
+
+          # Start real worker binary and verify it registers ONLINE, then shuts down OFFLINE on SIGTERM.
+          ./bin/worker -id ci-live-worker -artifact-dir ./artifacts/store -poll-interval 1s > artifacts/worker.log 2>&1 &
+          WRK_PID=$!
+          for i in $(seq 1 20); do
+            if curl -sf -H "Authorization: Bearer $API_TOK" http://127.0.0.1:18080/api/v1/workers/ci-live-worker | jq -e '.status == "ONLINE"' > /dev/null; then break; fi
+            sleep 0.25
+          done
+          curl -sf -H "Authorization: Bearer $API_TOK" http://127.0.0.1:18080/api/v1/workers/ci-live-worker | jq -e '.status == "ONLINE"'
+          kill -TERM "$WRK_PID"
+          wait "$WRK_PID"
+          WRK_PID=""
+          curl -sf -H "Authorization: Bearer $API_TOK" http://127.0.0.1:18080/api/v1/workers/ci-live-worker | jq -e '.status == "OFFLINE"'
+
+          # Create two projects to verify cross-project scenario rejection.
+          PROJ_ID="$(curl -sf -X POST -H "Authorization: Bearer $API_TOK" -H "Content-Type: application/json" \
+            -d '{"name":"checkout-ci","repository_url":"https://github.com/pratyush122/faultline-backend-reliability","default_branch":"main","config":{}}' \
+            http://127.0.0.1:18080/api/v1/projects | jq -r '.id')"
+          PROJ2_ID="$(curl -sf -X POST -H "Authorization: Bearer $API_TOK" -H "Content-Type: application/json" \
+            -d '{"name":"other-ci","repository_url":"","default_branch":"main","config":{}}' \
+            http://127.0.0.1:18080/api/v1/projects | jq -r '.id')"
+          test -n "$PROJ_ID" -a -n "$PROJ2_ID"
+
+          SCEN_BODY="$(yq -o=json '{config: .}' configs/examples/basic-checkout.yaml)"
+          SCEN_ID="$(curl -sf -X POST -H "Authorization: Bearer $API_TOK" -H "Content-Type: application/json" \
+            -d "$SCEN_BODY" "http://127.0.0.1:18080/api/v1/projects/$PROJ_ID/scenarios" | jq -r '.id')"
+          test -n "$SCEN_ID"
+
+          # Cross-project scenario_id must return 404.
+          CROSS_BODY="$(jq -n --arg sid "$SCEN_ID" '{scenario_id:$sid}')"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $API_TOK" -H "Content-Type: application/json" -d "$CROSS_BODY" "http://127.0.0.1:18080/api/v1/projects/$PROJ2_ID/runs")" -eq 404
+
+          # Idempotent run creation: 202 -> 200 replay -> 409 mismatch.
+          RUN_BODY="$(jq -n --arg sid "$SCEN_ID" '{scenario_id:$sid, commit_sha:"deadbeef", seed:42}')"
+          R1_CODE="$(curl -s -o /tmp/r1.json -w '%{http_code}' -X POST -H "Authorization: Bearer $API_TOK" -H "Content-Type: application/json" -H "Idempotency-Key: ci-idem-1" -d "$RUN_BODY" "http://127.0.0.1:18080/api/v1/projects/$PROJ_ID/runs")"
+          test "$R1_CODE" -eq 202
+          RUN_ID="$(jq -r '.run.id' /tmp/r1.json)"
+          R2_CODE="$(curl -s -o /tmp/r2.json -w '%{http_code}' -X POST -H "Authorization: Bearer $API_TOK" -H "Content-Type: application/json" -H "Idempotency-Key: ci-idem-1" -d "$RUN_BODY" "http://127.0.0.1:18080/api/v1/projects/$PROJ_ID/runs")"
+          test "$R2_CODE" -eq 200
+          jq -e --arg id "$RUN_ID" '.replayed == true and .run.id == $id' /tmp/r2.json
+
+          DIFF_BODY="$(jq -n --arg sid "$SCEN_ID" '{scenario_id:$sid, commit_sha:"deadbeef", seed:99}')"
+          R3_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $API_TOK" -H "Content-Type: application/json" -H "Idempotency-Key: ci-idem-1" -d "$DIFF_BODY" "http://127.0.0.1:18080/api/v1/projects/$PROJ_ID/runs")"
+          test "$R3_CODE" -eq 409
+
+          # Cancel queued run cleanly.
+          curl -sf -X POST -H "Authorization: Bearer $API_TOK" "http://127.0.0.1:18080/api/v1/runs/$RUN_ID/cancel" | jq -e '.status == "cancelled" and .cancel_requested == true'
+
+          # Metrics exposition contains queue depth gauge and MUST NOT leak run_id.
+          METRICS="$(curl -sf http://127.0.0.1:18080/metrics)"
+          echo "$METRICS" | grep -q 'faultline_job_queue_depth{status="cancelled"}'
+          ! echo "$METRICS" | grep -q "$RUN_ID"

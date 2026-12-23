@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -29,9 +30,12 @@ import (
 
 const MaxResponseBodyBytes = 1 << 20 // 1 MiB
 
+var safeRunIDRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$`)
+
 // Options controls a single CLI/API test execution.
 type Options struct {
 	FaultlineVersion string
+	RunIDOverride    string
 	OutDir           string
 	SeedOverride     *int64
 	ImageOverride    string
@@ -449,9 +453,17 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 		return nil, errors.New("requests override slice must not be empty")
 	}
 
-	runID, err := sandbox.NewRunID()
-	if err != nil {
-		return nil, fmt.Errorf("generate run id: %w", err)
+	runID := strings.TrimSpace(opts.RunIDOverride)
+	if runID != "" {
+		if !safeRunIDRe.MatchString(runID) {
+			return nil, fmt.Errorf("invalid RunIDOverride %q: must match ^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$", runID)
+		}
+	} else {
+		var err error
+		runID, err = sandbox.NewRunID()
+		if err != nil {
+			return nil, fmt.Errorf("generate run id: %w", err)
+		}
 	}
 	started := time.Now().UTC()
 	rec := NewEventRecorder(runID, time.Now())
