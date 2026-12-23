@@ -148,7 +148,7 @@ jobs:
             http://127.0.0.1:18080/api/v1/projects | jq -r '.id')"
           test -n "$PROJ_ID" -a -n "$PROJ2_ID"
 
-          SCEN_BODY="$(yq -o=json '{config: .}' configs/examples/basic-checkout.yaml)"
+          SCEN_BODY="$(yq -o=json '.' configs/examples/basic-checkout.yaml | jq -c '{config: .}')"
           SCEN_ID="$(curl -sf -X POST -H "Authorization: Bearer $API_TOK" -H "Content-Type: application/json" \
             -d "$SCEN_BODY" "http://127.0.0.1:18080/api/v1/projects/$PROJ_ID/scenarios" | jq -r '.id')"
           test -n "$SCEN_ID"
