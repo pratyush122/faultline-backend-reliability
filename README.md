@@ -24,7 +24,7 @@ Faultline is a language-independent, data-aware backend reliability testing plat
 
 ## Status
 
-**Current phase:** Phase 10 implemented (React + TypeScript + Tailwind v4 dashboard in `static-demo` GitHub Pages snapshot mode from 20 real CI-captured runs + `live` API mode against Phase 9 `cmd/api`). CI/Pages verification in progress.
+**Current phase:** Phase 10 complete (React + TypeScript + Tailwind v4 dashboard live on GitHub Pages in `static-demo` snapshot mode from 20 real CI-captured runs + `live` API mode against Phase 9 `cmd/api`). Ready for Phase 11 (GitHub PR integration & `.devcontainer`).
 
 See [Roadmap](#roadmap) for remaining phases.
 
@@ -127,7 +127,7 @@ Faultline is built to run and showcase completely free with zero credit card req
 | 7 | Digest-pinned replay & causal-preserving delta debugging (`ddmin`) | **Done (E2E green)** |
 | 8 | Deploy & graceful-shutdown testing (`SIGTERM` vs `SIGKILL`) | **Done (E2E green)** |
 | 9 | Control-plane REST API & PostgreSQL `SKIP LOCKED` job queue | **Done (E2E green)** |
-| 10 | React dashboard (`live` API + `static-demo` GitHub Pages mode) | **In progress (CI/Pages verification pending)** |
+| 10 | React dashboard (`live` API + `static-demo` GitHub Pages mode) | **Done (Playwright & Pages live)** |
 | 11 | GitHub PR integration & `.devcontainer` | Planned |
 | 12 | Hardening (auth, rate limits, fuzz tests, benchmarks, demo media) | Planned |
 

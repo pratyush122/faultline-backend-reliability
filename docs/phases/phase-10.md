@@ -18,8 +18,15 @@ Build Faultline's React + TypeScript + Tailwind v4 investigation dashboard in `w
 
 ## Verification
 
-- Local: `npm.cmd run typecheck`, `npm.cmd test`, `npm.cmd run build`, secret/XSS/attribution grep.
-- CI & GitHub Pages: run IDs and live URL recorded in `docs/setup-log.md` once verified.
+- Local: `npm.cmd run typecheck` (`tsc --noEmit`), `npm.cmd test` (`vitest run`: 5/5 passed), `npm.cmd run build` (`vite build`), `npx.cmd playwright test --list` (2 tests), XSS/secret/AI-attribution scan clean.
+- Independent read-only review: 0 Critical, 6 Important (all fixed before/in `64c7a5d` and `fd53b10`), key Minor polish items addressed (concurrent swimlane marker vertical fanning, instant Recharts bars, sticky desktop sidebar, single-line deploy latency metric).
+- Verified CI & Pages on `fd53b10`:
+  - `CI` (`52078914822`): `success` (38s wall / 31s job)
+  - `Deploy GitHub Pages` (`52078914813`): `success` (38s)
+  - `Phase 10 Web Dashboard` (`52078914776`): `success` (42s — Chromium Playwright desktop + mobile E2E + security/snapshot checks)
+- Live GitHub Pages verified HTTP `200`:
+  - Dashboard: `https://pratyush122.github.io/faultline-backend-reliability/` (`536` bytes, assets `index-h8QXLs4s.js` / `index-BvMqaf9-.css`)
+  - Snapshot: `https://pratyush122.github.io/faultline-backend-reliability/demo-snapshot.json` (`311,984` bytes, `schema_version: "1"`, `20` runs: `11 PASS`, `9 FAIL`)
 
 ## Known Limitations
 
