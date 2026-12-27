@@ -27,7 +27,7 @@ Faultline is a language-independent, data-aware backend reliability testing plat
 
 ## Status
 
-**Current release:** **`v1.0.0`** — All 12 planned phases complete (sandboxed crash/duplicate/deploy engines, PostgreSQL 18 / Protocol 3.2 wire proxy, digest-pinned replay & `ddmin` minimization, control-plane REST API + fenced `SKIP LOCKED` job queue + rate limiting + audit logs, React dashboard live on GitHub Pages, secure GitHub PR integration, `.devcontainer`, fuzz tests, and cross-platform release workflow).
+**Current release:** **`v1.0.2`** — All 12 planned phases complete + full-project bug-fix & security hardening pass (sandboxed crash/duplicate/deploy engines, PostgreSQL 18 / Protocol 3.2 wire proxy, digest-pinned replay & `ddmin` minimization, control-plane REST API + fenced `SKIP LOCKED` job queue + rate limiting + audit logs, React dashboard live on GitHub Pages, secure GitHub PR integration, `.devcontainer`, fuzz tests, and cross-platform release workflow).
 
 See [Roadmap](#roadmap) for full phase status and [docs/demo.md](docs/demo.md) for the 5-minute demo walkthrough.
 
@@ -136,7 +136,7 @@ Faultline is built to run and showcase completely free with zero credit card req
 | 9 | Control-plane REST API & PostgreSQL `SKIP LOCKED` job queue | **Done (E2E green)** |
 | 10 | React dashboard (`live` API + `static-demo` GitHub Pages mode) | **Done (Playwright & Pages live)** |
 | 11 | GitHub PR integration & `.devcontainer` | **Done (10/10 CI/E2E green)** |
-| 12 | Hardening (rate limits, audit logs, fuzz tests, `security.yml`, `release.yml`, demo guide) | **Done (`v1.0.0` — all CI/Security/Fuzz green)** |
+| 12 | Hardening (rate limits, audit logs, fuzz tests, `security.yml`, `release.yml`, demo guide) | **Done (`v1.0.2` — all CI/E2E/Security/Fuzz green)** |
 
 ---
 

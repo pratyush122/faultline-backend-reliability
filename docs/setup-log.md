@@ -2,7 +2,7 @@
 
 This document records **every step taken, command executed, verified output, environment change, and pending action** so any developer, IDE, or coding agent opening `d:\projects\swe project` has complete context without guessing.
 
-> **Status:** All 12 phases (0–12) **complete, independently reviewed, pushed, and CI/E2E/Security/Fuzz/Release-verified green** (`v1.0.0` released; `v1.0.1` whole-repo bug-fix pass in progress). Public GitHub repo live at `https://github.com/pratyush122/faultline-backend-reliability` with sole contributor `pratyush122` (`Pratyush Mishra`). Live dashboard: `https://pratyush122.github.io/faultline-backend-reliability/`.
+> **Status:** All 12 phases (0–12) plus the whole-repo `v1.0.1`/`v1.0.2` bug-fix & hardening audit are **complete, pushed, and CI/E2E/Pages/Security/Fuzz-verified green**. Public GitHub repo live at `https://github.com/pratyush122/faultline-backend-reliability` with sole contributor `pratyush122` (`Pratyush Mishra`). Live dashboard: `https://pratyush122.github.io/faultline-backend-reliability/`.
 
 ---
 
@@ -264,8 +264,17 @@ Verified via `git config --local --list`.
 - Refined `security.yml` regexes (`e82b93b`, `29a3f3c`) and verified green on `29a3f3c`: `CI` (`52084118992`, 35s) and `Security & Fuzz` (`52084118908`, 101s).
 - Live GitHub Pages dashboard: `https://pratyush122.github.io/faultline-backend-reliability/` (20 real CI-captured runs). Sole contributor verified: `pratyush122`. Disk free space: `C:` `11.24 GB`, `D:` `10.81 GB`.
 
+### Step 23 — Whole-Project Audit & Bug-Fix Pass (`0197c35` / `v1.0.1` → `a761579` / `v1.0.2`)
+- Audited the entire repository with 3 parallel read-only specialist reviewers (control plane, execution plane, demo apps/web/CI) and live build/test/Pages/release checks.
+- Applied 37-file fix commit `0197c35` (`v1.0.1`): worker shutdown/fence-dir safety (`DeleteFenceDir` only on definitive errors, `RequeueOnShutdown`), `StartJob`/`CompleteJob` cancel enforcement & `RenewLease` `BUSY` restoration, recursive `ValidateNoConfigSecrets`, `RedactDSN` Bearer + `cvv`/`cvc` redaction, CORS-before-rate-limiter & generic HTTP 500s, `<-shutdownDone` ordering in `cmd/api`, `cmd/worker` version sync, `cmdPRReport` aggregate caps & schema/uniqueness validation, `REVOKE CONNECT ... FROM PUBLIC`, `CheckRedirect` + body drain + `32 MiB` proxy event cap, PG/HTTP proxy `NaN` & `maxConcurrentConns` guards, `RepeatableRead`/`ReadOnly` invariant tx, `config.go` env/path/header validation, `ddmin`/replay `validAttempts` flakiness denominator, `demo/checkout` advisory migration lock + catalog validation + multi-replica-safe `SINGLE_INSTANCE_RECOVERY` default, `demo/payment-provider` advisory migration lock, `web/` IPv6 bracket strip & `OOM`/`timeout`/`unrestored` flags, workflow `paths:`/`security.yml` coverage, and `scripts/bootstrap.ps1` `TMP`/`TEMP=D:\tmp`.
+- On `0197c35`, 13/15 workflows passed (`CI` `52146451706`, `Demo Integration` `52146451758`, `Deploy GitHub Pages` `52146451760`, `Phase 10 Web Dashboard` `52146451734`, `Security & Fuzz` `52146451764`, `Phase 2` `52146451713`, `Phase 3` `52146451724`, `Phase 5` `52146451805`, `Phase 7` `52146451756`, `Phase 8` `52146451744`, `Phase 9` `52146451810`, `Phase 11` `52146451765`, `Release v1.0.1` `52146455738`). Two failed (`Phase 4` `52146451745` and `Phase 6` `52146451800`) because `demo/checkout` defaulted `SINGLE_INSTANCE_RECOVERY` to `DEMO_MODE` (`false`) while those two workflows ran without `--demo-mode`, causing immediate post-restart retries to hit the 15s processing lease.
+- Fixed cleanly in `a761579` (`v1.0.2`): passed `--demo-mode` in `.github/workflows/phase4-e2e.yml` (both runs) and `.github/workflows/phase6-e2e.yml` (`c06-kill-correct`), preserving the safe `False` multi-instance default in `demo/checkout`; added `validateProjectRepoAndConfig` to `UpdateProject` in `internal/queue/store.go` (+ unit test in `queue_test.go`); made `cmdDoctor` print `Version` dynamically; bumped `cmd/{api,worker,faultline}` to `1.0.2`; and added the 3 `deploy-*.yaml` examples to `docs/configuration.md`.
+- Local verification on `a761579`: `gofmt -l cmd internal` clean, `go vet ./...` exit `0`, `go test -count=1 ./internal/queue/... ./cmd/faultline/... ./cmd/api/... ./cmd/worker/...` passed, `faultline version` = `1.0.2`, `faultline doctor` = `0`.
+- All 11 triggered workflows passed on `a761579`: `CI` (`52147375000`, `35s`), `Phase 2` (`52147374987`, `92s`), `Phase 3` (`52147375103`, `106s`), `Phase 4` (`52147375071`, `99s`), `Phase 5` (`52147374942`, `99s`), `Phase 6` (`52147375079`, `123s`), `Phase 7` (`52147375030`, `282s`), `Phase 8` (`52147375099`, `111s`), `Phase 9` (`52147375037`, `44s`), `Phase 11` (`52147375057`, `43s`), `Security & Fuzz` (`52147374982`, `82s`).
+- Live Pages check: `https://pratyush122.github.io/faultline-backend-reliability/` (`HTTP 200`), `demo-snapshot.json` (`HTTP 200`, `311,984` bytes, `20` runs: `11 PASS`, `9 FAIL`). Sole contributor verified: `pratyush122`. Disk free space: `C:` `11.17 GB`, `D:` `10.58 GB`.
+
 ---
 
-## 4. Platform Status (`v1.0.0` Complete)
+## 4. Platform Status (`v1.0.2` Complete)
 
 All 12 planned phases (0–12) are implemented, independently reviewed, CI/E2E-verified, and deployed with zero-cost hosting on GitHub Actions + GitHub Pages. Future optional extensions: GitHub App JWT auto-rotation, retry-storm stress testing, and schema-assisted invariant suggestions (human-approved only).
