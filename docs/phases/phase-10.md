@@ -31,7 +31,7 @@ Build Faultline's React + TypeScript + Tailwind v4 investigation dashboard in `w
 ## Known Limitations
 
 - Live API mode currently fetches up to 100 runs/projects per request without pagination UI controls or automatic polling timer (manual Refresh button provided).
-- Live API replay/cancel/project-create actions rely on the operator configuring valid CORS (`CORS_ALLOWED_ORIGINS`) on `cmd/api` when serving the dashboard from a different origin.
+- Live API replay/cancel/project-create actions rely on the operator configuring valid CORS (`FAULTLINE_CORS_ORIGINS` / `-cors-origins`) on `cmd/api` when serving the dashboard from a different origin.
 - Browser-side `clipboard.writeText` falls back to displaying a manual copy message when clipboard permissions are unavailable.
 - `demo-snapshot.json` is a static point-in-time capture of verified Phase 2–8 CI artifacts; refreshing it is an explicit step using `faultline snapshot`.
 - GitHub Pages `live` mode is intended for local/private `cmd/api` connections (or temporary `cloudflared` quick tunnels using polling, not SSE).

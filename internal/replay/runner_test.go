@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"testing"
 
@@ -124,8 +125,8 @@ func TestReproduceDeterministicFlakyNonReproducedAndInfra(t *testing.T) {
 		if res.Classification != "flaky" || res.Attempts != 4 || res.Reproduced != 1 || res.InfraErrors != 1 {
 			t.Fatalf("unexpected result: %+v", res)
 		}
-		if res.FlakinessRate != 0.25 {
-			t.Fatalf("expected flakiness rate 0.25, got %v", res.FlakinessRate)
+		if math.Abs(res.FlakinessRate-(1.0/3.0)) > 1e-9 {
+			t.Fatalf("expected flakiness rate 1/3 over valid attempts, got %v", res.FlakinessRate)
 		}
 		if res.DigestPinned {
 			t.Fatalf("expected DigestPinned=false for local image ID")
@@ -225,7 +226,7 @@ func TestReproduceDeterministicFlakyNonReproducedAndInfra(t *testing.T) {
 		}
 	})
 
-	t.Run("none_signature_mixed_pass_and_infra_is_regressed", func(t *testing.T) {
+	t.Run("none_signature_mixed_pass_and_infra_is_inconclusive", func(t *testing.T) {
 		art := testArtifact("none", "")
 		calls := 0
 		res, err := Reproduce(context.Background(), art, ReplayOptions{Repeat: 2}, func(ctx context.Context, cfg *config.Config, img string, seed int64, reqs []ReplayRequest) (*domain.RunReport, error) {
@@ -238,7 +239,7 @@ func TestReproduceDeterministicFlakyNonReproducedAndInfra(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if res.Classification != "regressed" || res.Reproduced != 1 || res.InfraErrors != 1 {
+		if res.Classification != "inconclusive" || res.Reproduced != 1 || res.InfraErrors != 1 {
 			t.Fatalf("unexpected result: %+v", res)
 		}
 	})

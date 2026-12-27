@@ -2,7 +2,7 @@
 
 This document records **every step taken, command executed, verified output, environment change, and pending action** so any developer, IDE, or coding agent opening `d:\projects\swe project` has complete context without guessing.
 
-> **Status:** Phases 0–9 **complete, hardened after independent code reviews, pushed, and CI/E2E-verified green** (`ci.yml`, `demo-integration.yml`, `phase2-e2e.yml` through `phase9-e2e.yml`). Ready for Phase 10 (React dashboard in `live` API + `static-demo` GitHub Pages mode). Public GitHub repo live at `https://github.com/pratyush122/faultline-backend-reliability` with sole contributor `pratyush122` (`Pratyush Mishra`).
+> **Status:** All 12 phases (0–12) **complete, independently reviewed, pushed, and CI/E2E/Security/Fuzz/Release-verified green** (`v1.0.0` released; `v1.0.1` whole-repo bug-fix pass in progress). Public GitHub repo live at `https://github.com/pratyush122/faultline-backend-reliability` with sole contributor `pratyush122` (`Pratyush Mishra`). Live dashboard: `https://pratyush122.github.io/faultline-backend-reliability/`.
 
 ---
 

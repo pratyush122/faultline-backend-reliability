@@ -475,7 +475,7 @@ func RunDeploy(ctx context.Context, opts DeployOptions, rt domain.Runtime) (Depl
 	var completedLatencies []int64
 	summary := domain.DeploySummary{
 		Signal:               sigLabel,
-		AppStateObserved:     hasState && appState.Status != "running",
+		AppStateObserved:     hasState && appState.Status != "running" && appState.Status != "created" && appState.Status != "restarting",
 		AppExitCode:          appState.ExitCode,
 		AppOOMKilled:         appState.OOMKilled,
 		DrainDurationMS:      drainDurMS,

@@ -377,8 +377,12 @@ func (m *Manager) initDatabases(ctx context.Context) error {
 		{"create user checkout_app", fmt.Sprintf(`CREATE USER %s WITH PASSWORD '%s'`, pgCheckoutUser, pgCheckoutPass)},
 		{"create user payment_app", fmt.Sprintf(`CREATE USER %s WITH PASSWORD '%s'`, pgPaymentUser, pgPaymentPass)},
 		{"create user faultline_ro", fmt.Sprintf(`CREATE USER %s WITH PASSWORD '%s'`, pgROUser, pgROPass)},
+		{"revoke public checkout_db", `REVOKE CONNECT ON DATABASE checkout_db FROM PUBLIC`},
+		{"revoke public payment_db", `REVOKE CONNECT ON DATABASE payment_db FROM PUBLIC`},
 		{"grant checkout_db", fmt.Sprintf(`GRANT ALL PRIVILEGES ON DATABASE checkout_db TO %s`, pgCheckoutUser)},
 		{"grant payment_db", fmt.Sprintf(`GRANT ALL PRIVILEGES ON DATABASE payment_db TO %s`, pgPaymentUser)},
+		{"grant ro checkout_db", fmt.Sprintf(`GRANT CONNECT ON DATABASE checkout_db TO %s`, pgROUser)},
+		{"grant ro payment_db", fmt.Sprintf(`GRANT CONNECT ON DATABASE payment_db TO %s`, pgROUser)},
 		{"set faultline_ro read_only", fmt.Sprintf(`ALTER ROLE %s SET default_transaction_read_only = on`, pgROUser)},
 		{"set faultline_ro statement_timeout", fmt.Sprintf(`ALTER ROLE %s SET statement_timeout = '5s'`, pgROUser)},
 	}
@@ -624,7 +628,7 @@ func fetchProxyEvents(ctx context.Context, baseURL, token string) ([]domain.Even
 		return nil, fmt.Errorf("fetch proxy events: status %d", resp.StatusCode)
 	}
 	var events []domain.Event
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&events); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 32<<20)).Decode(&events); err != nil {
 		return nil, err
 	}
 	return events, nil
@@ -835,7 +839,12 @@ func (m *Manager) InspectContainers(ctx context.Context) []domain.ContainerState
 
 func waitHTTPReady(ctx context.Context, rawURL, bearerToken string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
-	hc := &http.Client{Timeout: 2 * time.Second}
+	hc := &http.Client{
+		Timeout: 2 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	var lastErr error
 	for {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
@@ -847,6 +856,7 @@ func waitHTTPReady(ctx context.Context, rawURL, bearerToken string, timeout time
 		}
 		resp, err := hc.Do(req)
 		if err == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
 				return nil

@@ -71,6 +71,7 @@ def run_migrations(conn_pool: ConnectionPool) -> None:
     sql = MIGRATION_PATH.read_text(encoding="utf-8")
     with conn_pool.connection() as conn:
         with conn.transaction():
+            conn.execute("SELECT pg_advisory_xact_lock(7421002)")
             conn.execute(sql)
 
 

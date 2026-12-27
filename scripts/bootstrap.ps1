@@ -23,6 +23,8 @@ $envVars = @{
   GOCACHE          = 'D:\caches\go-build'
   npm_config_cache = 'D:\caches\npm'
   PIP_CACHE_DIR    = 'D:\caches\pip'
+  TMP              = 'D:\tmp'
+  TEMP             = 'D:\tmp'
 }
 foreach ($kv in $envVars.GetEnumerator()) {
   [Environment]::SetEnvironmentVariable($kv.Key, $kv.Value, 'User')

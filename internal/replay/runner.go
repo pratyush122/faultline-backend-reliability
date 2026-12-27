@@ -167,19 +167,19 @@ func Reproduce(ctx context.Context, art *Artifact, opts ReplayOptions, runFn Run
 }
 
 func finalizeReplayResult(res *ReplayResult, origSig string) {
-	if res.Attempts > 0 {
-		res.FlakinessRate = float64(res.Reproduced) / float64(res.Attempts)
-	} else {
+	validAttempts := res.Attempts - res.InfraErrors
+	if res.Attempts == 0 || validAttempts <= 0 {
 		res.FlakinessRate = 0
 		res.Classification = "inconclusive"
 		return
 	}
+	res.FlakinessRate = float64(res.Reproduced) / float64(validAttempts)
 
 	if origSig == "none" {
 		switch {
-		case res.Reproduced == res.Attempts && res.InfraErrors == 0:
+		case res.Reproduced == validAttempts && res.InfraErrors == 0:
 			res.Classification = "passed"
-		case res.InfraErrors > 0 && res.Reproduced == 0:
+		case res.Reproduced == validAttempts && res.InfraErrors > 0:
 			res.Classification = "inconclusive"
 		default:
 			res.Classification = "regressed"
@@ -188,11 +188,11 @@ func finalizeReplayResult(res *ReplayResult, origSig string) {
 	}
 
 	switch {
-	case res.Reproduced == res.Attempts:
+	case res.Reproduced == validAttempts && res.InfraErrors == 0:
 		res.Classification = "reproduced"
-	case res.Reproduced > 0 && res.Reproduced < res.Attempts:
+	case res.Reproduced > 0:
 		res.Classification = "flaky"
-	case res.Reproduced == 0 && res.InfraErrors > 0:
+	case res.InfraErrors > 0:
 		res.Classification = "inconclusive"
 	default:
 		res.Classification = "not_reproduced"

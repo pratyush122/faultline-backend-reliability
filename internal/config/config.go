@@ -49,9 +49,16 @@ var (
 		"ENV":                            {},
 		"IFS":                            {},
 		"LD_PRELOAD":                     {},
+		"LD_AUDIT":                       {},
 		"LD_LIBRARY_PATH":                {},
+		"GLIBC_TUNABLES":                 {},
+		"BASH_ENV":                       {},
 		"PYTHONPATH":                     {},
+		"PYTHONSTARTUP":                  {},
+		"PERL5OPT":                       {},
+		"RUBYOPT":                        {},
 		"NODE_OPTIONS":                   {},
+		"NODE_PATH":                      {},
 		"HTTP_PROXY":                     {},
 		"HTTPS_PROXY":                    {},
 		"NO_PROXY":                       {},
@@ -394,6 +401,18 @@ func validateSemantics(cfg *Config) error {
 		if f.Component == "payment_proxy" && cfg.Dependencies.Payment == nil {
 			return errors.New("dependencies.payment is required when fault.component is payment_proxy")
 		}
+		if f.Component == "postgres_proxy" && (f.Match != nil || f.HTTPStatus != 0) {
+			return errors.New("fault.match and fault.http_status are not supported for postgres_proxy")
+		}
+	}
+	for k, v := range cfg.Scenario.Request.Headers {
+		if strings.ContainsAny(k, "\r\n\x00") || strings.ContainsAny(v, "\r\n\x00") {
+			return fmt.Errorf("scenario.request.headers[%q] contains invalid control characters", k)
+		}
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "host", "content-length", "transfer-encoding", "connection":
+			return fmt.Errorf("scenario.request.headers cannot override transport header %q", k)
+		}
 	}
 
 	return nil
@@ -469,8 +488,10 @@ func ValidateDeployConfig(cfg *Config) error {
 func checkSafePath(field, p string) error {
 	lower := strings.ToLower(p)
 	if strings.Contains(p, "..") || strings.Contains(p, "\\") || strings.HasPrefix(p, "//") ||
-		strings.Contains(lower, "%2e%2e") || strings.Contains(lower, "%5c") ||
-		strings.ContainsAny(p, "\r\n") {
+		strings.Contains(lower, "%2e%2e") || strings.Contains(lower, "%2e.") ||
+		strings.Contains(lower, ".%2e") || strings.Contains(lower, "%5c") ||
+		strings.Contains(lower, "%2f%2f") || strings.Contains(lower, "%00") ||
+		strings.ContainsAny(p, "\r\n\x00#") {
 		return fmt.Errorf("%s contains unsafe path sequence: %q", field, p)
 	}
 	return nil

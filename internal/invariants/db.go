@@ -123,7 +123,7 @@ func ValidateSingleStatement(sql string) error {
 			i++
 			continue
 		}
-		if (ch == 'E' || ch == 'e') && i+1 < len(trimmed) && trimmed[i+1] == '\'' {
+		if (ch == 'E' || ch == 'e') && i+1 < len(trimmed) && trimmed[i+1] == '\'' && (i == 0 || !isWordPart(trimmed[i-1])) {
 			inEscapeQuote = true
 			i++
 			continue
@@ -152,6 +152,10 @@ func ValidateSingleStatement(sql string) error {
 		}
 	}
 	return nil
+}
+
+func isWordPart(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
 }
 
 func isDollarTag(tag string) bool {

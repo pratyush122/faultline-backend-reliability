@@ -187,14 +187,36 @@ export function RunDetailsPage({
               <MetricMini label="Signal" value={run.deploy.signal} />
               <MetricMini
                 label="App exit"
-                value={run.deploy.app_state_observed ? String(run.deploy.app_exit_code) : 'unobserved'}
+                value={
+                  !run.deploy.app_state_observed
+                    ? 'unobserved'
+                    : run.deploy.app_oom_killed
+                      ? `${run.deploy.app_exit_code} (OOM)`
+                      : String(run.deploy.app_exit_code)
+                }
                 danger={
                   run.deploy.app_state_observed &&
                   (run.deploy.app_exit_code !== 0 || run.deploy.app_oom_killed)
                 }
               />
-              <MetricMini label="Drain" value={`${run.deploy.drain_duration_ms} ms`} />
-              <MetricMini label="Readiness gap" value={`${run.deploy.readiness_gap_ms} ms`} />
+              <MetricMini
+                label="Drain"
+                value={
+                  run.deploy.drain_timeout_exceeded
+                    ? `${run.deploy.drain_duration_ms}ms (timeout)`
+                    : `${run.deploy.drain_duration_ms} ms`
+                }
+                danger={run.deploy.drain_timeout_exceeded}
+              />
+              <MetricMini
+                label="Readiness gap"
+                value={
+                  run.deploy.readiness_unrestored
+                    ? 'unrestored'
+                    : `${run.deploy.readiness_gap_ms} ms`
+                }
+                danger={run.deploy.readiness_unrestored}
+              />
               <MetricMini
                 label="In-flight lost"
                 value={`${run.deploy.in_flight_interrupted}/${run.deploy.in_flight_at_shutdown}`}

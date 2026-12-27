@@ -306,7 +306,11 @@ func Minimize(ctx context.Context, art *replay.Artifact, opts Options, runFn rep
 		}
 	}
 	if res.ConfirmAttempts > 0 && res.Confirmed == 0 {
-		res.Status = "unconfirmed"
+		if res.InfraErrors >= res.ConfirmAttempts {
+			res.Status = "inconclusive"
+		} else {
+			res.Status = "unconfirmed"
+		}
 	}
 
 	return res, nil

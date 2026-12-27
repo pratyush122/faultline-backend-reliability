@@ -14,11 +14,12 @@ function isNonLoopbackHTTP(raw: string): boolean {
   if (!safe) return false;
   try {
     const u = new URL(safe);
+    const host = u.hostname.replace(/^\[|\]$/g, '');
     return (
       u.protocol === 'http:' &&
-      u.hostname !== '127.0.0.1' &&
-      u.hostname !== 'localhost' &&
-      u.hostname !== '::1'
+      host !== '127.0.0.1' &&
+      host !== 'localhost' &&
+      host !== '::1'
     );
   } catch {
     return false;

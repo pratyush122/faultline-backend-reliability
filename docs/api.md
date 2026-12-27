@@ -60,4 +60,4 @@ Base path: `/api/v1` · Strict JSON (`1 MiB` max body, unknown fields rejected) 
 | `POST` | `/api/v1/github/installations/{id}/sync` | API | Refresh installation status timestamp |
 | `GET` | `/api/v1/audit-logs` | API | Recent immutable audit trail (`limit`, `offset`) |
 
-Rate limiting: `cmd/api` enables a bounded-memory per-IP token bucket (`-rate-limit-rps`, default `20`, burst `40`, `0` disables). `/health/live` and `/health/ready` remain exempt; throttled callers receive `429 Too Many Requests` with `Retry-After: 1`. Security headers `X-Request-Id`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store` are set on all responses.
+Rate limiting: `cmd/api` enables a bounded-memory per-IP token bucket (`-rate-limit-rps`, default `20`, burst `40`, `0` disables). `/health/live` and `/health/ready` remain exempt; throttled callers receive `429 Too Many Requests` with `Retry-After` (`max(1, ceil(1/rps))` seconds). Security headers `X-Request-Id`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store` are set on all responses.

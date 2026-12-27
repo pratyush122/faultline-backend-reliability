@@ -26,7 +26,7 @@ import (
 	"github.com/pratyush122/faultline-backend-reliability/internal/sandbox"
 )
 
-const Version = "1.0.0"
+const Version = "1.0.1"
 
 const defaultConfigTemplate = `version: "1"
 project:
@@ -493,6 +493,7 @@ func cmdPRReport(args []string, stdout, stderr io.Writer) int {
 	prNum := fs.Int("pr", 0, "Pull request number")
 	commitSHA := fs.String("commit", "", "Commit SHA pinned to the report")
 	post := fs.Bool("post", false, "Upsert the comment via GitHub API (reads GITHUB_TOKEN from env)")
+	authorLogin := fs.String("author", "github-actions[bot]", "Only update existing PR comments authored by this login (empty disables check)")
 	apiBase := fs.String("github-api-url", "", "Optional GitHub API base URL (defaults to https://api.github.com)")
 	if err := fs.Parse(args); err != nil {
 		return domain.ExitInvalidInput
@@ -521,8 +522,18 @@ func cmdPRReport(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	const maxReportBytes = 16 << 20 // 16 MiB per report file
+	const (
+		maxReportBytes     = 16 << 20 // 16 MiB per report file
+		maxTotalReportSize = 64 << 20 // 64 MiB aggregate across all reports
+		maxReportFiles     = 100
+	)
+	if fs.NArg() > maxReportFiles {
+		fmt.Fprintf(stderr, "too many report files (%d > %d)\n", fs.NArg(), maxReportFiles)
+		return domain.ExitInvalidInput
+	}
 	reps := make([]*domain.RunReport, 0, fs.NArg())
+	seenIDs := make(map[string]struct{}, fs.NArg())
+	var totalBytes int64
 	for _, p := range fs.Args() {
 		f, err := os.Open(p)
 		if err != nil {
@@ -539,11 +550,25 @@ func cmdPRReport(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "report %q exceeds %d bytes\n", p, maxReportBytes)
 			return domain.ExitInvalidInput
 		}
+		totalBytes += int64(len(data))
+		if totalBytes > maxTotalReportSize {
+			fmt.Fprintf(stderr, "aggregate report size exceeds %d bytes\n", maxTotalReportSize)
+			return domain.ExitInvalidInput
+		}
 		var rep domain.RunReport
 		if err := json.Unmarshal(data, &rep); err != nil {
 			fmt.Fprintf(stderr, "parse report %q failed: %v\n", p, err)
 			return domain.ExitInvalidInput
 		}
+		if rep.SchemaVersion != "1" || strings.TrimSpace(rep.RunID) == "" {
+			fmt.Fprintf(stderr, "report %q must have schema_version \"1\" and non-empty run_id\n", p)
+			return domain.ExitInvalidInput
+		}
+		if _, dup := seenIDs[rep.RunID]; dup {
+			fmt.Fprintf(stderr, "duplicate run_id %q in report inputs\n", rep.RunID)
+			return domain.ExitInvalidInput
+		}
+		seenIDs[rep.RunID] = struct{}{}
 		reps = append(reps, &rep)
 	}
 
@@ -568,9 +593,10 @@ func cmdPRReport(args []string, stdout, stderr io.Writer) int {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		res, err := gh.UpsertPRComment(ctx, gh.ClientConfig{
-			BaseURL:    *apiBase,
-			Token:      os.Getenv("GITHUB_TOKEN"),
-			Repository: *repo,
+			BaseURL:     *apiBase,
+			Token:       os.Getenv("GITHUB_TOKEN"),
+			Repository:  *repo,
+			AuthorLogin: *authorLogin,
 		}, *prNum, md)
 		if err != nil {
 			fmt.Fprintf(stderr, "post PR comment failed: %v\n", err)
@@ -654,7 +680,7 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 		checks = append(checks, probeCommand("wsl", false, "wsl", "--status"))
 	}
 
-	fmt.Fprintln(stdout, "Faultline Doctor (v1.0.0)")
+	fmt.Fprintln(stdout, "Faultline Doctor (v1.0.1)")
 	fmt.Fprintln(stdout, "--------------------------")
 	failedRequired := false
 	for _, c := range checks {

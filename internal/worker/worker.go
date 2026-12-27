@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/pratyush122/faultline-backend-reliability/internal/artifacts"
 	"github.com/pratyush122/faultline-backend-reliability/internal/domain"
 	"github.com/pratyush122/faultline-backend-reliability/internal/queue"
@@ -224,6 +225,12 @@ func (w *Worker) listenLoop(ctx context.Context, wakeCh chan<- struct{}) {
 			cancel()
 		}
 		conn.Release()
+		if broken && ctx.Err() == nil {
+			select {
+			case <-ctx.Done():
+			case <-time.After(1 * time.Second):
+			}
+		}
 	}
 }
 
@@ -236,6 +243,11 @@ func (w *Worker) processJob(parentCtx context.Context, cj *queue.ClaimedJob) {
 	}
 
 	if err := w.store.StartJob(parentCtx, cj.Job, w.opts.LeaseDuration); err != nil {
+		if parentCtx.Err() != nil && !errors.Is(err, queue.ErrLeaseLost) {
+			finCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = w.store.RequeueOnShutdown(finCtx, cj.Job, "worker shutting down before start; requeued")
+		}
 		w.logger.Warn("start job rejected", "job_id", cj.Job.ID, "fence_token", cj.Job.FenceToken, "error", telemetry.SafeError(err))
 		return
 	}
@@ -251,7 +263,11 @@ func (w *Worker) processJob(parentCtx context.Context, cj *queue.ClaimedJob) {
 	if err != nil {
 		finCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = w.store.FailJob(finCtx, cj.Job, "create job temp dir: "+telemetry.SafeError(err), false, false, w.opts.BaseBackoff)
+		if parentCtx.Err() != nil {
+			_ = w.store.RequeueOnShutdown(finCtx, cj.Job, "worker shutting down; requeued")
+		} else {
+			_ = w.store.FailJob(finCtx, cj.Job, "create job temp dir: "+telemetry.SafeError(err), false, false, w.opts.BaseBackoff)
+		}
 		return
 	}
 	// Owned by Worker so artifacts survive until after fenced ingestion completes.
@@ -330,13 +346,16 @@ func (w *Worker) processJob(parentCtx context.Context, cj *queue.ClaimedJob) {
 			Report:    rep,
 			Artifacts: storedArts,
 		}); err != nil {
-			if w.opts.ArtifactStore != nil && len(storedArts) > 0 {
+			var pgErr *pgconn.PgError
+			definitePreCommit := errors.Is(err, queue.ErrLeaseLost) || errors.Is(err, queue.ErrInvalidInput) || errors.As(err, &pgErr)
+			// Never delete staged artifacts on ambiguous timeout/transport errors where tx.Commit may already have succeeded.
+			if definitePreCommit && w.opts.ArtifactStore != nil && len(storedArts) > 0 {
 				_ = w.opts.ArtifactStore.DeleteFenceDir(cj.RunID, cj.Job.FenceToken)
 			}
 			if errors.Is(err, queue.ErrLeaseLost) {
 				w.logger.Warn("complete job fenced out (ErrLeaseLost)", "job_id", cj.Job.ID, "fence_token", cj.Job.FenceToken)
 			} else {
-				w.logger.Error("complete job failed", "job_id", cj.Job.ID, "error", telemetry.SafeError(err))
+				w.logger.Error("complete job failed", "job_id", cj.Job.ID, "ambiguous_commit", !definitePreCommit, "error", telemetry.SafeError(err))
 			}
 			return
 		}

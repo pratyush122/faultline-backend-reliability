@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -49,33 +50,90 @@ func isJSONNull(raw json.RawMessage) bool {
 	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
 }
 
-// rejectSensitiveConfigSecrets prevents storing plaintext credentials inside scenario or run configs.
+// ValidateNoConfigSecrets rejects plaintext credentials inside scenario configs (headers, nested body maps/slices, path queries).
+func ValidateNoConfigSecrets(cfg *config.Config) error {
+	return rejectSensitiveConfigSecrets(cfg)
+}
+
 func rejectSensitiveConfigSecrets(cfg *config.Config) error {
 	if cfg == nil {
 		return nil
+	}
+	if p := cfg.Scenario.Request.Path; p != "" {
+		if u, err := url.Parse(p); err == nil {
+			for k, vals := range u.Query() {
+				if telemetry.IsSensitiveKey(k) {
+					for _, v := range vals {
+						if strings.TrimSpace(v) != "" && v != telemetry.RedactedValue {
+							return fmt.Errorf("%w: sensitive query parameter %q must not contain a literal secret", ErrInvalidInput, k)
+						}
+					}
+				}
+			}
+		}
+		if telemetry.RedactDSN(p) != p {
+			return fmt.Errorf("%w: request.path must not contain embedded credentials or bearer tokens", ErrInvalidInput)
+		}
 	}
 	for k, v := range cfg.Scenario.Request.Headers {
 		if telemetry.IsSensitiveKey(k) && strings.TrimSpace(v) != "" && v != telemetry.RedactedValue {
 			return fmt.Errorf("%w: sensitive header %q must not contain a literal secret", ErrInvalidInput, k)
 		}
+		if telemetry.RedactDSN(v) != v {
+			return fmt.Errorf("%w: header %q must not contain embedded credentials or bearer tokens", ErrInvalidInput, k)
+		}
 	}
-	return scanSensitiveBodyMap(cfg.Scenario.Request.Body)
+	return scanSensitiveAny(cfg.Scenario.Request.Body, "")
 }
 
-func scanSensitiveBodyMap(m map[string]any) error {
-	for k, v := range m {
-		if telemetry.IsSensitiveKey(k) {
-			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" && s != telemetry.RedactedValue {
-				return fmt.Errorf("%w: sensitive request body field %q must not contain a literal secret", ErrInvalidInput, k)
+func scanSensitiveAny(v any, key string) error {
+	if key != "" && telemetry.IsSensitiveKey(key) {
+		switch t := v.(type) {
+		case nil:
+		case string:
+			if strings.TrimSpace(t) != "" && t != telemetry.RedactedValue {
+				return fmt.Errorf("%w: sensitive field %q must not contain a literal secret", ErrInvalidInput, key)
+			}
+		case bool, float64, int, int64, json.Number:
+			return fmt.Errorf("%w: sensitive field %q must not contain a literal secret", ErrInvalidInput, key)
+		}
+	}
+	switch t := v.(type) {
+	case string:
+		if telemetry.RedactDSN(t) != t {
+			return fmt.Errorf("%w: field %q must not contain embedded credentials or bearer tokens", ErrInvalidInput, key)
+		}
+	case map[string]any:
+		for k, val := range t {
+			if err := scanSensitiveAny(val, k); err != nil {
+				return err
 			}
 		}
-		if sub, ok := v.(map[string]any); ok {
-			if err := scanSensitiveBodyMap(sub); err != nil {
+	case []any:
+		for _, item := range t {
+			if err := scanSensitiveAny(item, key); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+func validateProjectRepoAndConfig(repoURL string, cfg json.RawMessage) error {
+	if trimmed := strings.TrimSpace(repoURL); trimmed != "" {
+		u, err := url.Parse(trimmed)
+		if err != nil {
+			return fmt.Errorf("%w: invalid repository_url", ErrInvalidInput)
+		}
+		if u.User != nil {
+			return fmt.Errorf("%w: repository_url must not contain embedded credentials", ErrInvalidInput)
+		}
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(cfg, &obj); err != nil || obj == nil {
+		return fmt.Errorf("%w: project config must be a JSON object", ErrInvalidInput)
+	}
+	return scanSensitiveAny(obj, "")
 }
 
 // CreateProject persists a new project with a validated slug name.
@@ -96,6 +154,9 @@ func (s *Store) CreateProject(ctx context.Context, name, repoURL, defaultBranch 
 	}
 	if !json.Valid(cfg) {
 		return nil, fmt.Errorf("%w: project config must be valid JSON", ErrInvalidInput)
+	}
+	if err := validateProjectRepoAndConfig(repoURL, cfg); err != nil {
+		return nil, err
 	}
 	id, err := NewUUID()
 	if err != nil {

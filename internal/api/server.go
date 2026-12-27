@@ -193,14 +193,6 @@ func (s *Server) wrapMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		r = r.WithContext(context.WithValue(r.Context(), requestIDContextKey{}, reqID))
 
-		if s.limiter != nil && r.URL.Path != "/health/live" && r.URL.Path != "/health/ready" {
-			if !s.limiter.allow(clientIP(r)) {
-				w.Header().Set("Retry-After", s.limiter.retryAfterHeader())
-				s.writeError(w, r, http.StatusTooManyRequests, "rate_limited", "too many requests")
-				return
-			}
-		}
-
 		if len(s.origins) > 0 {
 			w.Header().Add("Vary", "Origin")
 			if origin := r.Header.Get("Origin"); origin != "" {
@@ -213,6 +205,14 @@ func (s *Server) wrapMiddleware(next http.Handler) http.Handler {
 						return
 					}
 				}
+			}
+		}
+
+		if s.limiter != nil && r.URL.Path != "/health/live" && r.URL.Path != "/health/ready" {
+			if !s.limiter.allow(clientIP(r)) {
+				w.Header().Set("Retry-After", s.limiter.retryAfterHeader())
+				s.writeError(w, r, http.StatusTooManyRequests, "rate_limited", "too many requests")
+				return
 			}
 		}
 
@@ -268,7 +268,8 @@ func (s *Server) writeStoreError(w http.ResponseWriter, r *http.Request, err err
 	case errors.Is(err, queue.ErrInvalidInput), errors.Is(err, queue.ErrInvalidUUID):
 		s.writeError(w, r, http.StatusBadRequest, "invalid_input", err.Error())
 	default:
-		s.writeError(w, r, http.StatusInternalServerError, "internal_error", telemetry.SafeError(err))
+		s.logger.Error("control-plane store error", "request_id", w.Header().Get("X-Request-Id"), "error", telemetry.SafeError(err))
+		s.writeError(w, r, http.StatusInternalServerError, "internal_error", "internal server error")
 	}
 }
 
@@ -306,12 +307,14 @@ func (s *Server) audit(r *http.Request, actor, action, targetType, targetID stri
 	ctx := context.Background()
 	reqID := ""
 	if r != nil {
-		ctx = r.Context()
+		ctx = context.WithoutCancel(r.Context())
 		if v, ok := ctx.Value(requestIDContextKey{}).(string); ok {
 			reqID = v
 		}
 	}
-	if err := s.cfg.Store.RecordAudit(ctx, actor, action, targetType, targetID, reqID, meta); err != nil {
+	auditCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if err := s.cfg.Store.RecordAudit(auditCtx, actor, action, targetType, targetID, reqID, meta); err != nil {
 		s.logger.Warn("audit log write failed", "action", action, "target_type", targetType, "error", telemetry.SafeError(err))
 	}
 }

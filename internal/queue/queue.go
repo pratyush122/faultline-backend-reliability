@@ -198,8 +198,34 @@ func (s *Store) StartJob(ctx context.Context, j Job, leaseDur time.Duration) err
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var runStatus string
-	if err := tx.QueryRow(ctx, `SELECT status FROM test_runs WHERE id = $1::uuid FOR UPDATE`, j.RunID).Scan(&runStatus); err != nil {
+	var cancelRequested bool
+	if err := tx.QueryRow(ctx, `SELECT status, cancel_requested FROM test_runs WHERE id = $1::uuid FOR UPDATE`, j.RunID).Scan(&runStatus, &cancelRequested); err != nil {
 		return err
+	}
+	if cancelRequested || runStatus == RunCancelled {
+		if _, err := tx.Exec(ctx, `
+			UPDATE jobs
+			SET status = 'cancelled',
+			    lease_expires_at = NULL,
+			    last_error = 'cancelled before start',
+			    updated_at = now()
+			WHERE id = $1::uuid
+			  AND status = 'leased'
+			  AND lease_owner = $2
+			  AND lease_token = $3::uuid
+			  AND fence_token = $4
+		`, j.ID, *j.LeaseOwner, *j.LeaseToken, j.FenceToken); err != nil {
+			return err
+		}
+		if runStatus == RunQueued || runStatus == RunRunning {
+			if _, err := tx.Exec(ctx, `UPDATE test_runs SET status = 'cancelled', finished_at = COALESCE(finished_at, now()) WHERE id = $1::uuid`, j.RunID); err != nil {
+				return err
+			}
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return err
+		}
+		return ErrLeaseLost
 	}
 
 	tag, err := tx.Exec(ctx, `
@@ -263,9 +289,11 @@ func (s *Store) RenewLease(ctx context.Context, j Job, leaseDur time.Duration) (
 	}
 	if _, err := s.pool.Exec(ctx, `
 		UPDATE workers
-		SET last_heartbeat = now()
-		WHERE id = $1 AND status <> 'OFFLINE'
-	`, *j.LeaseOwner); err != nil {
+		SET status = CASE WHEN status = 'DRAINING' THEN 'DRAINING' ELSE 'BUSY' END,
+		    current_job_id = $2::uuid,
+		    last_heartbeat = now()
+		WHERE id = $1
+	`, *j.LeaseOwner, j.ID); err != nil {
 		return cancelRequested, nil
 	}
 	return cancelRequested, nil
@@ -312,8 +340,45 @@ func (s *Store) CompleteJob(ctx context.Context, j Job, payload ReportPayload) e
 
 	// Lock test_runs before jobs to prevent lock-order deadlocks with CancelRun.
 	var runIDLock string
-	if err := tx.QueryRow(ctx, `SELECT id::text FROM test_runs WHERE id = $1::uuid FOR UPDATE`, j.RunID).Scan(&runIDLock); err != nil {
+	var cancelRequested bool
+	var runStatus string
+	if err := tx.QueryRow(ctx, `SELECT id::text, status, cancel_requested FROM test_runs WHERE id = $1::uuid FOR UPDATE`, j.RunID).Scan(&runIDLock, &runStatus, &cancelRequested); err != nil {
 		return err
+	}
+	if cancelRequested || runStatus == RunCancelled {
+		tag, err := tx.Exec(ctx, `
+			UPDATE jobs
+			SET status = 'cancelled',
+			    lease_expires_at = NULL,
+			    last_error = 'cancelled before completion',
+			    updated_at = now()
+			WHERE id = $1::uuid
+			  AND status IN ('leased', 'running')
+			  AND lease_owner = $2
+			  AND lease_token = $3::uuid
+			  AND fence_token = $4
+		`, j.ID, *j.LeaseOwner, *j.LeaseToken, j.FenceToken)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return ErrLeaseLost
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE test_runs
+			SET status = 'cancelled',
+			    finished_at = COALESCE(finished_at, now())
+			WHERE id = $1::uuid AND status IN ('queued', 'running')
+		`, j.RunID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE workers SET status = 'ONLINE', current_job_id = NULL, last_heartbeat = now() WHERE id = $1 AND current_job_id = $2::uuid`, *j.LeaseOwner, j.ID); err != nil {
+			return err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return err
+		}
+		return ErrLeaseLost
 	}
 
 	tag, err := tx.Exec(ctx, `

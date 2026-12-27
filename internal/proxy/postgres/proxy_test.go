@@ -519,8 +519,11 @@ func TestProxyExtendedPipelineErrorResync(t *testing.T) {
 		t.Fatalf("errored pipeline should not commit, got %d", fp.committed.Load())
 	}
 
-	// Pipeline 2: fresh COMMIT must still trigger C06 accurately (FIFO stayed synchronized!).
+	// Pipeline 2: open a real transaction, then COMMIT must still trigger C06 accurately (FIFO stayed synchronized!).
 	buf = nil
+	buf, _ = (&pgproto3.Parse{Name: "p3b", Query: "BEGIN"}).Encode(buf)
+	buf, _ = (&pgproto3.Bind{PreparedStatement: "p3b"}).Encode(buf)
+	buf, _ = (&pgproto3.Execute{}).Encode(buf)
 	buf, _ = (&pgproto3.Parse{Name: "p3", Query: "COMMIT"}).Encode(buf)
 	buf, _ = (&pgproto3.Bind{PreparedStatement: "p3"}).Encode(buf)
 	buf, _ = (&pgproto3.Execute{}).Encode(buf)
@@ -603,10 +606,19 @@ func TestProxyControlAuthAndHoldForTrigger(t *testing.T) {
 
 	clientErr := make(chan error, 1)
 	go func() {
-		q, _ := (&pgproto3.Query{String: "COMMIT"}).Encode(nil)
+		q, _ := (&pgproto3.Query{String: "BEGIN; COMMIT"}).Encode(nil)
 		_, _ = c.Write(q)
-		_, err := ReadTypedFrame(br, DefaultMaxMessageBytes)
-		clientErr <- err
+		for {
+			f, err := ReadTypedFrame(br, DefaultMaxMessageBytes)
+			if err != nil {
+				clientErr <- err
+				return
+			}
+			if f.Type == 'Z' {
+				clientErr <- nil
+				return
+			}
+		}
 	}()
 
 	req, _ := http.NewRequest(http.MethodGet, ctrlSrv.URL+"/trigger/wait?timeout=2s", nil)

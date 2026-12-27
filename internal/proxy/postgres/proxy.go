@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	mrand "math/rand/v2"
 	"net"
 	"net/http"
@@ -83,7 +84,7 @@ func (r *FaultRule) Validate() error {
 			return fmt.Errorf("hold_timeout must be in (0, %s], got %q", MaxDelayDuration, r.HoldTimeout)
 		}
 	}
-	if r.Probability < 0 || r.Probability > 1 {
+	if math.IsNaN(r.Probability) || r.Probability < 0 || r.Probability > 1 {
 		return fmt.Errorf("probability must be in [0, 1], got %v", r.Probability)
 	}
 	return nil
@@ -329,6 +330,8 @@ func (p *Proxy) Disarm() { p.armed.Store(false) }
 
 // Serve accepts client connections on ln until Shutdown or ln close.
 func (p *Proxy) Serve(ln net.Listener) error {
+	const maxConcurrentConns = 128
+	sem := make(chan struct{}, maxConcurrentConns)
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -336,6 +339,13 @@ func (p *Proxy) Serve(ln net.Listener) error {
 				return nil
 			}
 			return err
+		}
+		select {
+		case sem <- struct{}{}:
+		default:
+			_ = conn.Close()
+			p.recordEvent("connection_limit_reached", "", map[string]any{"max_conns": maxConcurrentConns})
+			continue
 		}
 		p.mu.Lock()
 		p.connCounter++
@@ -346,6 +356,7 @@ func (p *Proxy) Serve(ln net.Listener) error {
 
 		p.sessWG.Add(1)
 		go func(c net.Conn, id string) {
+			defer func() { <-sem }()
 			defer p.sessWG.Done()
 			defer p.untrackConn(c)
 			p.handleConnection(c, id)
@@ -787,13 +798,16 @@ func (p *Proxy) pumpServerToClient(sess *session, r *bufio.Reader) (resetClient 
 
 			switch effectiveKind {
 			case StmtCommit:
-				p.mu.Lock()
-				p.stats.CommitsObserved++
-				p.mu.Unlock()
-				p.recordEvent("tx_commit_ack_received", sess.id, map[string]any{"conn_id": sess.id})
-				if rule, ok := p.matchRule("after_commit_before_ack"); ok {
-					if drop, reset := p.applyFault(sess, rule, "after_commit_before_ack"); drop {
-						return reset
+				// Only real in-transaction commits increment counters or fire after_commit_before_ack.
+				if txStatus == 'T' {
+					p.mu.Lock()
+					p.stats.CommitsObserved++
+					p.mu.Unlock()
+					p.recordEvent("tx_commit_ack_received", sess.id, map[string]any{"conn_id": sess.id})
+					if rule, ok := p.matchRule("after_commit_before_ack"); ok {
+						if drop, reset := p.applyFault(sess, rule, "after_commit_before_ack"); drop {
+							return reset
+						}
 					}
 				}
 			case StmtRollback:

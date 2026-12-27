@@ -20,6 +20,9 @@ validate-examples:
 	go run ./cmd/faultline validate configs/examples/concurrent-last-item.yaml
 	go run ./cmd/faultline validate configs/examples/commit-ack-dropped.yaml
 	go run ./cmd/faultline validate configs/examples/before-commit-dropped.yaml
+	go run ./cmd/faultline validate configs/examples/deploy-sigterm-graceful.yaml
+	go run ./cmd/faultline validate configs/examples/deploy-sigterm-buggy.yaml
+	go run ./cmd/faultline validate configs/examples/deploy-sigkill.yaml
 
 doctor:
 	go run ./cmd/faultline doctor

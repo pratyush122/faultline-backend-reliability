@@ -46,12 +46,15 @@ var (
 		"cookie",
 		"card_number",
 		"card-number",
+		"cvv",
+		"cvc",
 		"private_key",
 		"private-key",
 		"client_secret",
 		"client-secret",
 		"signature",
 	}
+	bearerValueRe = regexp.MustCompile(`(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]+`)
 )
 
 // IsSensitiveKey reports whether a header or object key should be redacted.
@@ -140,10 +143,11 @@ func RedactAny(v any) any {
 	}
 }
 
-// RedactDSN masks userinfo passwords in URL/DSN substrings and libpq password=... tokens anywhere in text.
+// RedactDSN masks userinfo passwords in URL/DSN substrings, libpq password=... tokens, and Bearer tokens anywhere in text.
 func RedactDSN(s string) string {
 	out := dsnURLPattern.ReplaceAllString(s, "${1}"+RedactedValue+"${3}")
 	out = keywordPassRe.ReplaceAllString(out, "${1}"+RedactedValue)
+	out = bearerValueRe.ReplaceAllString(out, "${1}"+RedactedValue)
 	return out
 }
 

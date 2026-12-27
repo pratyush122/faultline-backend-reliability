@@ -250,6 +250,10 @@ func (s *Server) handleValidateScenario(w http.ResponseWriter, r *http.Request) 
 		s.writeJSON(w, http.StatusOK, map[string]any{"valid": false, "error": err.Error()})
 		return
 	}
+	if err := queue.ValidateNoConfigSecrets(body.Config); err != nil {
+		s.writeJSON(w, http.StatusOK, map[string]any{"valid": false, "error": err.Error()})
+		return
+	}
 	s.writeJSON(w, http.StatusOK, map[string]any{"valid": true})
 }
 
@@ -311,7 +315,8 @@ func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := json.Unmarshal(sc.Config, &resolvedCfg); err != nil {
-			s.writeError(w, r, http.StatusInternalServerError, "corrupt_scenario", err.Error())
+			s.logger.Error("corrupt scenario config JSON", "scenario_id", *body.ScenarioID, "error", telemetry.SafeError(err))
+			s.writeError(w, r, http.StatusInternalServerError, "corrupt_scenario", "stored scenario configuration is invalid")
 			return
 		}
 	}
@@ -452,7 +457,7 @@ func (s *Server) handleListRunRequests(w http.ResponseWriter, r *http.Request) {
 	var parsed struct {
 		Requests json.RawMessage `json:"requests"`
 	}
-	if err := json.Unmarshal(run.Result, &parsed); err != nil || len(parsed.Requests) == 0 {
+	if err := json.Unmarshal(run.Result, &parsed); err != nil || len(parsed.Requests) == 0 || strings.TrimSpace(string(parsed.Requests)) == "null" {
 		s.writeJSON(w, http.StatusOK, map[string]any{"requests": []any{}})
 		return
 	}
@@ -503,7 +508,8 @@ func (s *Server) handleDownloadRunArtifact(w http.ResponseWriter, r *http.Reques
 			s.writeError(w, r, http.StatusNotFound, "not_found", "artifact file missing")
 			return
 		}
-		s.writeError(w, r, http.StatusInternalServerError, "artifact_read_error", telemetry.SafeError(err))
+		s.logger.Error("artifact read error", "run_id", runID, "filename", meta.Filename, "error", telemetry.SafeError(err))
+		s.writeError(w, r, http.StatusInternalServerError, "artifact_read_error", "failed to read artifact")
 		return
 	}
 	defer rc.Close()
@@ -566,6 +572,7 @@ func (s *Server) handleRegisterWorker(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
+	s.audit(r, "worker", "worker.register", "worker", wk.ID, map[string]any{"version": wk.Version})
 	s.writeJSON(w, http.StatusOK, wk)
 }
 

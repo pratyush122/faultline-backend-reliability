@@ -24,7 +24,7 @@ import (
 	"github.com/pratyush122/faultline-backend-reliability/migrations"
 )
 
-const Version = "1.0.0"
+const Version = "1.0.1"
 
 func main() {
 	listenAddr := flag.String("listen", "127.0.0.1:8080", "HTTP listen address")
@@ -127,8 +127,12 @@ func main() {
 					} else if n > 0 {
 						logger.Info("reaped expired leases", "count", n)
 					}
-					_, _ = store.MarkStaleWorkersOffline(rCtx, *staleWorkerAfter)
 					cancel()
+					sCtx, sCancel := context.WithTimeout(ctx, 5*time.Second)
+					if _, sErr := store.MarkStaleWorkersOffline(sCtx, *staleWorkerAfter); sErr != nil && ctx.Err() == nil {
+						logger.Error("mark stale workers offline failed", "error", telemetry.SafeError(sErr))
+					}
+					sCancel()
 				}
 			}
 		}()
@@ -144,7 +148,9 @@ func main() {
 		IdleTimeout:       60 * time.Second,
 	}
 
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -154,8 +160,12 @@ func main() {
 	logger.Info("faultline api listening", "addr", *listenAddr, "version", Version)
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Error("api server exited with error", "error", telemetry.SafeError(err))
+		stop()
+		<-shutdownDone
 		os.Exit(3)
 	}
+	// Wait for in-flight HTTP handlers to finish before defer pool.Close() runs.
+	<-shutdownDone
 }
 
 func envOr(key, fallback string) string {

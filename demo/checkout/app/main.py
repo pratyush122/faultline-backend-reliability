@@ -103,6 +103,7 @@ def run_migrations(conn_pool: ConnectionPool) -> None:
     sql = MIGRATION_PATH.read_text(encoding="utf-8")
     with conn_pool.connection() as conn:
         with conn.transaction():
+            conn.execute("SELECT pg_advisory_xact_lock(7421001)")
             conn.execute(sql)
 
 
@@ -124,6 +125,20 @@ def _charge_provider(
     return get_http().post(f"{PAYMENT_API_URL}/charges", json=body, headers=headers)
 
 
+def _valid_charge_payload(obj: Any) -> bool:
+    if not isinstance(obj, dict):
+        return False
+    status = obj.get("status")
+    cid = obj.get("id")
+    if status not in {"succeeded", "declined"} or not isinstance(cid, str):
+        return False
+    try:
+        uuid.UUID(cid)
+    except ValueError:
+        return False
+    return True
+
+
 def _lookup_provider_charge(provider_key: str) -> dict[str, Any] | None:
     resp = get_http().get(f"{PAYMENT_API_URL}/charges", params={"idempotency_key": provider_key})
     if resp.status_code != 200:
@@ -132,9 +147,25 @@ def _lookup_provider_charge(provider_key: str) -> dict[str, Any] | None:
         items = resp.json()
     except ValueError:
         return None
-    if isinstance(items, list) and len(items) > 0:
+    if isinstance(items, list) and len(items) > 0 and _valid_charge_payload(items[0]):
         return items[0]
     return None
+
+
+def _clear_lease_if_owned(conn_pool: ConnectionPool, idem_key: str, lease_until: Any, last_error: str) -> None:
+    with conn_pool.connection() as conn:
+        with conn.transaction():
+            conn.execute(
+                """
+                UPDATE checkout_requests
+                SET status = 'RECONCILIATION_REQUIRED', last_error = %s,
+                    processing_lease_until = NULL, updated_at = now()
+                WHERE idempotency_key = %s
+                  AND status IN ('PAYMENT_PENDING', 'RECONCILIATION_REQUIRED')
+                  AND processing_lease_until IS NOT DISTINCT FROM %s
+                """,
+                (last_error, idem_key, lease_until),
+            )
 
 
 def _reconcile_and_finish(
@@ -148,6 +179,7 @@ def _reconcile_and_finish(
     provider_key = row["provider_idempotency_key"]
     status = row["status"]
     charge_id = row["charge_id"]
+    lease_until = row.get("processing_lease_until")
 
     if status in {"PAYMENT_PENDING", "RECONCILIATION_REQUIRED"}:
         # Step A: Check whether the provider already recorded the charge before charging again.
@@ -161,50 +193,23 @@ def _reconcile_and_finish(
             try:
                 pay_resp = _charge_provider(req, provider_key, reference_id=idem_key, fake_behavior=fake_behavior)
             except httpx.HTTPError as exc:
-                with conn_pool.connection() as conn:
-                    with conn.transaction():
-                        conn.execute(
-                            """
-                            UPDATE checkout_requests
-                            SET status = 'RECONCILIATION_REQUIRED', last_error = %s,
-                                processing_lease_until = NULL, updated_at = now()
-                            WHERE idempotency_key = %s AND status IN ('PAYMENT_PENDING', 'RECONCILIATION_REQUIRED')
-                            """,
-                            (type(exc).__name__, idem_key),
-                        )
+                _clear_lease_if_owned(conn_pool, idem_key, lease_until, type(exc).__name__)
                 raise HTTPException(status_code=502, detail="payment outcome uncertain; retry safely") from exc
 
             if pay_resp.status_code == 402:
                 _fail_payment_and_release_stock(conn_pool, idem_key, row["product_id"], row["quantity"])
                 raise HTTPException(status_code=402, detail="payment declined")
             if pay_resp.status_code not in {200, 201}:
-                with conn_pool.connection() as conn:
-                    with conn.transaction():
-                        conn.execute(
-                            """
-                            UPDATE checkout_requests
-                            SET status = 'RECONCILIATION_REQUIRED', last_error = %s,
-                                processing_lease_until = NULL, updated_at = now()
-                            WHERE idempotency_key = %s AND status IN ('PAYMENT_PENDING', 'RECONCILIATION_REQUIRED')
-                            """,
-                            (f"http_{pay_resp.status_code}", idem_key),
-                        )
+                _clear_lease_if_owned(conn_pool, idem_key, lease_until, f"http_{pay_resp.status_code}")
                 raise HTTPException(status_code=502, detail="payment provider error; retry safely")
             try:
                 existing_charge = pay_resp.json()
             except ValueError as exc:
-                with conn_pool.connection() as conn:
-                    with conn.transaction():
-                        conn.execute(
-                            """
-                            UPDATE checkout_requests
-                            SET status = 'RECONCILIATION_REQUIRED', last_error = 'invalid_json',
-                                processing_lease_until = NULL, updated_at = now()
-                            WHERE idempotency_key = %s AND status IN ('PAYMENT_PENDING', 'RECONCILIATION_REQUIRED')
-                            """,
-                            (idem_key,),
-                        )
+                _clear_lease_if_owned(conn_pool, idem_key, lease_until, "invalid_json")
                 raise HTTPException(status_code=502, detail="invalid payment provider response; retry safely") from exc
+            if not _valid_charge_payload(existing_charge):
+                _clear_lease_if_owned(conn_pool, idem_key, lease_until, "invalid_charge_payload")
+                raise HTTPException(status_code=502, detail="invalid payment provider payload; retry safely")
 
         if existing_charge["status"] == "declined":
             _fail_payment_and_release_stock(conn_pool, idem_key, row["product_id"], row["quantity"])
@@ -337,18 +342,30 @@ def _handle_correct(
             ).fetchone()
 
             if inserted is not None:
-                stock_row = conn.execute(
+                inv_row = conn.execute(
+                    """
+                    SELECT unit_price_minor, currency, stock
+                    FROM inventory
+                    WHERE product_id = %s
+                    FOR UPDATE
+                    """,
+                    (req.product_id,),
+                ).fetchone()
+                if inv_row is None:
+                    raise HTTPException(status_code=404, detail="product not found")
+                expected_amount = inv_row["unit_price_minor"] * req.quantity
+                if req.amount_minor != expected_amount or req.currency != inv_row["currency"]:
+                    raise HTTPException(status_code=422, detail="amount_minor or currency does not match catalog price")
+                if inv_row["stock"] < req.quantity:
+                    raise HTTPException(status_code=409, detail="insufficient inventory")
+                conn.execute(
                     """
                     UPDATE inventory
                     SET stock = stock - %s, updated_at = now()
-                    WHERE product_id = %s AND stock >= %s
-                    RETURNING stock
+                    WHERE product_id = %s
                     """,
-                    (req.quantity, req.product_id, req.quantity),
-                ).fetchone()
-                if stock_row is None:
-                    # Raising rolls back the NEW checkout_requests row atomically.
-                    raise HTTPException(status_code=409, detail="insufficient inventory")
+                    (req.quantity, req.product_id),
+                )
 
                 row = conn.execute(
                     """
@@ -552,7 +569,7 @@ async def lifespan(_: FastAPI):
     pool = ConnectionPool(conninfo=DATABASE_URL, min_size=1, max_size=12, open=True, kwargs={"row_factory": dict_row})
     http_client = httpx.Client(timeout=PAYMENT_TIMEOUT_SEC)
     run_migrations(pool)
-    if CHECKOUT_VARIANT in {"correct", "buggy-shutdown"} and env_bool("SINGLE_INSTANCE_RECOVERY", True):
+    if CHECKOUT_VARIANT in {"correct", "buggy-shutdown"} and env_bool("SINGLE_INSTANCE_RECOVERY", DEMO_MODE):
         # Single-instance demo optimization: clear stale leases immediately after process restart.
         # Multi-instance deployments rely on lease expiration instead.
         with pool.connection() as conn:

@@ -149,7 +149,13 @@ func (OneChargePerCheckout) Check(ctx context.Context, ev domain.Evidence) (doma
 	if err := ValidateSingleStatement(dupSQL); err != nil {
 		return errorResult("one_charge_per_checkout", start, err), nil
 	}
-	rows, err := pool.Query(ctx, dupSQL)
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return errorResult("one_charge_per_checkout", start, err), nil
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	rows, err := tx.Query(ctx, dupSQL)
 	if err != nil {
 		return errorResult("one_charge_per_checkout", start, err), nil
 	}
@@ -167,9 +173,10 @@ func (OneChargePerCheckout) Check(ctx context.Context, ev domain.Evidence) (doma
 	if err := rows.Err(); err != nil {
 		return errorResult("one_charge_per_checkout", start, err), nil
 	}
+	rows.Close()
 
 	var totalSucceeded int64
-	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM charges WHERE status = 'succeeded'`).Scan(&totalSucceeded); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM charges WHERE status = 'succeeded'`).Scan(&totalSucceeded); err != nil {
 		return errorResult("one_charge_per_checkout", start, err), nil
 	}
 
@@ -418,7 +425,7 @@ func ReconcileOrdersAndCharges(orders []OrderRow, charges []ChargeRow) domain.In
 			problems = append(problems, fmt.Sprintf("order %s references missing or non-succeeded charge %s", o.ID, o.ChargeID))
 			continue
 		}
-		if o.IdempotencyKey != "" && c.ReferenceID != "" && o.IdempotencyKey != c.ReferenceID {
+		if o.IdempotencyKey != c.ReferenceID && (o.IdempotencyKey != "" || c.ReferenceID != "") {
 			problems = append(problems, fmt.Sprintf("order %s idempotency_key (%s) != charge %s reference_id (%s)", o.ID, o.IdempotencyKey, c.ID, c.ReferenceID))
 		}
 		if c.AmountMinor != o.AmountMinor || c.Currency != o.Currency {

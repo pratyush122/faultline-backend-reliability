@@ -308,6 +308,9 @@ func validatedAPIBase(raw string) (string, error) {
 	if u.User != nil {
 		return "", errors.New("GitHub API base URL must not contain embedded credentials")
 	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return "", errors.New("GitHub API base URL must not contain query parameters or fragments")
+	}
 	return strings.TrimRight(u.String(), "/"), nil
 }
 

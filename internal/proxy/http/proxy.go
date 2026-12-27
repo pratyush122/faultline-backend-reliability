@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	mrand "math/rand/v2"
 	"net"
 	"net/http"
@@ -106,7 +107,7 @@ func (r *FaultRule) Validate() error {
 			return fmt.Errorf("unsupported synthetic http_status %d", r.HTTPStatus)
 		}
 	}
-	if r.Probability < 0 || r.Probability > 1 {
+	if math.IsNaN(r.Probability) || r.Probability < 0 || r.Probability > 1 {
 		return fmt.Errorf("probability must be in [0, 1], got %v", r.Probability)
 	}
 	if r.Match.Method != "" {
@@ -299,6 +300,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	targetURL := *p.upstream
 	targetURL.Path = singleJoiningSlash(p.upstream.Path, cleanPath)
+	targetURL.RawPath = ""
 	targetURL.RawQuery = r.URL.RawQuery
 
 	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL.String(), bytes.NewReader(bodyBytes))
@@ -346,12 +348,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		"headers":     telemetry.RedactHeaders(flattenHeaders(upResp.Header)),
 	})
 
-	if rule, ok := p.matchAndTrigger("response_received", r.Method, cleanPath, upResp.StatusCode, r.Header); ok {
+	if rule, ok := p.matchAndTrigger("response_received", r.Method, cleanPath, upResp.StatusCode, upResp.Header); ok {
 		if p.applyFault(w, r, rule, corrID, cleanPath, upResp.StatusCode) {
 			return
 		}
 	}
-	if rule, ok := p.matchAndTrigger("before_response", r.Method, cleanPath, upResp.StatusCode, r.Header); ok {
+	if rule, ok := p.matchAndTrigger("before_response", r.Method, cleanPath, upResp.StatusCode, upResp.Header); ok {
 		if p.applyFault(w, r, rule, corrID, cleanPath, upResp.StatusCode) {
 			return
 		}
@@ -483,10 +485,12 @@ func (p *Proxy) applyFault(w http.ResponseWriter, r *http.Request, rule FaultRul
 		if err != nil {
 			return false
 		}
+		timer := time.NewTimer(d)
+		defer timer.Stop()
 		select {
 		case <-r.Context().Done():
 			return true
-		case <-time.After(d):
+		case <-timer.C:
 			return false
 		}
 	case "synthetic_http_error":
