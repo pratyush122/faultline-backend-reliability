@@ -132,7 +132,7 @@ Faultline is built to run and showcase completely free with zero credit card req
 | 9 | Control-plane REST API & PostgreSQL `SKIP LOCKED` job queue | **Done (E2E green)** |
 | 10 | React dashboard (`live` API + `static-demo` GitHub Pages mode) | **Done (Playwright & Pages live)** |
 | 11 | GitHub PR integration & `.devcontainer` | **Done (10/10 CI/E2E green)** |
-| 12 | Hardening (rate limits, audit logs, fuzz tests, `security.yml`, `release.yml`, demo guide) | **In progress (CI verification pending)** |
+| 12 | Hardening (rate limits, audit logs, fuzz tests, `security.yml`, `release.yml`, demo guide) | **Done (`v1.0.0` — all CI/Security/Fuzz green)** |
 
 ---
 

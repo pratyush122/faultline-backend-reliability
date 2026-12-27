@@ -255,8 +255,17 @@ Verified via `git config --local --list`.
 - Fixed both Criticals, all 8 Importants, and key Minors from independent read-only Phase 11 Security Reviewer prior to committing (verdict allowlist + full Markdown/link/BiDi/Bearer escaping, fail-closed `head.repo` fork detection, per-PR `pg_advisory_xact_lock`, `RunCreated` metric guard, bot `AuthorLogin` filter, failing-PR report emission + symlink/`--slurp` guards, repo-hashed idempotency key + fingerprint check, generic HTTP 500 response, short-SHA display fix caught by regression test).
 - Pushed `58a4eb2` as sole contributor `pratyush122`; all 10 triggered GitHub Actions workflows passed on the first push: `CI` (`52081392823`, 31s), `Phase 2` (`52081392697`, 86s), `Phase 3` (`52081392720`, 98s), `Phase 4` (`52081392682`, 100s), `Phase 5` (`52081392737`, 116s), `Phase 6` (`52081392717`, 132s), `Phase 7` (`52081392622`, 251s), `Phase 8` (`52081392708`, 108s), `Phase 9` (`52081392722`, 41s), `Phase 11 GitHub Integration E2E` (`52081392724`, 47s). Disk free space: `C:` `11.25 GB`, `D:` `10.98 GB`.
 
+### Step 22 — Implemented, Reviewed, Verified & Released Phase 12 (`v1.0.0`)
+- Planned in `docs/superpowers/plans/2026-12-27-phase-12-hardening.md` and documented in `docs/phases/phase-12.md` and `docs/demo.md`.
+- Added `migrations/00003_audit_logs.sql` (with `CHECK (length(request_id) <= 64)` and `(created_at DESC, id DESC)` index), `internal/queue/audit.go` (rune-safe truncation, nil-pool guard, marshal error propagation), `internal/api/ratelimit.go` + `ratelimit_test.go` (bounded 4096-client per-IP token bucket, `NaN`/`+Inf`/overflow guards, IPv4-unmapped `clientIP`, dynamic `Retry-After`, `/health/live` & `/health/ready` exempt), hardened headers (`Referrer-Policy: no-referrer`, `Cache-Control: no-store`), `GET /api/v1/audit-logs`, audit recording across all mutating project/scenario/run/replay/cancel/GitHub routes, 7 Go fuzz targets (`internal/proxy/postgres/fuzz_test.go`, `internal/config/fuzz_test.go`, `internal/replay/fuzz_test.go`, `internal/github/fuzz_test.go`), `.github/workflows/security.yml`, `.github/workflows/release.yml`, and bumped `cmd/api` + `cmd/faultline` to `1.0.0`.
+- Fixed 1 Critical (`GH_REPO` missing in `release.yml` `publish-release`), 5 Importants, and targeted Minors from independent read-only Phase 12 Security Reviewer prior to committing.
+- Local fuzz smoke ran ~470k executions across all 7 targets with zero crashes/panics/marker bypasses; all 5 release binaries built; `UNPINNED_COUNT=0`, `PRT_COUNT=0`, `AI_HITS=0`.
+- Verified green on `5e7a8c7`: `CI` (`52083334414`, 33s), `Phase 2` (`52083334456`, 93s), `Phase 3` (`52083334454`, 105s), `Phase 4` (`52083334391`, 95s), `Phase 5` (`52083334401`, 101s), `Phase 6` (`52083334569`, 146s), `Phase 7` (`52083334408`, 272s), `Phase 8` (`52083334478`, 111s), `Phase 9` (`52083334427`, 45s), `Phase 11` (`52083334435`, 46s).
+- Refined `security.yml` regexes (`e82b93b`, `29a3f3c`) and verified green on `29a3f3c`: `CI` (`52084118992`, 35s) and `Security & Fuzz` (`52084118908`, 101s).
+- Live GitHub Pages dashboard: `https://pratyush122.github.io/faultline-backend-reliability/` (20 real CI-captured runs). Sole contributor verified: `pratyush122`. Disk free space: `C:` `11.24 GB`, `D:` `10.81 GB`.
+
 ---
 
-## 4. Next Steps (Starting Phase 12 When Approved)
+## 4. Platform Status (`v1.0.0` Complete)
 
-1. Implement **Phase 12 — Production Hardening & Portfolio Polish** (rate limiting, audit logs, fuzz tests across protocol/config/replay/webhook parsers, full `-race` sweep, benchmarks/demo media, and final security/release checklist).
+All 12 planned phases (0–12) are implemented, independently reviewed, CI/E2E-verified, and deployed with zero-cost hosting on GitHub Actions + GitHub Pages. Future optional extensions: GitHub App JWT auto-rotation, retry-storm stress testing, and schema-assisted invariant suggestions (human-approved only).

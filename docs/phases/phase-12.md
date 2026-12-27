@@ -25,6 +25,15 @@ Final hardening, fuzz testing, supply-chain verification, cross-platform release
    - [docs/demo.md](../demo.md) — 5-minute interview demo script (`$0` browser demo + local Docker run).
    - Updated [README.md](../../README.md) with live dashboard link, badges, architecture diagram, comparison table, roadmap (`12/12 Done`), and accurate limitations.
 
+## Verification
+
+- Local: `gofmt -l cmd internal` clean, `go vet ./...` clean, `go test -count=1 ./...` all passed, all 7 Go fuzz targets ran 2s smoke locally (~470k total executions, 0 crashes/panics), all 5 release binaries built, `UNPINNED_COUNT=0`, `PRT_COUNT=0`, `AI_HITS=0`.
+- Independent read-only security review: fixed 1 Critical (`GH_REPO` in `release.yml`), 5 Importants (context-propagated validated `X-Request-Id` in `s.audit`, `NaN`/`+Inf`/overflow guards in `ratelimit.go`/`envFloat`, rune-safe UTF-8 truncation + nil-pool guard + action check in `audit.go`, doc alignment, broadened `security.yml` checks), and targeted Minors (IPv4-unmapped `clientIP`, dynamic `Retry-After`, audit calls on update/sync routes, `request_id` SQL `CHECK`, `(created_at DESC, id DESC)` index, `go test` before release packaging).
+- GitHub Actions verified green:
+  - On `5e7a8c7`: `CI` (`52083334414`, 33s), `Phase 2` (`52083334456`, 93s), `Phase 3` (`52083334454`, 105s), `Phase 4` (`52083334391`, 95s), `Phase 5` (`52083334401`, 101s), `Phase 6` (`52083334569`, 146s), `Phase 7` (`52083334408`, 272s), `Phase 8` (`52083334478`, 111s), `Phase 9` (`52083334427`, 45s), `Phase 11` (`52083334435`, 46s).
+  - On `29a3f3c`: `CI` (`52084118992`, 35s), `Security & Fuzz` (`52084118908`, 101s — full `-race ./...`, 7 fuzz smoke runs, 40-hex SHA-pin audit, `pull_request_target` check, token/key + non-loopback DSN secret scan).
+- Sole contributor verified on GitHub: `pratyush122`.
+
 ## Known Limitations
 
 - Local Docker Compose is intended for trusted local/CI runs; running arbitrary untrusted third-party code in a public multi-tenant hosted service requires microVM/disposable-VM isolation beyond container namespaces.
