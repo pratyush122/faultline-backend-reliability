@@ -26,6 +26,23 @@ Integrate Faultline cleanly with GitHub pull requests while strictly isolating u
    - Devcontainer provisions Go, Docker-in-Docker, Node 22, and Python 3.12 with pre-forwarded API/dashboard/PG ports.
    - `phase11-e2e.yml` runs `internal/github`, `internal/api`, `cmd/faultline` unit tests with `-race`, PG18 integration tests (`TestGitHubWebhookDedupForkAndCancel`), and a live `cmd/api` HMAC/dedupe/cancel/fork/secret-leak smoke test.
 
+## Verification
+
+- Local: `gofmt -l cmd internal` clean, `go vet ./...` clean, `go test -count=1 ./...` all passed, `-tags=integration` compilation clean, `faultline.exe` and `api.exe` built, `.devcontainer/devcontainer.json` valid JSON, zero AI attributions.
+- Independent read-only security review: 0 unaddressed findings — fixed both Criticals (verdict allowlist + full Markdown escaping; fail-closed `head.repo` fork detection), all 8 Importants (per-PR `pg_advisory_xact_lock`, `RunCreated` metric accuracy, bot `AuthorLogin` filtering, `faultline-pr.yml` failing-report emission + symlink & `--slurp` error guards, repo-hashed idempotency key + fingerprint verification, generic HTTP 500 error message), and key Minors (`201`-char repo check, relaxed `closed` `head.sha`, `10 MiB` GitHub API cap, `pr_number` CHECK constraint, `cmdPRReport` early validation & symlink guard, `phase11-e2e.yml` exit trap).
+- All 10 triggered CI/E2E workflows passed on the first push (`58a4eb2`):
+  - `CI` (`52081392823`): `success` (31s)
+  - `Phase 2 Sandbox E2E` (`52081392697`): `success` (86s)
+  - `Phase 3 HTTP Proxy E2E` (`52081392720`): `success` (98s)
+  - `Phase 4 Crash Engine E2E` (`52081392682`): `success` (100s)
+  - `Phase 5 Duplicate Engine E2E` (`52081392737`): `success` (116s)
+  - `Phase 6 PostgreSQL Proxy E2E` (`52081392717`): `success` (132s)
+  - `Phase 7 Replay & Minimize E2E` (`52081392622`): `success` (251s)
+  - `Phase 8 Deploy & Shutdown E2E` (`52081392708`): `success` (108s)
+  - `Phase 9 Control-Plane API & Queue E2E` (`52081392722`): `success` (41s)
+  - `Phase 11 GitHub Integration E2E` (`52081392724`): `success` (47s — `-race` unit & PG18 integration tests + live `cmd/api` HMAC `503`/`401`/`400`, dedupe, fork ignore, `synchronize`/`closed` cancel, secret-leak grep)
+- Sole contributor verified on GitHub: `pratyush122`.
+
 ## Known Limitations
 
 - Optional full GitHub App JWT/installation-token exchange (private-key rotation) is not yet automated; `faultline pr-report --post` and `faultline-pr.yml` use `GITHUB_TOKEN`.

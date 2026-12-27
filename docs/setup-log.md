@@ -249,8 +249,14 @@ Verified via `git config --local --list`.
 - Verified all 3 workflows green on `fd53b10`: `CI` (`52078914822`, 38s), `Deploy GitHub Pages` (`52078914813`, 38s), `Phase 10 Web Dashboard` (`52078914776`, 42s). Visually verified `overview-desktop.png` and `run-details-desktop.png` from `phase10-playwright` artifact.
 - Verified live GitHub Pages HTTP `200`: `https://pratyush122.github.io/faultline-backend-reliability/` (`536` bytes, `index-h8QXLs4s.js` / `index-BvMqaf9-.css`) and `demo-snapshot.json` (`311,984` bytes, `20` runs, `schema_version: "1"`). Verified `contributors` lists `pratyush122` only. Disk free space: `C:` `11.24 GB`, `D:` `10.93 GB`.
 
+### Step 21 — Implemented, Reviewed & Verified Phase 11 (GitHub PR Integration & `.devcontainer`)
+- Planned in `docs/superpowers/plans/2026-12-27-phase-11-github-integration.md` and documented in `docs/phases/phase-11.md`; updated `docs/api.md`, `docs/threat-model.md`, and `README.md`.
+- Added `migrations/00002_github_integration.sql` (`github_installations` with composite `(scenario_id, project_id)` FK, `webhook_deliveries` PK dedupe table with `pr_number > 0` check, `github_pr_runs`), `internal/github/{webhook,report}.go` + tests, `internal/queue/github.go` + PG18 integration test (`github_integration_test.go`), `internal/api/github.go` + `github_test.go` (`POST /webhooks/github` fail-closed HMAC, `/api/v1/github/installations*`), `cmd/api/main.go` & `cmd/faultline/main.go` (`0.11.0-phase11`, `faultline pr-report [--post]`), `.github/workflows/faultline-pr.yml` (two-job secure PR workflow using SHA-pinned `actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333`), `.github/workflows/phase11-e2e.yml`, and `.devcontainer/devcontainer.json`.
+- Fixed both Criticals, all 8 Importants, and key Minors from independent read-only Phase 11 Security Reviewer prior to committing (verdict allowlist + full Markdown/link/BiDi/Bearer escaping, fail-closed `head.repo` fork detection, per-PR `pg_advisory_xact_lock`, `RunCreated` metric guard, bot `AuthorLogin` filter, failing-PR report emission + symlink/`--slurp` guards, repo-hashed idempotency key + fingerprint check, generic HTTP 500 response, short-SHA display fix caught by regression test).
+- Pushed `58a4eb2` as sole contributor `pratyush122`; all 10 triggered GitHub Actions workflows passed on the first push: `CI` (`52081392823`, 31s), `Phase 2` (`52081392697`, 86s), `Phase 3` (`52081392720`, 98s), `Phase 4` (`52081392682`, 100s), `Phase 5` (`52081392737`, 116s), `Phase 6` (`52081392717`, 132s), `Phase 7` (`52081392622`, 251s), `Phase 8` (`52081392708`, 108s), `Phase 9` (`52081392722`, 41s), `Phase 11 GitHub Integration E2E` (`52081392724`, 47s). Disk free space: `C:` `11.25 GB`, `D:` `10.98 GB`.
+
 ---
 
-## 4. Next Steps (Starting Phase 11 When Approved)
+## 4. Next Steps (Starting Phase 12 When Approved)
 
-1. Implement **Phase 11 — GitHub PR Integration & `.devcontainer`** (SHA-pinned PR workflow, updating single PR comment, webhook HMAC verification & delivery deduplication, optional GitHub App config, and Codespaces `.devcontainer/`).
+1. Implement **Phase 12 — Production Hardening & Portfolio Polish** (rate limiting, audit logs, fuzz tests across protocol/config/replay/webhook parsers, full `-race` sweep, benchmarks/demo media, and final security/release checklist).
