@@ -95,6 +95,7 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
+	s.audit(r, "api", "project.create", "project", proj.ID, map[string]any{"name": proj.Name})
 	s.writeJSON(w, http.StatusCreated, proj)
 }
 
@@ -131,6 +132,7 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
+	s.audit(r, "api", "project.update", "project", proj.ID, map[string]any{"default_branch": proj.DefaultBranch})
 	s.writeJSON(w, http.StatusOK, proj)
 }
 
@@ -139,6 +141,7 @@ func (s *Server) handleDeleteProject(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
+	s.audit(r, "api", "project.delete", "project", r.PathValue("id"), nil)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -168,6 +171,7 @@ func (s *Server) handleCreateScenario(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
+	s.audit(r, "api", "scenario.create", "scenario", sc.ID, map[string]any{"project_id": sc.ProjectID, "name": sc.Name})
 	s.writeJSON(w, http.StatusCreated, sc)
 }
 
@@ -214,6 +218,7 @@ func (s *Server) handleUpdateScenario(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
+	s.audit(r, "api", "scenario.update", "scenario", sc.ID, map[string]any{"project_id": sc.ProjectID, "name": sc.Name})
 	s.writeJSON(w, http.StatusOK, sc)
 }
 
@@ -222,6 +227,7 @@ func (s *Server) handleDeleteScenario(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
+	s.audit(r, "api", "scenario.delete", "scenario", r.PathValue("id"), nil)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -337,6 +343,7 @@ func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {
 		s.metricsMu.Lock()
 		s.runsCreated++
 		s.metricsMu.Unlock()
+		s.audit(r, "api", "run.create", "run", run.ID, map[string]any{"project_id": projectID, "scenario": run.ScenarioName})
 		s.writeJSON(w, http.StatusAccepted, map[string]any{"run": run, "job": job, "replayed": false})
 		return
 	}
@@ -375,6 +382,7 @@ func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
+	s.audit(r, "api", "run.cancel", "run", run.ID, map[string]any{"status": run.Status})
 	s.writeJSON(w, http.StatusOK, run)
 }
 
@@ -389,6 +397,7 @@ func (s *Server) handleReplayRun(w http.ResponseWriter, r *http.Request) {
 		s.metricsMu.Lock()
 		s.runsCreated++
 		s.metricsMu.Unlock()
+		s.audit(r, "api", "run.replay", "run", run.ID, map[string]any{"source_run_id": r.PathValue("id")})
 		s.writeJSON(w, http.StatusAccepted, map[string]any{"run": run, "job": job, "replayed": false})
 		return
 	}
@@ -573,4 +582,16 @@ func (s *Server) handleWorkerHeartbeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writeJSON(w, http.StatusOK, wk)
+}
+
+// --- Audit Logs ---
+
+func (s *Server) handleListAuditLogs(w http.ResponseWriter, r *http.Request) {
+	limit, offset := parseLimitOffset(r)
+	entries, err := s.cfg.Store.ListAuditLogs(r.Context(), limit, offset)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"audit_logs": entries})
 }

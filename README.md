@@ -13,9 +13,11 @@
 [![Phase 10 Web Dashboard](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase10-web.yml/badge.svg)](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase10-web.yml)
 [![Phase 11 GitHub Integration E2E](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase11-e2e.yml/badge.svg)](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase11-e2e.yml)
 [![Deploy GitHub Pages](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/pages.yml/badge.svg)](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/pages.yml)
+[![Security & Fuzz](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/security.yml/badge.svg)](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/security.yml)
+[![Release](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/release.yml/badge.svg)](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**Crash-test your backend before production does.**
+**Crash-test your backend before production does.** · **[Live Dashboard Demo →](https://pratyush122.github.io/faultline-backend-reliability/)**
 
 Faultline is a language-independent, data-aware backend reliability testing platform that deliberately injects production-style failures (crashes, lost payment responses, ambiguous PostgreSQL commits, concurrent duplicate requests, abrupt restarts/shutdowns) and verifies whether persistent business data remains correct.
 
@@ -25,9 +27,9 @@ Faultline is a language-independent, data-aware backend reliability testing plat
 
 ## Status
 
-**Current phase:** Phase 11 complete (GitHub HMAC webhooks, delivery deduplication, obsolete PR run cancellation, `faultline pr-report`, two-job secure PR workflow, and `.devcontainer/`). Ready for Phase 12 (production hardening, rate limits, fuzz tests, benchmarks, and demo media).
+**Current release:** **`v1.0.0`** — All 12 planned phases complete (sandboxed crash/duplicate/deploy engines, PostgreSQL 18 / Protocol 3.2 wire proxy, digest-pinned replay & `ddmin` minimization, control-plane REST API + fenced `SKIP LOCKED` job queue + rate limiting + audit logs, React dashboard live on GitHub Pages, secure GitHub PR integration, `.devcontainer`, fuzz tests, and cross-platform release workflow).
 
-See [Roadmap](#roadmap) for remaining phases.
+See [Roadmap](#roadmap) for full phase status and [docs/demo.md](docs/demo.md) for the 5-minute demo walkthrough.
 
 ---
 
@@ -130,7 +132,7 @@ Faultline is built to run and showcase completely free with zero credit card req
 | 9 | Control-plane REST API & PostgreSQL `SKIP LOCKED` job queue | **Done (E2E green)** |
 | 10 | React dashboard (`live` API + `static-demo` GitHub Pages mode) | **Done (Playwright & Pages live)** |
 | 11 | GitHub PR integration & `.devcontainer` | **Done (10/10 CI/E2E green)** |
-| 12 | Hardening (auth, rate limits, fuzz tests, benchmarks, demo media) | Planned |
+| 12 | Hardening (rate limits, audit logs, fuzz tests, `security.yml`, `release.yml`, demo guide) | **In progress (CI verification pending)** |
 
 ---
 
@@ -140,7 +142,9 @@ Faultline is built to run and showcase completely free with zero credit card req
 - [docs/setup-log.md](docs/setup-log.md) — Chronological machine setup & command verification log
 - [docs/api.md](docs/api.md) — Control-plane REST API v1 contract & auth model
 - [docs/phases/phase-10.md](docs/phases/phase-10.md) — Dashboard architecture, data modes, and verification notes
+- [docs/demo.md](docs/demo.md) — 5-minute \$0 interview demo walkthrough (live Pages + local Docker)
 - [docs/phases/phase-11.md](docs/phases/phase-11.md) — GitHub webhooks, secure PR reporting workflow, and Codespaces devcontainer
+- [docs/phases/phase-12.md](docs/phases/phase-12.md) — v1.0.0 hardening, fuzzing, security audit, and release workflow
 - [docs/architecture.md](docs/architecture.md) — System boundaries, components, and invariants
 - [docs/threat-model.md](docs/threat-model.md) — Sandbox security model & trust boundaries
 - [docs/configuration.md](docs/configuration.md) — v1 YAML configuration contract

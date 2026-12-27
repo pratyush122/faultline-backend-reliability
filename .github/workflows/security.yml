@@ -1,0 +1,71 @@
+name: Security & Fuzz
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  security-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run full race test sweep
+        run: go test -race -count=1 ./...
+
+      - name: Run short fuzz smoke checks across untrusted parsers
+        run: |
+          set -euo pipefail
+          go test -run='^$' -fuzz='^FuzzReadStartupFrame$' -fuzztime=5s ./internal/proxy/postgres
+          go test -run='^$' -fuzz='^FuzzReadTypedFrame$' -fuzztime=5s ./internal/proxy/postgres
+          go test -run='^$' -fuzz='^FuzzClassifySQLDetailed$' -fuzztime=5s ./internal/proxy/postgres
+          go test -run='^$' -fuzz='^FuzzParseAndValidate$' -fuzztime=5s ./internal/config
+          go test -run='^$' -fuzz='^FuzzLoadYAML$' -fuzztime=5s ./internal/replay
+          go test -run='^$' -fuzz='^FuzzParseWebhookEvent$' -fuzztime=5s ./internal/github
+          go test -run='^$' -fuzz='^FuzzRenderMarkdownReport$' -fuzztime=5s ./internal/github
+
+      - name: Verify all GitHub Actions are SHA-pinned and no pull_request_target is used
+        run: |
+          set -euo pipefail
+          # Every uses: line must reference a 40-hex commit SHA.
+          UNPINNED="$(grep -rnE '^[[:space:]]*(-[[:space:]]*)?uses:[[:space:]]*' .github/workflows/ | grep -vE '@[0-9a-f]{40}([[:space:]]|$)' || true)"
+          if [ -n "$UNPINNED" ]; then
+            echo "Unpinned GitHub Actions found:"
+            echo "$UNPINNED"
+            exit 1
+          fi
+          rc=0
+          grep -rnE '^[^#]*\bpull_request_target\b' .github/workflows/ || rc=$?
+          test "$rc" -eq 1
+          echo "All workflow actions are SHA-pinned and pull_request_target is absent."
+
+      - name: Verify zero leaked secrets in tracked files
+        run: |
+          set -euo pipefail
+          rc=0
+          grep -rnE 'ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|AKIA[0-9A-Z]{16}|BEGIN[[:space:]][A-Z0-9]*[[:space:]]*PRIVATE[[:space:]]KEY|postgres(ql)?://[^"'"'"'[:space:]]+:[^"'"'"'[:space:]]+@' \
+            --exclude='security.yml' --exclude='phase10-web.yml' --exclude='phase9-e2e.yml' --exclude='phase11-e2e.yml' \
+            --exclude='*_test.go' --exclude='test_*.py' \
+            cmd/ internal/ migrations/ demo/ configs/ docs/ tests/ .devcontainer/ web/src/ web/public/ .github/ || rc=$?
+          test "$rc" -eq 1
+          echo "Secret scan clean."

@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +22,8 @@ import (
 
 const MaxRequestBodyBytes = 1 << 20 // 1 MiB
 
+type requestIDContextKey struct{}
+
 var requestIDRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 
 type ServerConfig struct {
@@ -30,6 +33,8 @@ type ServerConfig struct {
 	WorkerToken         string
 	GitHubWebhookSecret string
 	CORSOrigins         []string
+	RateLimitRPS        float64
+	RateLimitBurst      int
 	Version             string
 	Logger              *slog.Logger
 }
@@ -40,6 +45,7 @@ type Server struct {
 	handler http.Handler
 	logger  *slog.Logger
 	origins map[string]struct{}
+	limiter *rateLimiter
 
 	metricsMu   sync.Mutex
 	apiRequests map[string]uint64
@@ -77,6 +83,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		mux:         http.NewServeMux(),
 		logger:      logger,
 		origins:     origins,
+		limiter:     newRateLimiter(cfg.RateLimitRPS, cfg.RateLimitBurst),
 		apiRequests: make(map[string]uint64),
 	}
 	s.registerRoutes()
@@ -127,6 +134,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/github/installations", s.requireAPIToken(s.handleUpsertGitHubInstallation))
 	s.mux.HandleFunc("GET /api/v1/github/installations", s.requireAPIToken(s.handleListGitHubInstallations))
 	s.mux.HandleFunc("POST /api/v1/github/installations/{id}/sync", s.requireAPIToken(s.handleSyncGitHubInstallation))
+
+	// Audit trail (read-only via API token)
+	s.mux.HandleFunc("GET /api/v1/audit-logs", s.requireAPIToken(s.handleListAuditLogs))
 
 	// Workers (read via API token; internal register/heartbeat strictly require WorkerToken)
 	s.mux.HandleFunc("GET /api/v1/workers", s.requireAPIToken(s.handleListWorkers))
@@ -179,6 +189,17 @@ func (s *Server) wrapMiddleware(next http.Handler) http.Handler {
 		}
 		w.Header().Set("X-Request-Id", reqID)
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Cache-Control", "no-store")
+		r = r.WithContext(context.WithValue(r.Context(), requestIDContextKey{}, reqID))
+
+		if s.limiter != nil && r.URL.Path != "/health/live" && r.URL.Path != "/health/ready" {
+			if !s.limiter.allow(clientIP(r)) {
+				w.Header().Set("Retry-After", s.limiter.retryAfterHeader())
+				s.writeError(w, r, http.StatusTooManyRequests, "rate_limited", "too many requests")
+				return
+			}
+		}
 
 		if len(s.origins) > 0 {
 			w.Header().Add("Vary", "Origin")
@@ -279,6 +300,20 @@ func (s *Server) decodeJSONOrRespond(w http.ResponseWriter, r *http.Request, dst
 		return false
 	}
 	return true
+}
+
+func (s *Server) audit(r *http.Request, actor, action, targetType, targetID string, meta map[string]any) {
+	ctx := context.Background()
+	reqID := ""
+	if r != nil {
+		ctx = r.Context()
+		if v, ok := ctx.Value(requestIDContextKey{}).(string); ok {
+			reqID = v
+		}
+	}
+	if err := s.cfg.Store.RecordAudit(ctx, actor, action, targetType, targetID, reqID, meta); err != nil {
+		s.logger.Warn("audit log write failed", "action", action, "target_type", targetType, "error", telemetry.SafeError(err))
+	}
 }
 
 func parseLimitOffset(r *http.Request) (int, int) {

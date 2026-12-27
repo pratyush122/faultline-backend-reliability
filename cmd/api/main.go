@@ -5,9 +5,11 @@ import (
 	"errors"
 	"flag"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -22,7 +24,7 @@ import (
 	"github.com/pratyush122/faultline-backend-reliability/migrations"
 )
 
-const Version = "0.11.0-phase11"
+const Version = "1.0.0"
 
 func main() {
 	listenAddr := flag.String("listen", "127.0.0.1:8080", "HTTP listen address")
@@ -31,6 +33,8 @@ func main() {
 	reaperInterval := flag.Duration("reaper-interval", 10*time.Second, "Lease-expiry reaper interval (0 to disable)")
 	staleWorkerAfter := flag.Duration("worker-stale-after", 60*time.Second, "Mark workers offline after this heartbeat age")
 	corsOrigins := flag.String("cors-origins", os.Getenv("FAULTLINE_CORS_ORIGINS"), "Comma-separated allowed CORS origins (empty disables CORS)")
+	rateLimitRPS := flag.Float64("rate-limit-rps", envFloat("FAULTLINE_RATE_LIMIT_RPS", 20), "Per-IP API rate limit in requests/sec (0 disables)")
+	rateLimitBurst := flag.Int("rate-limit-burst", 40, "Per-IP API rate limit burst size")
 	flag.Parse()
 
 	logger := telemetry.NewLogger(os.Stdout, "json", slog.LevelInfo)
@@ -95,6 +99,8 @@ func main() {
 		WorkerToken:         workerToken,
 		GitHubWebhookSecret: os.Getenv("GITHUB_WEBHOOK_SECRET"),
 		CORSOrigins:         origins,
+		RateLimitRPS:        *rateLimitRPS,
+		RateLimitBurst:      *rateLimitBurst,
 		Version:             Version,
 		Logger:              logger,
 	})
@@ -157,4 +163,16 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func envFloat(key string, fallback float64) float64 {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return fallback
+	}
+	return v
 }

@@ -67,6 +67,9 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		s.metricsMu.Lock()
 		s.runsCreated++
 		s.metricsMu.Unlock()
+		s.audit(r, "github-webhook", "webhook.run_created", "run", res.RunID, map[string]any{"delivery_id": deliveryID, "cancelled_runs": res.CancelledRuns})
+	} else if res.CancelledRuns > 0 {
+		s.audit(r, "github-webhook", "webhook.runs_cancelled", "pr", parsed.Repository, map[string]any{"delivery_id": deliveryID, "pr_number": parsed.PRNumber, "cancelled_runs": res.CancelledRuns})
 	}
 	s.writeJSON(w, http.StatusOK, res)
 }
@@ -95,6 +98,7 @@ func (s *Server) handleUpsertGitHubInstallation(w http.ResponseWriter, r *http.R
 		s.writeStoreError(w, r, err)
 		return
 	}
+	s.audit(r, "api", "github.installation.upsert", "github_installation", strconv.FormatInt(inst.ID, 10), map[string]any{"repository": inst.Repository, "status": inst.Status})
 	s.writeJSON(w, http.StatusOK, inst)
 }
 
@@ -118,5 +122,6 @@ func (s *Server) handleSyncGitHubInstallation(w http.ResponseWriter, r *http.Req
 		s.writeStoreError(w, r, err)
 		return
 	}
+	s.audit(r, "api", "github.installation.sync", "github_installation", strconv.FormatInt(inst.ID, 10), map[string]any{"repository": inst.Repository, "status": inst.Status})
 	s.writeJSON(w, http.StatusOK, inst)
 }
