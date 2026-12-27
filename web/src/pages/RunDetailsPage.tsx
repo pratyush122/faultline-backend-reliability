@@ -203,7 +203,7 @@ export function RunDetailsPage({
               <MetricMini label="Availability" value={`${run.deploy.availability_pct}%`} />
               <MetricMini
                 label="p50 / p95 / p99"
-                value={`${run.deploy.latency_p50_ms} / ${run.deploy.latency_p95_ms} / ${run.deploy.latency_p99_ms} ms`}
+                value={`${run.deploy.latency_p50_ms}/${run.deploy.latency_p95_ms}/${run.deploy.latency_p99_ms}ms`}
               />
               <MetricMini
                 label="Data violations"
@@ -233,7 +233,12 @@ export function RunDetailsPage({
                       fontSize: 12,
                     }}
                   />
-                  <Bar dataKey="count" fill="#3B82F6" radius={[0, 4, 4, 0]} />
+                  <Bar
+                    dataKey="count"
+                    fill="#3B82F6"
+                    radius={[0, 4, 4, 0]}
+                    isAnimationActive={false}
+                  />
                 </BarChart>
               </ResponsiveContainer>
             </div>

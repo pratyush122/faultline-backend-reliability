@@ -99,13 +99,43 @@ export function TimelineSwimlane({ events }: { events: RunEvent[] }) {
   const trackBaseWidth = 860;
   const trackWidth = trackBaseWidth * zoom;
   const svgWidth = labelWidth + trackWidth + 40;
-  const rowHeight = 46;
+  const rowHeight = 64;
   const topPad = 32;
   const svgHeight = topPad + visibleLanes.length * rowHeight + 24;
   const ticks = 6 * zoom;
 
   const xFor = (offsetNS: number) =>
     labelWidth + 16 + (Math.max(0, offsetNS) / maxOffset) * (trackWidth - 32);
+
+  // Fan out markers that share nearly identical X coordinates within a lane so every concurrent event stays clickable.
+  const yOffsetsForLane = (laneEvents: RunEvent[]): Map<number, number> => {
+    const out = new Map<number, number>();
+    const sorted = laneEvents
+      .slice()
+      .sort((a, b) => a.offset_ns - b.offset_ns || a.sequence - b.sequence);
+    const clusters: RunEvent[][] = [];
+    for (const ev of sorted) {
+      const x = xFor(ev.offset_ns);
+      const lastCluster = clusters[clusters.length - 1];
+      if (lastCluster && Math.abs(x - xFor(lastCluster[0].offset_ns)) < 14) {
+        lastCluster.push(ev);
+      } else {
+        clusters.push([ev]);
+      }
+    }
+    for (const cluster of clusters) {
+      if (cluster.length === 1) {
+        out.set(cluster[0].sequence, 0);
+      } else {
+        const span = Math.min(36, (cluster.length - 1) * 18);
+        cluster.forEach((ev, idx) => {
+          const dy = -span / 2 + (span * idx) / (cluster.length - 1);
+          out.set(ev.sequence, dy);
+        });
+      }
+    }
+    return out;
+  };
 
   return (
     <div className="space-y-4">
@@ -230,6 +260,7 @@ export function TimelineSwimlane({ events }: { events: RunEvent[] }) {
             const cy = topPad + rowIdx * rowHeight + rowHeight / 2;
             const laneColor = LANE_COLORS[lane] ?? '#94A3B8';
             const laneEvents = filtered.filter((e) => e.component === lane);
+            const dyMap = yOffsetsForLane(laneEvents);
 
             return (
               <g key={lane}>
@@ -273,6 +304,7 @@ export function TimelineSwimlane({ events }: { events: RunEvent[] }) {
                 {/* Event markers */}
                 {laneEvents.map((ev) => {
                   const x = xFor(ev.offset_ns);
+                  const ey = cy + (dyMap.get(ev.sequence) ?? 0);
                   const fault = isFaultEvent(ev.type, ev.component);
                   const isSel = selected?.sequence === ev.sequence;
                   const isFocused = focusedSeq === ev.sequence;
@@ -301,7 +333,7 @@ export function TimelineSwimlane({ events }: { events: RunEvent[] }) {
                       {(isSel || isFocused) && (
                         <circle
                           cx={x}
-                          cy={cy}
+                          cy={ey}
                           r={isFocused ? 13 : 11}
                           fill="none"
                           stroke={isFocused ? '#93C5FD' : '#60A5FA'}
@@ -311,7 +343,7 @@ export function TimelineSwimlane({ events }: { events: RunEvent[] }) {
                       )}
                       {fault ? (
                         <polygon
-                          points={`${x},${cy - 7} ${x + 7},${cy} ${x},${cy + 7} ${x - 7},${cy}`}
+                          points={`${x},${ey - 7} ${x + 7},${ey} ${x},${ey + 7} ${x - 7},${ey}`}
                           fill={fill}
                           stroke="#0B1020"
                           strokeWidth="1.5"
@@ -319,7 +351,7 @@ export function TimelineSwimlane({ events }: { events: RunEvent[] }) {
                       ) : (
                         <circle
                           cx={x}
-                          cy={cy}
+                          cy={ey}
                           r={5.5}
                           fill={fill}
                           stroke="#0B1020"

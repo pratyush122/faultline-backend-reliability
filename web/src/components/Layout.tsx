@@ -123,7 +123,7 @@ export function Layout({
   return (
     <div className="flex min-h-screen bg-[#0B1020] text-[#F1F5F9]">
       {/* Desktop sidebar */}
-      <aside className="hidden w-60 shrink-0 border-r border-[#293548] bg-[#111827] lg:block">
+      <aside className="hidden w-60 shrink-0 border-r border-[#293548] bg-[#111827] lg:sticky lg:top-0 lg:block lg:h-screen">
         {navContent}
       </aside>
 

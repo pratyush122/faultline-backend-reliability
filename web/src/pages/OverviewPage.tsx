@@ -116,9 +116,28 @@ export function OverviewPage({ runs, onSelectRun, onViewAllRuns }: OverviewPageP
                   }}
                 />
                 <Legend wrapperStyle={{ fontSize: 12 }} />
-                <Bar dataKey="pass" name="PASS" stackId="a" fill="#22C55E" radius={[0, 0, 0, 0]} />
-                <Bar dataKey="fail" name="FAIL" stackId="a" fill="#EF4444" radius={[0, 0, 0, 0]} />
-                <Bar dataKey="other" name="OTHER" stackId="a" fill="#94A3B8" radius={[4, 4, 0, 0]} />
+                <Bar
+                  dataKey="pass"
+                  name="PASS"
+                  stackId="a"
+                  fill="#22C55E"
+                  isAnimationActive={false}
+                />
+                <Bar
+                  dataKey="fail"
+                  name="FAIL"
+                  stackId="a"
+                  fill="#EF4444"
+                  isAnimationActive={false}
+                />
+                <Bar
+                  dataKey="other"
+                  name="OTHER"
+                  stackId="a"
+                  fill="#94A3B8"
+                  radius={[4, 4, 0, 0]}
+                  isAnimationActive={false}
+                />
               </BarChart>
             </ResponsiveContainer>
           </div>
@@ -143,7 +162,7 @@ export function OverviewPage({ runs, onSelectRun, onViewAllRuns }: OverviewPageP
                     fontSize: 12,
                   }}
                 />
-                <Bar dataKey="count" name="Runs" radius={[6, 6, 0, 0]}>
+                <Bar dataKey="count" name="Runs" radius={[6, 6, 0, 0]} isAnimationActive={false}>
                   {m.verdictBreakdown.map((entry) => (
                     <Cell key={entry.name} fill={entry.color} />
                   ))}

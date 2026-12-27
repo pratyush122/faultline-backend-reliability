@@ -124,14 +124,14 @@ export function RunsPage({
                         )}
                       </div>
                     </td>
-                    <td className="px-4 py-3">
+                    <td className="min-w-[180px] px-4 py-3">
                       <button
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
                           onSelectRun(r.run_id);
                         }}
-                        className="font-medium text-[#F1F5F9] hover:text-[#60A5FA]"
+                        className="text-left font-medium text-[#F1F5F9] hover:text-[#60A5FA]"
                       >
                         {r.scenario}
                       </button>

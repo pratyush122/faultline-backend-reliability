@@ -40,8 +40,9 @@ test.describe('Faultline Dashboard (static CI snapshot mode)', () => {
 
     const swimlane = page.getByRole('img', { name: 'Monotonic execution timeline swimlanes' });
     await expect(swimlane).toBeVisible();
-    await swimlane.locator('[role="button"]').first().click();
+    await swimlane.getByRole('button', { name: /shutdown_started/ }).click();
     await expect(page.getByTestId('event-inspector')).toBeVisible();
+    await expect(page.getByTestId('event-inspector')).toContainText('shutdown_started');
     await page.screenshot({ path: 'test-results/run-details-desktop.png', fullPage: true });
 
     // Switch through all investigation tabs.
