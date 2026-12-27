@@ -54,3 +54,7 @@ Base path: `/api/v1` · Strict JSON (`1 MiB` max body, unknown fields rejected) 
 | `GET` | `/api/v1/workers/{id}` | API | Get worker details |
 | `POST` | `/api/v1/workers/register` | Worker | Register/refresh worker |
 | `POST` | `/api/v1/workers/{id}/heartbeat` | Worker | Update worker status & heartbeat |
+| `POST` | `/webhooks/github` | HMAC-SHA256 | Fail-closed (`503` if `GITHUB_WEBHOOK_SECRET` unset, `401` on invalid signature); dedupes `X-GitHub-Delivery`, ignores forks by default, cancels obsolete PR runs |
+| `POST` | `/api/v1/github/installations` | API | Create/update repository -> project + optional default scenario mapping |
+| `GET` | `/api/v1/github/installations` | API | List GitHub installation mappings |
+| `POST` | `/api/v1/github/installations/{id}/sync` | API | Refresh installation status timestamp |

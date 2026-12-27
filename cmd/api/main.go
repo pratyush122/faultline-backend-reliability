@@ -22,7 +22,7 @@ import (
 	"github.com/pratyush122/faultline-backend-reliability/migrations"
 )
 
-const Version = "0.9.0-phase9"
+const Version = "0.11.0-phase11"
 
 func main() {
 	listenAddr := flag.String("listen", "127.0.0.1:8080", "HTTP listen address")
@@ -89,13 +89,14 @@ func main() {
 		origins = strings.Split(*corsOrigins, ",")
 	}
 	srv, err := api.NewServer(api.ServerConfig{
-		Store:       store,
-		Artifacts:   artStore,
-		APIToken:    apiToken,
-		WorkerToken: workerToken,
-		CORSOrigins: origins,
-		Version:     Version,
-		Logger:      logger,
+		Store:               store,
+		Artifacts:           artStore,
+		APIToken:            apiToken,
+		WorkerToken:         workerToken,
+		GitHubWebhookSecret: os.Getenv("GITHUB_WEBHOOK_SECRET"),
+		CORSOrigins:         origins,
+		Version:             Version,
+		Logger:              logger,
 	})
 	if err != nil {
 		logger.Error("build API server failed", "error", telemetry.SafeError(err))

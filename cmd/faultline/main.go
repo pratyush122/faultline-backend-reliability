@@ -18,6 +18,7 @@ import (
 
 	"github.com/pratyush122/faultline-backend-reliability/internal/config"
 	"github.com/pratyush122/faultline-backend-reliability/internal/domain"
+	gh "github.com/pratyush122/faultline-backend-reliability/internal/github"
 	"github.com/pratyush122/faultline-backend-reliability/internal/minimize"
 	"github.com/pratyush122/faultline-backend-reliability/internal/replay"
 	"github.com/pratyush122/faultline-backend-reliability/internal/reports"
@@ -25,7 +26,7 @@ import (
 	"github.com/pratyush122/faultline-backend-reliability/internal/sandbox"
 )
 
-const Version = "0.9.0-phase9"
+const Version = "0.11.0-phase11"
 
 const defaultConfigTemplate = `version: "1"
 project:
@@ -95,6 +96,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdMinimize(args[1:], stdout, stderr)
 	case "snapshot":
 		return cmdSnapshot(args[1:], stdout, stderr)
+	case "pr-report":
+		return cmdPRReport(args[1:], stdout, stderr)
 	case "cleanup":
 		return cmdCleanup(args[1:], stdout, stderr)
 	default:
@@ -115,6 +118,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  faultline replay [flags] <yaml>    Reproduce a recorded failure artifact (m/k rate)")
 	fmt.Fprintln(w, "  faultline minimize [flags] <yaml>  Shrink a failing replay artifact via causal ddmin")
 	fmt.Fprintln(w, "  faultline snapshot --out <f> <r..> Export redacted snapshot.json for static dashboard")
+	fmt.Fprintln(w, "  faultline pr-report [flags] <r..>  Render (or post via GITHUB_TOKEN) Markdown PR report")
 	fmt.Fprintln(w, "  faultline doctor [--strict]        Check local toolchain and prerequisites")
 	fmt.Fprintln(w, "  faultline cleanup [--run id]       Remove Faultline-managed Docker resources")
 }
@@ -481,6 +485,106 @@ func cmdSnapshot(args []string, stdout, stderr io.Writer) int {
 	return domain.ExitPass
 }
 
+func cmdPRReport(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("pr-report", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	outPath := fs.String("out", "", "Optional output Markdown path (defaults to stdout)")
+	repo := fs.String("repo", "", "GitHub repository owner/repo")
+	prNum := fs.Int("pr", 0, "Pull request number")
+	commitSHA := fs.String("commit", "", "Commit SHA pinned to the report")
+	post := fs.Bool("post", false, "Upsert the comment via GitHub API (reads GITHUB_TOKEN from env)")
+	apiBase := fs.String("github-api-url", "", "Optional GitHub API base URL (defaults to https://api.github.com)")
+	if err := fs.Parse(args); err != nil {
+		return domain.ExitInvalidInput
+	}
+	if fs.NArg() == 0 {
+		fmt.Fprintln(stderr, "usage: faultline pr-report [flags] <report1.json> [report2.json ...]")
+		return domain.ExitInvalidInput
+	}
+	if *post {
+		if _, err := gh.NormalizeRepo(*repo); err != nil || *prNum <= 0 {
+			fmt.Fprintln(stderr, "--post requires valid --repo owner/repo and positive --pr number")
+			return domain.ExitInvalidInput
+		}
+		if strings.TrimSpace(os.Getenv("GITHUB_TOKEN")) == "" {
+			fmt.Fprintln(stderr, "--post requires GITHUB_TOKEN environment variable")
+			return domain.ExitInvalidInput
+		}
+	}
+	if strings.TrimSpace(*outPath) != "" {
+		cleaned := filepath.Clean(*outPath)
+		if fi, statErr := os.Lstat(cleaned); statErr == nil {
+			if fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+				fmt.Fprintf(stderr, "refusing to write PR report to directory or symlink %q\n", cleaned)
+				return domain.ExitInfraError
+			}
+		}
+	}
+
+	const maxReportBytes = 16 << 20 // 16 MiB per report file
+	reps := make([]*domain.RunReport, 0, fs.NArg())
+	for _, p := range fs.Args() {
+		f, err := os.Open(p)
+		if err != nil {
+			fmt.Fprintf(stderr, "open report %q failed: %v\n", p, err)
+			return domain.ExitInfraError
+		}
+		data, readErr := io.ReadAll(io.LimitReader(f, maxReportBytes+1))
+		_ = f.Close()
+		if readErr != nil {
+			fmt.Fprintf(stderr, "read report %q failed: %v\n", p, readErr)
+			return domain.ExitInfraError
+		}
+		if len(data) > maxReportBytes {
+			fmt.Fprintf(stderr, "report %q exceeds %d bytes\n", p, maxReportBytes)
+			return domain.ExitInvalidInput
+		}
+		var rep domain.RunReport
+		if err := json.Unmarshal(data, &rep); err != nil {
+			fmt.Fprintf(stderr, "parse report %q failed: %v\n", p, err)
+			return domain.ExitInvalidInput
+		}
+		reps = append(reps, &rep)
+	}
+
+	md := gh.RenderMarkdownReport(reps, gh.PRMetadata{
+		Repository: *repo,
+		PRNumber:   *prNum,
+		CommitSHA:  *commitSHA,
+	})
+
+	if strings.TrimSpace(*outPath) != "" {
+		cleaned := filepath.Clean(*outPath)
+		if err := os.WriteFile(cleaned, []byte(md), 0o600); err != nil {
+			fmt.Fprintf(stderr, "write PR report %q failed: %v\n", cleaned, err)
+			return domain.ExitInfraError
+		}
+		fmt.Fprintf(stdout, "wrote PR report %s (%d run(s))\n", cleaned, len(reps))
+	} else {
+		_, _ = io.WriteString(stdout, md)
+	}
+
+	if *post {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		res, err := gh.UpsertPRComment(ctx, gh.ClientConfig{
+			BaseURL:    *apiBase,
+			Token:      os.Getenv("GITHUB_TOKEN"),
+			Repository: *repo,
+		}, *prNum, md)
+		if err != nil {
+			fmt.Fprintf(stderr, "post PR comment failed: %v\n", err)
+			return domain.ExitInfraError
+		}
+		action := "created"
+		if res.Updated {
+			action = "updated"
+		}
+		fmt.Fprintf(stdout, "%s PR comment %d (%s)\n", action, res.CommentID, res.HTMLURL)
+	}
+	return domain.ExitPass
+}
+
 func cmdCleanup(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("cleanup", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -550,7 +654,7 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 		checks = append(checks, probeCommand("wsl", false, "wsl", "--status"))
 	}
 
-	fmt.Fprintln(stdout, "Faultline Doctor (Phase 9)")
+	fmt.Fprintln(stdout, "Faultline Doctor (Phase 11)")
 	fmt.Fprintln(stdout, "--------------------------")
 	failedRequired := false
 	for _, c := range checks {

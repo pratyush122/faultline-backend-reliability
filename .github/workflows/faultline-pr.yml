@@ -1,0 +1,141 @@
+name: Faultline PR Check
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "demo/**"
+      - "configs/**"
+      - "cmd/faultline/**"
+      - "cmd/httpproxy/**"
+      - "cmd/netrelay/**"
+      - "internal/**"
+      - ".github/workflows/faultline-pr.yml"
+
+# Least privilege at workflow level; never use pull_request_target with untrusted checkout.
+permissions:
+  contents: read
+
+concurrency:
+  group: faultline-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  faultline-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build CLI and sandbox images
+        run: |
+          go build -o bin/faultline ./cmd/faultline
+          docker build -t faultline/payment-provider:local ./demo/payment-provider
+          docker build -t faultline/checkout:correct ./demo/checkout
+          docker build -f cmd/netrelay/Dockerfile -t faultline/netrelay:local .
+          docker build -f cmd/httpproxy/Dockerfile -t faultline/httpproxy:local .
+
+      - name: Run PR reliability scenarios against correct implementation
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_SHA: ${{ github.event.pull_request.head.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+          rc1=0
+          ./bin/faultline run --demo-mode --image faultline/checkout:correct --out reports/basic-checkout configs/examples/basic-checkout.yaml || rc1=$?
+          rc2=0
+          ./bin/faultline run --demo-mode --image faultline/checkout:correct --out reports/crash-after-payment configs/examples/crash-after-payment.yaml || rc2=$?
+          REPORT_FILES=()
+          [ -f reports/basic-checkout/report.json ] && REPORT_FILES+=(reports/basic-checkout/report.json)
+          [ -f reports/crash-after-payment/report.json ] && REPORT_FILES+=(reports/crash-after-payment/report.json)
+          if [ "${#REPORT_FILES[@]}" -gt 0 ]; then
+            ./bin/faultline pr-report \
+              --out reports/pr-comment.md \
+              --repo "$REPO" \
+              --pr "$PR_NUMBER" \
+              --commit "$PR_SHA" \
+              "${REPORT_FILES[@]}"
+          fi
+          if [ "$rc1" -ne 0 ] || [ "$rc2" -ne 0 ]; then
+            echo "One or more PR reliability checks failed (basic=$rc1, crash=$rc2)"
+            exit 1
+          fi
+
+      - name: Verify zero leaked Faultline-managed Docker resources
+        if: always()
+        run: |
+          LEAKED_C="$(docker ps -aq --filter label=faultline.managed=true)"
+          LEAKED_N="$(docker network ls -q --filter label=faultline.managed=true)"
+          ./bin/faultline cleanup || true
+          test -z "$LEAKED_C"
+          test -z "$LEAKED_N"
+
+      - name: Upload PR reliability report artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: faultline-pr-report
+          path: reports/
+          retention-days: 14
+
+  # Separate privileged reporting job: executes zero PR code and zero PR-built binaries.
+  pr-comment:
+    needs: faultline-test
+    if: >-
+      always() &&
+      !cancelled() &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Download PR report artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: faultline-pr-report
+          path: pr-report
+
+      - name: Create or update Faultline PR comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          COMMENT_FILE="pr-report/pr-comment.md"
+          if [ ! -e "$COMMENT_FILE" ]; then
+            echo "pr-comment.md not produced; skipping comment update."
+            exit 0
+          fi
+          test ! -L "$COMMENT_FILE"
+          test -f "$COMMENT_FILE"
+          SIZE="$(wc -c < "$COMMENT_FILE")"
+          test "$SIZE" -le 65536
+          grep -qF '<!-- faultline-reliability-report -->' "$COMMENT_FILE"
+
+          EXISTING_ID="$(gh api --paginate --slurp "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+            --jq 'add // [] | [.[] | select((.user.login // "") == "github-actions[bot]" and ((.body // "") | contains("<!-- faultline-reliability-report -->")))] | first | .id // empty')"
+
+          PAYLOAD="$(jq -n --rawfile body "$COMMENT_FILE" '{body: $body}')"
+          if [ -n "$EXISTING_ID" ]; then
+            [[ "$EXISTING_ID" =~ ^[0-9]+$ ]]
+            printf '%s' "$PAYLOAD" | gh api -X PATCH "repos/${REPO}/issues/comments/${EXISTING_ID}" --input - > /dev/null
+            echo "Updated Faultline comment #${EXISTING_ID}"
+          else
+            printf '%s' "$PAYLOAD" | gh api -X POST "repos/${REPO}/issues/${PR_NUMBER}/comments" --input - > /dev/null
+            echo "Created new Faultline comment on PR #${PR_NUMBER}"
+          fi

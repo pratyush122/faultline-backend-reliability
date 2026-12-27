@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -175,5 +177,86 @@ func TestCmdReplayAndMinimizeValidation(t *testing.T) {
 				t.Fatalf("%s: got exit %d, want %d (stderr=%s)", tc.name, got, tc.want, stderr.String())
 			}
 		})
+	}
+}
+
+func TestCmdPRReport(t *testing.T) {
+	dir := t.TempDir()
+	repPath := filepath.Join(dir, "report.json")
+	rep := domain.RunReport{
+		SchemaVersion: "1",
+		RunID:         "run-pr-1",
+		Scenario:      "crash-after-payment",
+		AppImage:      "faultline/checkout:buggy-payment",
+		Verdict:       domain.VerdictFail,
+		Invariants: []domain.InvariantResult{
+			{Name: "one_charge_per_checkout", Verdict: domain.VerdictFail, Actual: "2 charges"},
+		},
+	}
+	b, err := json.Marshal(rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(repPath, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"pr-report"}, &stdout, &stderr); code != domain.ExitInvalidInput {
+		t.Fatalf("expected exit 2 for 0 args, got %d", code)
+	}
+	if code := run([]string{"pr-report", "--post", repPath}, &stdout, &stderr); code != domain.ExitInvalidInput {
+		t.Fatalf("expected exit 2 for --post without --repo/--pr, got %d", code)
+	}
+
+	outMD := filepath.Join(dir, "pr-comment.md")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{
+		"pr-report",
+		"--out", outMD,
+		"--repo", "pratyush122/faultline-backend-reliability",
+		"--pr", "42",
+		"--commit", "0123456789abcdef0123456789abcdef01234567",
+		repPath,
+	}, &stdout, &stderr); code != domain.ExitPass {
+		t.Fatalf("expected exit 0 even on FAIL report, got %d (stderr=%s)", code, stderr.String())
+	}
+	data, err := os.ReadFile(outMD)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md := string(data)
+	if !strings.Contains(md, "<!-- faultline-reliability-report -->") || !strings.Contains(md, "one_charge_per_checkout") {
+		t.Fatalf("unexpected generated PR comment:\n%s", md)
+	}
+
+	// Exercise --post against loopback httptest.Server using GITHUB_TOKEN env.
+	posted := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet:
+			_ = json.NewEncoder(w).Encode([]map[string]any{})
+		case r.Method == http.MethodPost:
+			posted = true
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 77, "html_url": "https://example.test/77"})
+		default:
+			http.Error(w, "unexpected", http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("GITHUB_TOKEN", "test_env_token")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{
+		"pr-report",
+		"--post",
+		"--github-api-url", srv.URL,
+		"--repo", "pratyush122/faultline-backend-reliability",
+		"--pr", "42",
+		repPath,
+	}, &stdout, &stderr); code != domain.ExitPass || !posted {
+		t.Fatalf("expected --post success: code=%d posted=%v stderr=%s", code, posted, stderr.String())
 	}
 }

@@ -11,6 +11,7 @@
 [![Phase 8 Deploy & Shutdown E2E](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase8-e2e.yml/badge.svg)](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase8-e2e.yml)
 [![Phase 9 API & Queue E2E](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase9-e2e.yml/badge.svg)](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase9-e2e.yml)
 [![Phase 10 Web Dashboard](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase10-web.yml/badge.svg)](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase10-web.yml)
+[![Phase 11 GitHub Integration E2E](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase11-e2e.yml/badge.svg)](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/phase11-e2e.yml)
 [![Deploy GitHub Pages](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/pages.yml/badge.svg)](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/pages.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -24,7 +25,7 @@ Faultline is a language-independent, data-aware backend reliability testing plat
 
 ## Status
 
-**Current phase:** Phase 10 complete (React + TypeScript + Tailwind v4 dashboard live on GitHub Pages in `static-demo` snapshot mode from 20 real CI-captured runs + `live` API mode against Phase 9 `cmd/api`). Ready for Phase 11 (GitHub PR integration & `.devcontainer`).
+**Current phase:** Phase 11 implemented (GitHub HMAC webhooks, delivery deduplication, obsolete PR run cancellation, `faultline pr-report`, two-job secure PR workflow, and `.devcontainer/`). CI verification in progress.
 
 See [Roadmap](#roadmap) for remaining phases.
 
@@ -96,7 +97,7 @@ Faultline is built to run and showcase completely free with zero credit card req
 - **GitHub Actions** (public repository: unlimited standard Linux runners with Docker) runs real integration sandboxes and captures real traces/replay artifacts.
 - **GitHub Pages** (deployed via `actions/deploy-pages`) hosts the React dashboard in `static-demo` mode loaded from 20 real CI-captured run snapshots: [https://pratyush122.github.io/faultline-backend-reliability/](https://pratyush122.github.io/faultline-backend-reliability/) (enabled by `.github/workflows/pages.yml`).
 - **Local Docker Compose + `cloudflared` quick tunnel** supports free temporary live interview demos (polling/WebSockets instead of SSE).
-- **GitHub Codespaces** (`.devcontainer/`, planned in Phase 11) supports free browser-based runs.
+- **GitHub Codespaces** ([.devcontainer/devcontainer.json](.devcontainer/devcontainer.json)) supports free browser-based runs.
 
 ---
 
@@ -128,7 +129,7 @@ Faultline is built to run and showcase completely free with zero credit card req
 | 8 | Deploy & graceful-shutdown testing (`SIGTERM` vs `SIGKILL`) | **Done (E2E green)** |
 | 9 | Control-plane REST API & PostgreSQL `SKIP LOCKED` job queue | **Done (E2E green)** |
 | 10 | React dashboard (`live` API + `static-demo` GitHub Pages mode) | **Done (Playwright & Pages live)** |
-| 11 | GitHub PR integration & `.devcontainer` | Planned |
+| 11 | GitHub PR integration & `.devcontainer` | **In progress (CI verification pending)** |
 | 12 | Hardening (auth, rate limits, fuzz tests, benchmarks, demo media) | Planned |
 
 ---
@@ -139,6 +140,7 @@ Faultline is built to run and showcase completely free with zero credit card req
 - [docs/setup-log.md](docs/setup-log.md) — Chronological machine setup & command verification log
 - [docs/api.md](docs/api.md) — Control-plane REST API v1 contract & auth model
 - [docs/phases/phase-10.md](docs/phases/phase-10.md) — Dashboard architecture, data modes, and verification notes
+- [docs/phases/phase-11.md](docs/phases/phase-11.md) — GitHub webhooks, secure PR reporting workflow, and Codespaces devcontainer
 - [docs/architecture.md](docs/architecture.md) — System boundaries, components, and invariants
 - [docs/threat-model.md](docs/threat-model.md) — Sandbox security model & trust boundaries
 - [docs/configuration.md](docs/configuration.md) — v1 YAML configuration contract

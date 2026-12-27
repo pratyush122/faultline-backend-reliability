@@ -1,0 +1,37 @@
+{
+  "name": "Faultline Dev Environment",
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+  "features": {
+    "ghcr.io/devcontainers/features/go:1": {
+      "version": "latest"
+    },
+    "ghcr.io/devcontainers/features/docker-in-docker:2": {
+      "moby": true
+    },
+    "ghcr.io/devcontainers/features/node:1": {
+      "version": "22"
+    },
+    "ghcr.io/devcontainers/features/python:1": {
+      "version": "3.12"
+    }
+  },
+  "forwardPorts": [8080, 5173, 4173, 5432],
+  "portsAttributes": {
+    "8080": { "label": "Faultline Control-Plane API" },
+    "5173": { "label": "Faultline Dashboard (Vite dev)" },
+    "4173": { "label": "Faultline Dashboard (preview)" },
+    "5432": { "label": "PostgreSQL 18" }
+  },
+  "postCreateCommand": "go mod download && npm --prefix web ci --no-audit --no-fund && go run ./cmd/faultline doctor",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "golang.go",
+        "dbaeumer.vscode-eslint",
+        "bradlc.vscode-tailwindcss",
+        "ms-python.python"
+      ]
+    }
+  },
+  "remoteUser": "vscode"
+}

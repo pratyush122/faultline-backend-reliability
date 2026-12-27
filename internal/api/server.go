@@ -24,13 +24,14 @@ const MaxRequestBodyBytes = 1 << 20 // 1 MiB
 var requestIDRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 
 type ServerConfig struct {
-	Store       *queue.Store
-	Artifacts   *artifacts.Store
-	APIToken    string
-	WorkerToken string
-	CORSOrigins []string
-	Version     string
-	Logger      *slog.Logger
+	Store               *queue.Store
+	Artifacts           *artifacts.Store
+	APIToken            string
+	WorkerToken         string
+	GitHubWebhookSecret string
+	CORSOrigins         []string
+	Version             string
+	Logger              *slog.Logger
 }
 
 type Server struct {
@@ -120,6 +121,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/runs/{id}/artifacts", s.requireAPIToken(s.handleListRunArtifacts))
 	s.mux.HandleFunc("GET /api/v1/runs/{id}/artifacts/{filename}", s.requireAPIToken(s.handleDownloadRunArtifact))
 	s.mux.HandleFunc("GET /api/v1/runs/{id}/report", s.requireAPIToken(s.handleGetRunReport))
+
+	// GitHub App / PR webhook integration (HMAC-SHA256 authenticated; never uses API_TOKEN)
+	s.mux.HandleFunc("POST /webhooks/github", s.handleGitHubWebhook)
+	s.mux.HandleFunc("POST /api/v1/github/installations", s.requireAPIToken(s.handleUpsertGitHubInstallation))
+	s.mux.HandleFunc("GET /api/v1/github/installations", s.requireAPIToken(s.handleListGitHubInstallations))
+	s.mux.HandleFunc("POST /api/v1/github/installations/{id}/sync", s.requireAPIToken(s.handleSyncGitHubInstallation))
 
 	// Workers (read via API token; internal register/heartbeat strictly require WorkerToken)
 	s.mux.HandleFunc("GET /api/v1/workers", s.requireAPIToken(s.handleListWorkers))

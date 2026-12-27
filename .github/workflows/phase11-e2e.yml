@@ -1,0 +1,158 @@
+name: Phase 11 GitHub Integration E2E
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "go.mod"
+      - "go.sum"
+      - "cmd/api/**"
+      - "cmd/faultline/**"
+      - "internal/api/**"
+      - "internal/github/**"
+      - "internal/queue/**"
+      - "migrations/**"
+      - "configs/examples/basic-checkout.yaml"
+      - ".github/workflows/phase11-e2e.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "go.mod"
+      - "go.sum"
+      - "cmd/api/**"
+      - "cmd/faultline/**"
+      - "internal/api/**"
+      - "internal/github/**"
+      - "internal/queue/**"
+      - "migrations/**"
+      - "configs/examples/basic-checkout.yaml"
+      - ".github/workflows/phase11-e2e.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phase11-e2e-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  github-integration-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: faultline
+          POSTGRES_PASSWORD: faultline_ci_only_password
+          POSTGRES_DB: faultline_control
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd="pg_isready -U faultline -d faultline_control"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+    env:
+      TEST_DATABASE_URL: postgresql://faultline:faultline_ci_only_password@127.0.0.1:5432/faultline_control?sslmode=disable
+      DATABASE_URL: postgresql://faultline:faultline_ci_only_password@127.0.0.1:5432/faultline_control?sslmode=disable
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run unit and PG18 integration tests with race detector
+        run: |
+          go test -race -count=1 -v ./internal/github/... ./internal/api/... ./cmd/faultline/...
+          go test -race -count=1 -v -tags=integration ./internal/queue/...
+
+      - name: Build api and CLI binaries
+        run: |
+          go build -o bin/api ./cmd/api
+          go build -o bin/faultline ./cmd/faultline
+
+      - name: Smoke-test fail-closed HMAC webhooks, deduplication, fork policy, and obsolete-run cancellation
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts artifacts/store
+          API_TOK="$(openssl rand -hex 24)"
+          WRK_TOK="$(openssl rand -hex 24)"
+          WH_SECRET="$(openssl rand -hex 24)"
+          export FAULTLINE_API_TOKEN="$API_TOK"
+          export FAULTLINE_WORKER_TOKEN="$WRK_TOK"
+
+          # 1. Verify 503 fail-closed when GITHUB_WEBHOOK_SECRET is unset.
+          PID=""
+          trap 'if [ -n "$PID" ]; then kill -TERM "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; fi' EXIT
+          ./bin/api -listen 127.0.0.1:18081 -artifact-dir ./artifacts/store -reaper-interval 0 > artifacts/api-nosecret.log 2>&1 &
+          PID=$!
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:18081/health/ready > /dev/null; then break; fi
+            sleep 0.5
+          done
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -d '{}' http://127.0.0.1:18081/webhooks/github)" -eq 503
+          kill -TERM "$PID"; wait "$PID" || true
+          PID=""
+
+          # 2. Restart with ephemeral GITHUB_WEBHOOK_SECRET and exercise full lifecycle.
+          export GITHUB_WEBHOOK_SECRET="$WH_SECRET"
+          ./bin/api -listen 127.0.0.1:18082 -artifact-dir ./artifacts/store -reaper-interval 0 > artifacts/api.log 2>&1 &
+          PID=$!
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:18082/health/ready > /dev/null; then break; fi
+            sleep 0.5
+          done
+
+          sign() {
+            printf 'sha256=%s' "$(printf '%s' "$1" | openssl dgst -sha256 -hmac "$WH_SECRET" | awk '{print $NF}')"
+          }
+
+          # Invalid signature -> 401; bad delivery header -> 400.
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'X-Hub-Signature-256: sha256=0000000000000000000000000000000000000000000000000000000000000000' -d '{}' http://127.0.0.1:18082/webhooks/github)" -eq 401
+          PING_BODY='{"repository":{"full_name":"pratyush122/faultline-backend-reliability"}}'
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "X-Hub-Signature-256: $(sign "$PING_BODY")" -H 'X-GitHub-Event: ping' -H 'X-GitHub-Delivery: ../bad' -d "$PING_BODY" http://127.0.0.1:18082/webhooks/github)" -eq 400
+
+          # Create project, scenario, and installation mapping.
+          PROJ_ID="$(curl -sf -X POST -H "Authorization: Bearer $API_TOK" -H "Content-Type: application/json" \
+            -d '{"name":"gh-ci-proj","repository_url":"https://github.com/pratyush122/faultline-backend-reliability","default_branch":"main","config":{}}' \
+            http://127.0.0.1:18082/api/v1/projects | jq -r '.id')"
+          SCEN_BODY="$(yq -o=json '.' configs/examples/basic-checkout.yaml | jq -c '{config: .}')"
+          SCEN_ID="$(curl -sf -X POST -H "Authorization: Bearer $API_TOK" -H "Content-Type: application/json" \
+            -d "$SCEN_BODY" "http://127.0.0.1:18082/api/v1/projects/$PROJ_ID/scenarios" | jq -r '.id')"
+          INST_BODY="$(jq -n --arg pid "$PROJ_ID" --arg sid "$SCEN_ID" '{id:1001,account_login:"pratyush122",repository:"pratyush122/faultline-backend-reliability",project_id:$pid,scenario_id:$sid,status:"active"}')"
+          curl -sf -X POST -H "Authorization: Bearer $API_TOK" -H "Content-Type: application/json" -d "$INST_BODY" http://127.0.0.1:18082/api/v1/github/installations | jq -e '.id == 1001'
+          curl -sf -H "Authorization: Bearer $API_TOK" http://127.0.0.1:18082/api/v1/github/installations | jq -e '.installations | length >= 1'
+          curl -sf -X POST -H "Authorization: Bearer $API_TOK" http://127.0.0.1:18082/api/v1/github/installations/1001/sync | jq -e '.status == "active"'
+
+          # opened -> processed; duplicate delivery -> duplicate; synchronize -> cancels old run; fork -> ignored; closed -> cancels new run.
+          SHA1="1111111111111111111111111111111111111111"
+          SHA2="2222222222222222222222222222222222222222"
+          OPEN_BODY="$(jq -cn --arg sha "$SHA1" '{action:"opened",number:42,repository:{full_name:"pratyush122/faultline-backend-reliability"},pull_request:{number:42,head:{sha:$sha,repo:{fork:false,full_name:"pratyush122/faultline-backend-reliability"}}}}')"
+          R1="$(curl -sf -X POST -H "X-Hub-Signature-256: $(sign "$OPEN_BODY")" -H 'X-GitHub-Event: pull_request' -H 'X-GitHub-Delivery: ci-d-1' -d "$OPEN_BODY" http://127.0.0.1:18082/webhooks/github)"
+          echo "$R1" | jq -e '.status == "processed" and .duplicate == false and (.run_id | length > 0)'
+          RUN1_ID="$(echo "$R1" | jq -r '.run_id')"
+
+          curl -sf -X POST -H "X-Hub-Signature-256: $(sign "$OPEN_BODY")" -H 'X-GitHub-Event: pull_request' -H 'X-GitHub-Delivery: ci-d-1' -d "$OPEN_BODY" http://127.0.0.1:18082/webhooks/github | jq -e '.duplicate == true'
+
+          SYNC_BODY="$(jq -cn --arg sha "$SHA2" '{action:"synchronize",number:42,repository:{full_name:"pratyush122/faultline-backend-reliability"},pull_request:{number:42,head:{sha:$sha,repo:{fork:false,full_name:"pratyush122/faultline-backend-reliability"}}}}')"
+          R2="$(curl -sf -X POST -H "X-Hub-Signature-256: $(sign "$SYNC_BODY")" -H 'X-GitHub-Event: pull_request' -H 'X-GitHub-Delivery: ci-d-2' -d "$SYNC_BODY" http://127.0.0.1:18082/webhooks/github)"
+          echo "$R2" | jq -e '.status == "processed" and .cancelled_runs == 1'
+          curl -sf -H "Authorization: Bearer $API_TOK" "http://127.0.0.1:18082/api/v1/runs/$RUN1_ID" | jq -e '.status == "cancelled"'
+
+          FORK_BODY="$(jq -cn --arg sha "$SHA2" '{action:"opened",number:43,repository:{full_name:"pratyush122/faultline-backend-reliability"},pull_request:{number:43,head:{sha:$sha,repo:{fork:true,full_name:"other/faultline-backend-reliability"}}}}')"
+          curl -sf -X POST -H "X-Hub-Signature-256: $(sign "$FORK_BODY")" -H 'X-GitHub-Event: pull_request' -H 'X-GitHub-Delivery: ci-d-fork' -d "$FORK_BODY" http://127.0.0.1:18082/webhooks/github | jq -e '.status == "ignored"'
+
+          CLOSE_BODY="$(jq -cn --arg sha "$SHA2" '{action:"closed",number:42,repository:{full_name:"pratyush122/faultline-backend-reliability"},pull_request:{number:42,head:{sha:$sha,repo:{fork:false,full_name:"pratyush122/faultline-backend-reliability"}}}}')"
+          curl -sf -X POST -H "X-Hub-Signature-256: $(sign "$CLOSE_BODY")" -H 'X-GitHub-Event: pull_request' -H 'X-GitHub-Delivery: ci-d-3' -d "$CLOSE_BODY" http://127.0.0.1:18082/webhooks/github | jq -e '.status == "processed" and .cancelled_runs == 1'
+
+          # Verify webhook secret never leaked into API logs.
+          rc=0; grep -qF "$WH_SECRET" artifacts/api.log || rc=$?; test "$rc" -eq 1
+          echo "Phase 11 live webhook smoke test PASSED"
