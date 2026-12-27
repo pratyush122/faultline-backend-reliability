@@ -1,0 +1,80 @@
+name: Phase 10 Web Dashboard
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "web/**"
+      - ".github/workflows/phase10-web.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "web/**"
+      - ".github/workflows/phase10-web.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phase10-web-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  web-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Security & snapshot integrity checks
+        run: |
+          test -f dist/demo-snapshot.json
+          jq -e '.schema_version == "1" and (.runs | length) == 20 and ([.runs[] | select(.verdict == "PASS")] | length) == 11 and ([.runs[] | select(.verdict == "FAIL")] | length) == 9' dist/demo-snapshot.json
+          rc=0
+          grep -rnE 'dangerouslySetInnerHTML|innerHTML|outerHTML|document\.write|\beval\(|new[[:space:]]+Function' index.html src/ || rc=$?
+          test "$rc" -eq 1
+          rc=0
+          grep -rnE 'ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|AKIA[0-9A-Z]{16}|BEGIN[[:space:]][A-Z]*[[:space:]]*PRIVATE[[:space:]]KEY|"Authorization"[[:space:]]*:[[:space:]]*"Bearer[[:space:]]+[^"]{8,}"|Authorization:[[:space:]]*Bearer[[:space:]]+[A-Za-z0-9._-]{8,}|postgres(ql)?://[^"'"'"'[:space:]]+:[^"'"'"'[:space:]]+@' public/ src/ dist/ || rc=$?
+          test "$rc" -eq 1
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Run Playwright E2E tests
+        run: npm run test:e2e
+
+      - name: Upload Playwright screenshots and report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: phase10-playwright
+          path: |
+            web/test-results/
+            web/playwright-report/
+          retention-days: 14
