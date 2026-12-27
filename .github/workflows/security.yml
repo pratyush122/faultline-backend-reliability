@@ -55,7 +55,7 @@ jobs:
             exit 1
           fi
           rc=0
-          grep -rnE '^[^#]*\bpull_request_target\b' .github/workflows/ || rc=$?
+          grep -rnE '^[[:space:]]*(pull_request_target:|on:.*\bpull_request_target\b|-[[:space:]]*pull_request_target\b)' .github/workflows/ || rc=$?
           test "$rc" -eq 1
           echo "All workflow actions are SHA-pinned and pull_request_target is absent."
 
