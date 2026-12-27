@@ -27,6 +27,9 @@ All v1 configurations are validated against [`configs/schemas/faultline-v1.schem
 - [`configs/examples/concurrent-last-item.yaml`](../configs/examples/concurrent-last-item.yaml)
 - [`configs/examples/commit-ack-dropped.yaml`](../configs/examples/commit-ack-dropped.yaml)
 - [`configs/examples/before-commit-dropped.yaml`](../configs/examples/before-commit-dropped.yaml)
+- [`configs/examples/deploy-sigterm-graceful.yaml`](../configs/examples/deploy-sigterm-graceful.yaml)
+- [`configs/examples/deploy-sigterm-buggy.yaml`](../configs/examples/deploy-sigterm-buggy.yaml)
+- [`configs/examples/deploy-sigkill.yaml`](../configs/examples/deploy-sigkill.yaml)
 
 Validate any file with:
 

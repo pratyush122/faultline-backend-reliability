@@ -60,7 +60,7 @@ jobs:
       - name: Run crash-after-payment on buggy-payment (expect exit 1 duplicate charge)
         run: |
           set +e
-          ./bin/faultline run --out artifacts/crash-buggy configs/examples/crash-after-payment.yaml
+          ./bin/faultline run --demo-mode --out artifacts/crash-buggy configs/examples/crash-after-payment.yaml
           BCODE=$?
           set -e
           echo "buggy-payment crash exit code: $BCODE"
@@ -77,7 +77,7 @@ jobs:
 
       - name: Run crash-after-payment on correct (expect exit 0 and full recovery)
         run: |
-          ./bin/faultline run --out artifacts/crash-correct --image faultline/checkout:correct configs/examples/crash-after-payment.yaml
+          ./bin/faultline run --demo-mode --out artifacts/crash-correct --image faultline/checkout:correct configs/examples/crash-after-payment.yaml
           jq -e '.verdict == "PASS" and (.invariants | length == 3) and all(.invariants[]; .verdict == "PASS")' artifacts/crash-correct/report.json
           jq -e 'any(.events[]; .component == "fault-engine" and .type == "crash_action_completed")' artifacts/crash-correct/report.json
           jq -e 'any(.events[]; .component == "fault-engine" and .type == "app_recovered")' artifacts/crash-correct/report.json

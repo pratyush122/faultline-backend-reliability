@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 )
@@ -61,6 +62,21 @@ func TestRedactErrorTextScrubsBearerAndDSN(t *testing.T) {
 	}
 	if len(got) > 0 && (contains(got, "eyJhbGci") || contains(got, "supersecret")) {
 		t.Fatalf("secret leaked in redacted error: %q", got)
+	}
+}
+
+func TestValidateProjectRepoAndConfig(t *testing.T) {
+	if err := validateProjectRepoAndConfig("https://github.com/pratyush122/repo", json.RawMessage(`{"env":"demo"}`)); err != nil {
+		t.Fatalf("expected valid project repo/config, got %v", err)
+	}
+	if err := validateProjectRepoAndConfig("https://user:token@github.com/org/repo", json.RawMessage(`{}`)); err == nil {
+		t.Fatal("expected credentialed repository_url to be rejected")
+	}
+	if err := validateProjectRepoAndConfig("", json.RawMessage(`["not-an-object"]`)); err == nil {
+		t.Fatal("expected non-object config JSON to be rejected")
+	}
+	if err := validateProjectRepoAndConfig("", json.RawMessage(`{"api_key":"secret123"}`)); err == nil {
+		t.Fatal("expected secret field in config to be rejected")
 	}
 }
 

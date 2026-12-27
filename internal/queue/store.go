@@ -231,6 +231,9 @@ func (s *Store) UpdateProject(ctx context.Context, id string, repoURL, defaultBr
 	}
 	var rURL, branch any
 	if repoURL != nil {
+		if err := validateProjectRepoAndConfig(*repoURL, json.RawMessage(`{}`)); err != nil {
+			return nil, err
+		}
 		rURL = strings.TrimSpace(*repoURL)
 	}
 	if defaultBranch != nil {
@@ -242,6 +245,9 @@ func (s *Store) UpdateProject(ctx context.Context, id string, repoURL, defaultBr
 	}
 	var cfgArg any
 	if len(cfg) > 0 {
+		if err := validateProjectRepoAndConfig("", cfg); err != nil {
+			return nil, err
+		}
 		cfgArg = string(cfg)
 	}
 	var p Project

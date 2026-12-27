@@ -22,7 +22,7 @@ import (
 	"github.com/pratyush122/faultline-backend-reliability/migrations"
 )
 
-const Version = "1.0.1"
+const Version = "1.0.2"
 
 func main() {
 	workerID := flag.String("id", envOr("FAULTLINE_WORKER_ID", defaultWorkerID()), "Unique worker ID")

@@ -139,7 +139,7 @@ jobs:
 
       - name: Test C06 commit ack dropped + kill_application on correct (expect exit 0)
         run: |
-          ./bin/faultline run --out artifacts/c06-kill-correct configs/examples/commit-ack-dropped.yaml
+          ./bin/faultline run --demo-mode --out artifacts/c06-kill-correct configs/examples/commit-ack-dropped.yaml
           jq -e '.verdict == "PASS" and (.invariants | length == 4) and all(.invariants[]; .verdict == "PASS")' artifacts/c06-kill-correct/report.json
           jq -e 'any(.events[]; .type == "postgres_proxy_armed")' artifacts/c06-kill-correct/report.json
           jq -e 'any(.events[]; .component == "postgres_proxy" and .type == "fault_triggered" and .payload.boundary == "after_commit_before_ack")' artifacts/c06-kill-correct/report.json
