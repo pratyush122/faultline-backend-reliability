@@ -23,6 +23,10 @@ Faultline is a language-independent, data-aware backend reliability testing plat
 
 > A server crashing is not automatically a test failure. A server crashing and permanently losing an order, duplicating a payment, or corrupting inventory is a test failure.
 
+![Faultline live dashboard walkthrough](docs/media/faultline-demo.gif)
+
+*[Watch the full 69-second walkthrough video (MP4)](docs/media/faultline-demo.mp4) · [Resume, LinkedIn & Codespaces showcase kit](docs/showcase.md) · [Oracle ARM64 deploy bundle](deploy/oracle-arm64/README.md)*
+
 ---
 
 ## Status
@@ -148,6 +152,7 @@ Faultline is built to run and showcase completely free with zero credit card req
 - [docs/api.md](docs/api.md) — Control-plane REST API v1 contract & auth model
 - [docs/phases/phase-10.md](docs/phases/phase-10.md) — Dashboard architecture, data modes, and verification notes
 - [docs/deployment.md](docs/deployment.md) — Deployment guide (`$0` Pages, Compose observability, VPS + OIDC/GitHub App, microVM workers)
+- [docs/showcase.md](docs/showcase.md) — Ready-to-use resume bullets, LinkedIn post, and Codespaces walkthrough
 - [docs/demo.md](docs/demo.md) — 5-minute $0 interview demo walkthrough (live Pages + local Docker)
 - [docs/phases/phase-11.md](docs/phases/phase-11.md) — GitHub webhooks, secure PR reporting workflow, and Codespaces devcontainer
 - [docs/phases/phase-12.md](docs/phases/phase-12.md) — v1.0.0 hardening, fuzzing, security audit, and release workflow

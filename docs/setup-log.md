@@ -283,6 +283,11 @@ Verified via `git config --local --list`.
 - **GitHub Actions — 14/14 GREEN on `92b3ac7`:** `CI` (`52224206345`, `90s`), `Demo Integration` (`52224206151`, `72s`), `Deploy GitHub Pages` (`52224206478`, `42s`), `Phase 10 Web Dashboard` (`52224206210`, `40s`), `Phase 11` (`52224206218`, `118s`), `Phase 2` (`52224206448`, `114s`), `Phase 3` (`52224206308`, `140s`), `Phase 4` (`52224206250`, `124s`), `Phase 5` (`52224206398`, `133s`), `Phase 6` (`52224206161`, `151s`), `Phase 7` (`52224206252`, `290s`), `Phase 8` (`52224206363`, `139s`), `Phase 9` (`52224206184`, `86s`), `Security & Fuzz` (`52224206158`, `144s`).
 - **GitHub polish:** Set repo homepage to `https://pratyush122.github.io/faultline-backend-reliability/` and added 12 discoverability topics; verified live Pages `HTTP 200` and sole contributor `pratyush122`. Disk free space: `C:` `11.17 GB`, `D:` `10.47 GB`.
 
+### Step 25 — Recorded Live Dashboard Media, Showcase Kit & Oracle ARM64 Bundle
+- Captured 12 real `1280×720` screenshots directly from `https://pratyush122.github.io/faultline-backend-reliability/` via `scripts/record-demo.mjs` (using existing local Playwright Chromium `1228`; zero downloads).
+- Encoded with local `ffmpeg 8.1.2`: `docs/media/faultline-demo.mp4` (`69.5s`, `1280×720` H.264 `yuv420p`, `1.48 MB`, cross-fades + `+faststart`) and `docs/media/faultline-demo.gif` (`18s`, `960×540`, `509 KiB`, two-pass palette-optimized loop). Visually inspected extracted frames.
+- Embedded GIF & MP4 link in `README.md`, added `docs/showcase.md` (copy-paste resume bullets, LinkedIn post, and 60s Codespaces live walkthrough), and added optional `deploy/oracle-arm64/` (`Caddyfile`, `compose.vps.yaml`, checksum-verified `install.sh`, `README.md`).
+
 ---
 
 ## 4. Platform Status (`v1.1.0` Complete)
