@@ -32,6 +32,7 @@ type ServerConfig struct {
 	APIToken            string
 	WorkerToken         string
 	GitHubWebhookSecret string
+	OIDC                *OIDCVerifier
 	CORSOrigins         []string
 	RateLimitRPS        float64
 	RateLimitBurst      int
@@ -87,7 +88,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		apiRequests: make(map[string]uint64),
 	}
 	s.registerRoutes()
-	s.handler = s.wrapMiddleware(s.mux)
+	s.handler = telemetry.WrapHTTPTraceMiddleware(s.wrapMiddleware(s.mux))
 	return s, nil
 }
 
@@ -99,48 +100,59 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /health/ready", s.handleHealthReady)
 	s.mux.HandleFunc("GET /metrics", s.handleMetrics)
 
+	// Auth identity
+	s.mux.HandleFunc("GET /api/v1/auth/me", s.requireRole(RoleViewer, s.handleAuthMe))
+
 	// Projects
-	s.mux.HandleFunc("POST /api/v1/projects", s.requireAPIToken(s.handleCreateProject))
-	s.mux.HandleFunc("GET /api/v1/projects", s.requireAPIToken(s.handleListProjects))
-	s.mux.HandleFunc("GET /api/v1/projects/{id}", s.requireAPIToken(s.handleGetProject))
-	s.mux.HandleFunc("PATCH /api/v1/projects/{id}", s.requireAPIToken(s.handleUpdateProject))
-	s.mux.HandleFunc("DELETE /api/v1/projects/{id}", s.requireAPIToken(s.handleDeleteProject))
+	s.mux.HandleFunc("POST /api/v1/projects", s.requireRole(RoleOperator, s.handleCreateProject))
+	s.mux.HandleFunc("GET /api/v1/projects", s.requireRole(RoleViewer, s.handleListProjects))
+	s.mux.HandleFunc("GET /api/v1/projects/{id}", s.requireRole(RoleViewer, s.handleGetProject))
+	s.mux.HandleFunc("PATCH /api/v1/projects/{id}", s.requireRole(RoleOperator, s.handleUpdateProject))
+	s.mux.HandleFunc("DELETE /api/v1/projects/{id}", s.requireRole(RoleAdmin, s.handleDeleteProject))
+
+	// Schema-derived & human-approved invariants
+	s.mux.HandleFunc("POST /api/v1/projects/{id}/invariants/suggest", s.requireRole(RoleOperator, s.handleSuggestInvariants))
+	s.mux.HandleFunc("GET /api/v1/projects/{id}/invariants", s.requireRole(RoleViewer, s.handleListProjectInvariants))
+	s.mux.HandleFunc("POST /api/v1/invariants", s.requireRole(RoleOperator, s.handleCreateInvariant))
+	s.mux.HandleFunc("POST /api/v1/invariants/{id}/approve", s.requireRole(RoleOperator, s.handleApproveInvariant))
+	s.mux.HandleFunc("POST /api/v1/invariants/{id}/reject", s.requireRole(RoleOperator, s.handleRejectInvariant))
+	s.mux.HandleFunc("POST /api/v1/invariants/{id}/execute", s.requireRole(RoleOperator, s.handleExecuteInvariant))
 
 	// Scenarios
-	s.mux.HandleFunc("POST /api/v1/projects/{id}/scenarios", s.requireAPIToken(s.handleCreateScenario))
-	s.mux.HandleFunc("GET /api/v1/projects/{id}/scenarios", s.requireAPIToken(s.handleListScenarios))
-	s.mux.HandleFunc("GET /api/v1/scenarios/{id}", s.requireAPIToken(s.handleGetScenario))
-	s.mux.HandleFunc("PUT /api/v1/scenarios/{id}", s.requireAPIToken(s.handleUpdateScenario))
-	s.mux.HandleFunc("DELETE /api/v1/scenarios/{id}", s.requireAPIToken(s.handleDeleteScenario))
-	s.mux.HandleFunc("POST /api/v1/scenarios/validate", s.requireAPIToken(s.handleValidateScenario))
+	s.mux.HandleFunc("POST /api/v1/projects/{id}/scenarios", s.requireRole(RoleOperator, s.handleCreateScenario))
+	s.mux.HandleFunc("GET /api/v1/projects/{id}/scenarios", s.requireRole(RoleViewer, s.handleListScenarios))
+	s.mux.HandleFunc("GET /api/v1/scenarios/{id}", s.requireRole(RoleViewer, s.handleGetScenario))
+	s.mux.HandleFunc("PUT /api/v1/scenarios/{id}", s.requireRole(RoleOperator, s.handleUpdateScenario))
+	s.mux.HandleFunc("DELETE /api/v1/scenarios/{id}", s.requireRole(RoleAdmin, s.handleDeleteScenario))
+	s.mux.HandleFunc("POST /api/v1/scenarios/validate", s.requireRole(RoleViewer, s.handleValidateScenario))
 
 	// Runs
-	s.mux.HandleFunc("POST /api/v1/projects/{id}/runs", s.requireAPIToken(s.handleCreateRun))
-	s.mux.HandleFunc("GET /api/v1/runs", s.requireAPIToken(s.handleListRuns))
-	s.mux.HandleFunc("GET /api/v1/runs/{id}", s.requireAPIToken(s.handleGetRun))
-	s.mux.HandleFunc("POST /api/v1/runs/{id}/cancel", s.requireAPIToken(s.handleCancelRun))
-	s.mux.HandleFunc("POST /api/v1/runs/{id}/replay", s.requireAPIToken(s.handleReplayRun))
+	s.mux.HandleFunc("POST /api/v1/projects/{id}/runs", s.requireRole(RoleOperator, s.handleCreateRun))
+	s.mux.HandleFunc("GET /api/v1/runs", s.requireRole(RoleViewer, s.handleListRuns))
+	s.mux.HandleFunc("GET /api/v1/runs/{id}", s.requireRole(RoleViewer, s.handleGetRun))
+	s.mux.HandleFunc("POST /api/v1/runs/{id}/cancel", s.requireRole(RoleOperator, s.handleCancelRun))
+	s.mux.HandleFunc("POST /api/v1/runs/{id}/replay", s.requireRole(RoleOperator, s.handleReplayRun))
 
 	// Run evidence
-	s.mux.HandleFunc("GET /api/v1/runs/{id}/events", s.requireAPIToken(s.handleListRunEvents))
-	s.mux.HandleFunc("GET /api/v1/runs/{id}/requests", s.requireAPIToken(s.handleListRunRequests))
-	s.mux.HandleFunc("GET /api/v1/runs/{id}/invariants", s.requireAPIToken(s.handleListRunInvariants))
-	s.mux.HandleFunc("GET /api/v1/runs/{id}/artifacts", s.requireAPIToken(s.handleListRunArtifacts))
-	s.mux.HandleFunc("GET /api/v1/runs/{id}/artifacts/{filename}", s.requireAPIToken(s.handleDownloadRunArtifact))
-	s.mux.HandleFunc("GET /api/v1/runs/{id}/report", s.requireAPIToken(s.handleGetRunReport))
+	s.mux.HandleFunc("GET /api/v1/runs/{id}/events", s.requireRole(RoleViewer, s.handleListRunEvents))
+	s.mux.HandleFunc("GET /api/v1/runs/{id}/requests", s.requireRole(RoleViewer, s.handleListRunRequests))
+	s.mux.HandleFunc("GET /api/v1/runs/{id}/invariants", s.requireRole(RoleViewer, s.handleListRunInvariants))
+	s.mux.HandleFunc("GET /api/v1/runs/{id}/artifacts", s.requireRole(RoleViewer, s.handleListRunArtifacts))
+	s.mux.HandleFunc("GET /api/v1/runs/{id}/artifacts/{filename}", s.requireRole(RoleViewer, s.handleDownloadRunArtifact))
+	s.mux.HandleFunc("GET /api/v1/runs/{id}/report", s.requireRole(RoleViewer, s.handleGetRunReport))
 
 	// GitHub App / PR webhook integration (HMAC-SHA256 authenticated; never uses API_TOKEN)
 	s.mux.HandleFunc("POST /webhooks/github", s.handleGitHubWebhook)
-	s.mux.HandleFunc("POST /api/v1/github/installations", s.requireAPIToken(s.handleUpsertGitHubInstallation))
-	s.mux.HandleFunc("GET /api/v1/github/installations", s.requireAPIToken(s.handleListGitHubInstallations))
-	s.mux.HandleFunc("POST /api/v1/github/installations/{id}/sync", s.requireAPIToken(s.handleSyncGitHubInstallation))
+	s.mux.HandleFunc("POST /api/v1/github/installations", s.requireRole(RoleAdmin, s.handleUpsertGitHubInstallation))
+	s.mux.HandleFunc("GET /api/v1/github/installations", s.requireRole(RoleViewer, s.handleListGitHubInstallations))
+	s.mux.HandleFunc("POST /api/v1/github/installations/{id}/sync", s.requireRole(RoleAdmin, s.handleSyncGitHubInstallation))
 
-	// Audit trail (read-only via API token)
-	s.mux.HandleFunc("GET /api/v1/audit-logs", s.requireAPIToken(s.handleListAuditLogs))
+	// Audit trail (read-only via admin token/role)
+	s.mux.HandleFunc("GET /api/v1/audit-logs", s.requireRole(RoleAdmin, s.handleListAuditLogs))
 
-	// Workers (read via API token; internal register/heartbeat strictly require WorkerToken)
-	s.mux.HandleFunc("GET /api/v1/workers", s.requireAPIToken(s.handleListWorkers))
-	s.mux.HandleFunc("GET /api/v1/workers/{id}", s.requireAPIToken(s.handleGetWorker))
+	// Workers (read via viewer role; internal register/heartbeat strictly require WorkerToken)
+	s.mux.HandleFunc("GET /api/v1/workers", s.requireRole(RoleViewer, s.handleListWorkers))
+	s.mux.HandleFunc("GET /api/v1/workers/{id}", s.requireRole(RoleViewer, s.handleGetWorker))
 	s.mux.HandleFunc("POST /api/v1/workers/register", s.requireWorkerToken(s.handleRegisterWorker))
 	s.mux.HandleFunc("POST /api/v1/workers/{id}/heartbeat", s.requireWorkerToken(s.handleWorkerHeartbeat))
 }

@@ -24,9 +24,10 @@ import (
 	"github.com/pratyush122/faultline-backend-reliability/internal/reports"
 	"github.com/pratyush122/faultline-backend-reliability/internal/runner"
 	"github.com/pratyush122/faultline-backend-reliability/internal/sandbox"
+	"github.com/pratyush122/faultline-backend-reliability/internal/telemetry"
 )
 
-const Version = "1.0.2"
+const Version = "1.1.0"
 
 const defaultConfigTemplate = `version: "1"
 project:
@@ -177,6 +178,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	pgProxyImage := fs.String("pgproxy-image", sandbox.PGProxyImageDefault, "Image for PostgreSQL 18 wire fault proxy")
 	repeat := fs.Int("repeat", 1, "Number of sequential requests to send")
 	demoMode := fs.Bool("demo-mode", false, "Explicitly pass FAULTLINE_DEMO_MODE=true to the target app container")
+	runtimeFlag := fs.String("runtime", "", "Override sandbox runtime: docker|gvisor|kata|firecracker")
 	if err := fs.Parse(args); err != nil {
 		return domain.ExitInvalidInput
 	}
@@ -210,6 +212,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		RepeatCount:      *repeat,
 		KeepArtifacts:    true,
 		EnableDemoMode:   *demoMode,
+		RuntimeOverride:  *runtimeFlag,
 	}
 	seedSet := false
 	fs.Visit(func(f *flag.Flag) {
@@ -224,6 +227,15 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	shutdownOTel, _, otelErr := telemetry.InitTracer(ctx, "faultline-cli", Version)
+	if otelErr == nil {
+		defer func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = shutdownOTel(shutCtx)
+		}()
+	}
 
 	report, err := runner.Execute(ctx, cfg, opts)
 	if report != nil {
@@ -492,7 +504,7 @@ func cmdPRReport(args []string, stdout, stderr io.Writer) int {
 	repo := fs.String("repo", "", "GitHub repository owner/repo")
 	prNum := fs.Int("pr", 0, "Pull request number")
 	commitSHA := fs.String("commit", "", "Commit SHA pinned to the report")
-	post := fs.Bool("post", false, "Upsert the comment via GitHub API (reads GITHUB_TOKEN from env)")
+	post := fs.Bool("post", false, "Upsert the comment via GitHub API (reads GITHUB_TOKEN or GITHUB_APP_* env)")
 	authorLogin := fs.String("author", "github-actions[bot]", "Only update existing PR comments authored by this login (empty disables check)")
 	apiBase := fs.String("github-api-url", "", "Optional GitHub API base URL (defaults to https://api.github.com)")
 	if err := fs.Parse(args); err != nil {
@@ -502,13 +514,22 @@ func cmdPRReport(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "usage: faultline pr-report [flags] <report1.json> [report2.json ...]")
 		return domain.ExitInvalidInput
 	}
+	var appAuth *gh.AppTokenSource
+	var appInstID int64
+	var usingAppAuth bool
 	if *post {
 		if _, err := gh.NormalizeRepo(*repo); err != nil || *prNum <= 0 {
 			fmt.Fprintln(stderr, "--post requires valid --repo owner/repo and positive --pr number")
 			return domain.ExitInvalidInput
 		}
-		if strings.TrimSpace(os.Getenv("GITHUB_TOKEN")) == "" {
-			fmt.Fprintln(stderr, "--post requires GITHUB_TOKEN environment variable")
+		var aErr error
+		appAuth, appInstID, usingAppAuth, aErr = gh.LoadAppAuthFromEnv(*apiBase)
+		if aErr != nil {
+			fmt.Fprintf(stderr, "invalid GitHub App auth config: %v\n", aErr)
+			return domain.ExitInvalidInput
+		}
+		if !usingAppAuth && strings.TrimSpace(os.Getenv("GITHUB_TOKEN")) == "" {
+			fmt.Fprintln(stderr, "--post requires GITHUB_TOKEN or GITHUB_APP_ID + GITHUB_APP_INSTALLATION_ID + GITHUB_APP_PRIVATE_KEY(_PATH)")
 			return domain.ExitInvalidInput
 		}
 	}
@@ -592,9 +613,18 @@ func cmdPRReport(args []string, stdout, stderr io.Writer) int {
 	if *post {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
+		token := os.Getenv("GITHUB_TOKEN")
+		if usingAppAuth {
+			var tErr error
+			token, tErr = appAuth.InstallationToken(ctx, appInstID)
+			if tErr != nil {
+				fmt.Fprintf(stderr, "mint GitHub App installation token failed: %v\n", tErr)
+				return domain.ExitInfraError
+			}
+		}
 		res, err := gh.UpsertPRComment(ctx, gh.ClientConfig{
 			BaseURL:     *apiBase,
-			Token:       os.Getenv("GITHUB_TOKEN"),
+			Token:       token,
 			Repository:  *repo,
 			AuthorLogin: *authorLogin,
 		}, *prNum, md)
@@ -678,6 +708,16 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 	}
 	if runtime.GOOS == "windows" {
 		checks = append(checks, probeCommand("wsl", false, "wsl", "--status"))
+	}
+	if _, err := exec.LookPath("docker"); err == nil || os.Getenv("DOCKER_HOST") != "" {
+		rCtx, rCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if cli, err := sandbox.NewDockerClient(); err == nil {
+			if rts, err := sandbox.ListAvailableRuntimes(rCtx, cli); err == nil {
+				checks = append(checks, probe{name: "oci-runtimes", required: false, status: "OK", detail: strings.Join(rts, ", ")})
+			}
+			_ = cli.Close()
+		}
+		rCancel()
 	}
 
 	fmt.Fprintf(stdout, "Faultline Doctor (v%s)\n", Version)

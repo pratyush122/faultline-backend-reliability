@@ -24,7 +24,7 @@ import (
 	"github.com/pratyush122/faultline-backend-reliability/migrations"
 )
 
-const Version = "1.0.2"
+const Version = "1.1.0"
 
 func main() {
 	listenAddr := flag.String("listen", "127.0.0.1:8080", "HTTP listen address")
@@ -52,6 +52,38 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	shutdownOTel, otelEnabled, err := telemetry.InitTracer(ctx, "faultline-api", Version)
+	if err != nil {
+		logger.Error("initialize OpenTelemetry tracer failed", "error", telemetry.SafeError(err))
+		os.Exit(3)
+	}
+	if otelEnabled {
+		logger.Info("OpenTelemetry trace export enabled")
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = shutdownOTel(shutCtx)
+	}()
+
+	var oidcVerifier *api.OIDCVerifier
+	if issuer := strings.TrimSpace(os.Getenv("FAULTLINE_OIDC_ISSUER")); issuer != "" {
+		oidcVerifier, err = api.NewOIDCVerifier(api.OIDCConfig{
+			Issuer:        issuer,
+			Audience:      os.Getenv("FAULTLINE_OIDC_AUDIENCE"),
+			JWKSURL:       os.Getenv("FAULTLINE_OIDC_JWKS_URL"),
+			RoleClaim:     os.Getenv("FAULTLINE_OIDC_ROLE_CLAIM"),
+			AdminRoles:    splitCSV(os.Getenv("FAULTLINE_OIDC_ADMIN_ROLES")),
+			OperatorRoles: splitCSV(os.Getenv("FAULTLINE_OIDC_OPERATOR_ROLES")),
+			ViewerRoles:   splitCSV(os.Getenv("FAULTLINE_OIDC_VIEWER_ROLES")),
+		})
+		if err != nil {
+			logger.Error("initialize OIDC verifier failed", "error", telemetry.SafeError(err))
+			os.Exit(2)
+		}
+		logger.Info("OIDC JWT authentication enabled", "issuer", issuer)
+	}
 
 	pool, err := pgxpool.New(ctx, dbURL)
 	if err != nil {
@@ -98,6 +130,7 @@ func main() {
 		APIToken:            apiToken,
 		WorkerToken:         workerToken,
 		GitHubWebhookSecret: os.Getenv("GITHUB_WEBHOOK_SECRET"),
+		OIDC:                oidcVerifier,
 		CORSOrigins:         origins,
 		RateLimitRPS:        *rateLimitRPS,
 		RateLimitBurst:      *rateLimitBurst,
@@ -185,4 +218,18 @@ func envFloat(key string, fallback float64) float64 {
 		return fallback
 	}
 	return v
+}
+
+func splitCSV(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
