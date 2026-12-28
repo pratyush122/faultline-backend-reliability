@@ -126,6 +126,10 @@
         },
         "privileged": {
           "const": false
+        },
+        "runtime": {
+          "type": "string",
+          "enum": ["docker", "gvisor", "kata", "firecracker"]
         }
       }
     },

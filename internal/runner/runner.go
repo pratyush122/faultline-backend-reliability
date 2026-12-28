@@ -45,6 +45,7 @@ type Options struct {
 	RepeatCount      int
 	KeepArtifacts    bool
 	EnableDemoMode   bool
+	RuntimeOverride  string
 	RequestsOverride []replay.ReplayRequest
 }
 
@@ -506,6 +507,8 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 	}
 	runCtx, cancel := context.WithTimeout(ctx, sandboxTimeout)
 	defer cancel()
+	runCtx, rootSpan := telemetry.StartSpan(runCtx, "faultline.run")
+	defer rootSpan.End()
 
 	cli, err := sandbox.NewDockerClient()
 	if err != nil {
@@ -564,13 +567,14 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 
 	rec.Record("runner", "sandbox_starting", "", map[string]any{"image": appImage, "network": "internal", "payment_proxy": len(paymentRules) > 0, "postgres_proxy": len(postgresRules) > 0})
 	if err := mgr.Start(runCtx, cfg, sandbox.StartOptions{
-		RelayImage:     opts.RelayImage,
-		ProxyImage:     opts.ProxyImage,
-		PGProxyImage:   opts.PGProxyImage,
-		Seed:           seed,
-		PaymentRules:   paymentRules,
-		PostgresRules:  postgresRules,
-		EnableDemoMode: opts.EnableDemoMode,
+		RelayImage:      opts.RelayImage,
+		ProxyImage:      opts.ProxyImage,
+		PGProxyImage:    opts.PGProxyImage,
+		Seed:            seed,
+		PaymentRules:    paymentRules,
+		PostgresRules:   postgresRules,
+		EnableDemoMode:  opts.EnableDemoMode,
+		RuntimeOverride: opts.RuntimeOverride,
 	}); err != nil {
 		rec.Record("runner", "sandbox_failed", "", map[string]any{"error": telemetry.SafeError(err)})
 		collectAndCleanup()
@@ -780,6 +784,7 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 			for k, v := range headers {
 				req.Header.Set(k, v)
 			}
+			telemetry.InjectTraceHeaders(runCtx, req)
 
 			safePath := telemetry.SanitizePath(reqPath)
 			rec.Record("driver", "request_sent", corrID, map[string]any{"index": i, "method": req.Method, "path": safePath})
@@ -904,6 +909,7 @@ func finalizeReport(ctx context.Context, cfg *config.Config, report *domain.RunR
 	report.FinishedAt = time.Now().UTC()
 	report.DurationMS = report.FinishedAt.Sub(report.StartedAt).Milliseconds()
 	report.Events = rec.Events()
+	telemetry.EmitEventSpans(ctx, report.Events)
 
 	outDir := opts.OutDir
 	if outDir == "" {

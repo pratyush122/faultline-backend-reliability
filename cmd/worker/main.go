@@ -22,7 +22,7 @@ import (
 	"github.com/pratyush122/faultline-backend-reliability/migrations"
 )
 
-const Version = "1.0.2"
+const Version = "1.1.0"
 
 func main() {
 	workerID := flag.String("id", envOr("FAULTLINE_WORKER_ID", defaultWorkerID()), "Unique worker ID")
@@ -32,6 +32,7 @@ func main() {
 	reaperInterval := flag.Duration("reaper-interval", 0, "Optional standalone lease reaper interval (0 disables)")
 	runMigrations := flag.Bool("migrate", false, "Apply embedded PostgreSQL migrations before starting worker")
 	demoMode := flag.Bool("demo-mode", false, "Pass FAULTLINE_DEMO_MODE=true into sandboxed target apps")
+	runtimeName := flag.String("runtime", envOr("FAULTLINE_SANDBOX_RUNTIME", "docker"), "Sandbox isolation runtime: docker|gvisor|kata|firecracker")
 	relayImage := flag.String("relay-image", sandbox.RelayImageDefault, "Image for isolated loopback netrelay")
 	proxyImage := flag.String("proxy-image", sandbox.ProxyImageDefault, "Image for HTTP/payment fault proxy")
 	pgProxyImage := flag.String("pgproxy-image", sandbox.PGProxyImageDefault, "Image for PostgreSQL 18 wire fault proxy")
@@ -46,6 +47,25 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	rtProfile, err := sandbox.ResolveRuntime(*runtimeName)
+	if err != nil {
+		logger.Error("invalid sandbox runtime", "error", telemetry.SafeError(err))
+		os.Exit(2)
+	}
+	shutdownOTel, otelEnabled, err := telemetry.InitTracer(ctx, "faultline-worker", Version)
+	if err != nil {
+		logger.Error("initialize OpenTelemetry tracer failed", "error", telemetry.SafeError(err))
+		os.Exit(3)
+	}
+	if otelEnabled {
+		logger.Info("OpenTelemetry trace export enabled")
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = shutdownOTel(shutCtx)
+	}()
 
 	pool, err := pgxpool.New(ctx, dbURL)
 	if err != nil {
@@ -84,6 +104,7 @@ func main() {
 			PGProxyImage:     *pgProxyImage,
 			KeepArtifacts:    true,
 			EnableDemoMode:   *demoMode,
+			RuntimeOverride:  rtProfile.Name,
 		})
 	}
 
@@ -94,9 +115,11 @@ func main() {
 		LeaseDuration:  *leaseDuration,
 		ReaperInterval: *reaperInterval,
 		Capabilities: map[string]any{
-			"concurrency": 1,
-			"sandbox":     "docker",
-			"demo_mode":   *demoMode,
+			"concurrency":    1,
+			"sandbox":        "docker",
+			"runtime":        rtProfile.Name,
+			"isolation_tier": rtProfile.IsolationTier,
+			"demo_mode":      *demoMode,
 		},
 		ArtifactStore: artStore,
 		Logger:        logger,

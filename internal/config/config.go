@@ -119,6 +119,7 @@ type Sandbox struct {
 	Timeout     string  `yaml:"timeout" json:"timeout"`
 	Network     string  `yaml:"network" json:"network"`
 	Privileged  bool    `yaml:"privileged" json:"privileged"`
+	Runtime     string  `yaml:"runtime,omitempty" json:"runtime,omitempty"`
 }
 
 type Scenario struct {

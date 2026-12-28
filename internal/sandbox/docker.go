@@ -70,12 +70,19 @@ func ResourceLabels(runID, role string) map[string]string {
 // BuildHardenedHostConfig returns a locked-down HostConfig for untrusted target containers.
 // Target containers never get privileged mode, host networking, Docker socket, or host mounts.
 func BuildHardenedHostConfig(cpuLimit float64, memBytes, pidsLimit int64, dropAllCaps bool, portBindings nat.PortMap) *container.HostConfig {
+	return BuildHardenedHostConfigWithRuntime(cpuLimit, memBytes, pidsLimit, dropAllCaps, portBindings, "")
+}
+
+// BuildHardenedHostConfigWithRuntime applies all container hardening controls plus an optional
+// OCI runtime (e.g., "runsc" for gVisor, "kata-runtime" for Kata, "kata-fc" for Firecracker).
+func BuildHardenedHostConfigWithRuntime(cpuLimit float64, memBytes, pidsLimit int64, dropAllCaps bool, portBindings nat.PortMap, ociRuntime string) *container.HostConfig {
 	nanoCPUs := int64(cpuLimit * 1e9)
 	if nanoCPUs < 1_000_000 { // Prevent sub-millicore floats from truncating to 0 (unlimited CPU in Docker).
 		nanoCPUs = 1_000_000
 	}
 	hc := &container.HostConfig{
 		Privileged:   false,
+		Runtime:      ociRuntime,
 		NetworkMode:  "",
 		SecurityOpt:  []string{"no-new-privileges:true"},
 		PortBindings: portBindings,
@@ -128,15 +135,16 @@ type Manager struct {
 	readyClient   *http.Client
 }
 
-// StartOptions configures optional proxy containers attached to the sandbox.
+// StartOptions configures optional proxy containers and isolation runtime attached to the sandbox.
 type StartOptions struct {
-	RelayImage     string
-	ProxyImage     string
-	PGProxyImage   string
-	Seed           int64
-	PaymentRules   []httpproxy.FaultRule
-	PostgresRules  []pgproxy.FaultRule
-	EnableDemoMode bool
+	RelayImage      string
+	ProxyImage      string
+	PGProxyImage    string
+	Seed            int64
+	PaymentRules    []httpproxy.FaultRule
+	PostgresRules   []pgproxy.FaultRule
+	EnableDemoMode  bool
+	RuntimeOverride string
 }
 
 // NewDockerClient creates a Docker Engine SDK client using environment defaults and API negotiation.
@@ -187,6 +195,18 @@ func (m *Manager) Start(ctx context.Context, cfg *config.Config, opts StartOptio
 
 	memBytes, err := config.ParseMemoryBytes(cfg.Sandbox.MemoryLimit)
 	if err != nil {
+		return err
+	}
+
+	runtimeName := cfg.Sandbox.Runtime
+	if strings.TrimSpace(opts.RuntimeOverride) != "" {
+		runtimeName = opts.RuntimeOverride
+	}
+	runtimeProfile, err := ResolveRuntime(runtimeName)
+	if err != nil {
+		return err
+	}
+	if err := VerifyRuntimeAvailable(ctx, m.cli, runtimeProfile); err != nil {
 		return err
 	}
 
@@ -283,7 +303,7 @@ func (m *Manager) Start(ctx context.Context, cfg *config.Config, opts StartOptio
 	}
 
 	// 6. Start target application STRICTLY on the internal: true network (zero internet egress).
-	if err := m.startApp(ctx, cfg, appEnv, memBytes); err != nil {
+	if err := m.startApp(ctx, cfg, appEnv, memBytes, runtimeProfile.OCIRuntime); err != nil {
 		return err
 	}
 
@@ -651,11 +671,11 @@ func replaceDSNDatabase(dsn, dbName string) (string, error) {
 	return u.String(), nil
 }
 
-func (m *Manager) startApp(ctx context.Context, cfg *config.Config, env []string, memBytes int64) error {
+func (m *Manager) startApp(ctx context.Context, cfg *config.Config, env []string, memBytes int64, ociRuntime string) error {
 	if err := m.ensureImage(ctx, cfg.Project.Application.Image); err != nil {
 		return err
 	}
-	hc := BuildHardenedHostConfig(cfg.Sandbox.CPULimit, memBytes, int64(cfg.Sandbox.PIDsLimit), true, nil)
+	hc := BuildHardenedHostConfigWithRuntime(cfg.Sandbox.CPULimit, memBytes, int64(cfg.Sandbox.PIDsLimit), true, nil, ociRuntime)
 	resp, err := m.cli.ContainerCreate(ctx, &container.Config{
 		Image:  cfg.Project.Application.Image,
 		Env:    env,
