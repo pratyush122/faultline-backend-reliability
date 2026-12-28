@@ -1,0 +1,11 @@
+apiVersion: 1
+
+providers:
+  - name: Faultline Dashboards
+    orgId: 1
+    folder: Faultline
+    type: file
+    disableDeletion: true
+    editable: false
+    options:
+      path: /etc/grafana/dashboards

@@ -1,0 +1,55 @@
+{
+  "uid": "faultline-overview",
+  "title": "Faultline Reliability Control Plane",
+  "tags": ["faultline", "reliability"],
+  "timezone": "utc",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Queued Jobs",
+      "gridPos": { "h": 5, "w": 6, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "faultline-prometheus" },
+      "targets": [{ "expr": "faultline_job_queue_depth{status=\"queued\"}", "refId": "A" }]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Total Runs Created",
+      "gridPos": { "h": 5, "w": 6, "x": 6, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "faultline-prometheus" },
+      "targets": [{ "expr": "faultline_runs_created_total", "refId": "A" }]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "API Requests by Method & Status Class",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 5 },
+      "datasource": { "type": "prometheus", "uid": "faultline-prometheus" },
+      "targets": [
+        {
+          "expr": "rate(faultline_api_requests_total[5m])",
+          "legendFormat": "{{method}} {{status_class}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Job Queue Depth by Status",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 5 },
+      "datasource": { "type": "prometheus", "uid": "faultline-prometheus" },
+      "targets": [
+        {
+          "expr": "faultline_job_queue_depth",
+          "legendFormat": "{{status}}",
+          "refId": "A"
+        }
+      ]
+    }
+  ]
+}
