@@ -14,6 +14,7 @@ on:
       - "internal/config/**"
       - "configs/schemas/**"
       - "internal/domain/**"
+      - "internal/invariants/**"
       - "internal/queue/**"
       - "internal/runner/**"
       - "internal/telemetry/**"
@@ -34,6 +35,7 @@ on:
       - "internal/config/**"
       - "configs/schemas/**"
       - "internal/domain/**"
+      - "internal/invariants/**"
       - "internal/queue/**"
       - "internal/runner/**"
       - "internal/telemetry/**"
@@ -179,3 +181,12 @@ jobs:
           METRICS="$(curl -sf http://127.0.0.1:18080/metrics)"
           echo "$METRICS" | grep -q 'faultline_job_queue_depth{status="cancelled"}'
           ! echo "$METRICS" | grep -q "$RUN_ID"
+
+          # Verify /api/v1/auth/me and v1.1.0 invariant suggestion + human approval workflow on PG 18.
+          curl -sf -H "Authorization: Bearer $API_TOK" http://127.0.0.1:18080/api/v1/auth/me | jq -e '.role == "admin" and .auth_method == "api_token"'
+          SUGGEST_BODY='{"schema":{"tables":[{"schema":"public","name":"inventory","columns":[{"name":"product_id","data_type":"text","is_primary":true},{"name":"stock","data_type":"integer"}]}]}}'
+          INV_ID="$(curl -sf -X POST -H "Authorization: Bearer $API_TOK" -H "Content-Type: application/json" -d "$SUGGEST_BODY" "http://127.0.0.1:18080/api/v1/projects/$PROJ_ID/invariants/suggest" | jq -r '.invariants[0].id')"
+          test -n "$INV_ID" -a "$INV_ID" != "null"
+          curl -sf -H "Authorization: Bearer $API_TOK" "http://127.0.0.1:18080/api/v1/projects/$PROJ_ID/invariants?status=pending_review" | jq -e --arg id "$INV_ID" 'any(.invariants[]; .id == $id and .status == "pending_review")'
+          curl -sf -X POST -H "Authorization: Bearer $API_TOK" -H "Content-Type: application/json" -d '{"reviewer":"pratyush122","note":"CI review check"}' "http://127.0.0.1:18080/api/v1/invariants/$INV_ID/approve" | jq -e '.status == "approved" and .reviewed_by == "pratyush122" and .approved_at != null'
+          curl -sf -H "Authorization: Bearer $API_TOK" "http://127.0.0.1:18080/api/v1/projects/$PROJ_ID/invariants?status=approved" | jq -e --arg id "$INV_ID" 'any(.invariants[]; .id == $id)'

@@ -2,12 +2,15 @@
 
 Base path: `/api/v1` · Strict JSON (`1 MiB` max body, unknown fields rejected) · Security headers: `X-Request-Id`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`.
 
-## Authentication (Fail-Closed)
+## Authentication & RBAC (Fail-Closed)
 
-- **API endpoints** require `Authorization: Bearer <FAULTLINE_API_TOKEN>`.
-- **Internal worker registration/heartbeat endpoints** require a **distinct** `Authorization: Bearer <FAULTLINE_WORKER_TOKEN>`.
+- **API endpoints** accept either:
+  - Static `Authorization: Bearer <FAULTLINE_API_TOKEN>` (maps to `admin`), or
+  - Optional **OIDC JWT** (`FAULTLINE_OIDC_ISSUER`, `FAULTLINE_OIDC_AUDIENCE`, optional `FAULTLINE_OIDC_JWKS_URL`, `FAULTLINE_OIDC_ROLE_CLAIM`, `FAULTLINE_OIDC_ADMIN_ROLES`, `FAULTLINE_OIDC_OPERATOR_ROLES`, `FAULTLINE_OIDC_VIEWER_ROLES`). Enforces `RS256`/`RS384`/`RS512`/`ES256`/`ES384` only (`alg=none` and `HS*` rejected) and HTTPS issuer/JWKS URLs.
+- **RBAC tiers:** `viewer` (read-only `GET` + `/scenarios/validate`), `operator` (create/update projects, scenarios, runs, cancel/replay, invariant suggest/create/approve/reject/execute), `admin` (`DELETE`, GitHub installation mutations, `GET /api/v1/audit-logs`).
+- **Internal worker registration/heartbeat endpoints** strictly require the **distinct** `Authorization: Bearer <FAULTLINE_WORKER_TOKEN>` (OIDC user tokens are never accepted).
 - Public probes: `GET /health/live`, `GET /health/ready`, `GET /metrics` (low-cardinality Prometheus metrics; no `run_id` labels).
-- The API refuses to start if either token is missing or equal.
+- The API refuses to start if either static token is missing or equal.
 
 ## Error Format
 
@@ -58,6 +61,13 @@ Base path: `/api/v1` · Strict JSON (`1 MiB` max body, unknown fields rejected) 
 | `POST` | `/api/v1/github/installations` | API | Create/update repository -> project + optional default scenario mapping |
 | `GET` | `/api/v1/github/installations` | API | List GitHub installation mappings |
 | `POST` | `/api/v1/github/installations/{id}/sync` | API | Refresh installation status timestamp |
-| `GET` | `/api/v1/audit-logs` | API | Recent immutable audit trail (`limit`, `offset`) |
+| `GET` | `/api/v1/auth/me` | Viewer+ | Return authenticated `subject`, `email`, `role`, and `auth_method` |
+| `POST` | `/api/v1/projects/{id}/invariants/suggest` | Operator+ | Propose read-only SQL invariants from schema JSON (or live DSN when `FAULTLINE_ALLOW_CUSTOM_SQL_DSN=true`); always saved as `pending_review` |
+| `GET` | `/api/v1/projects/{id}/invariants` | Viewer+ | List schema-derived/custom invariants (optional `?status=`) |
+| `POST` | `/api/v1/invariants` | Operator+ | Create manual read-only SQL invariant (`pending_review`) |
+| `POST` | `/api/v1/invariants/{id}/approve` | Operator+ | Record explicit human approval (`reviewed_by`, `approved_at`) after re-validating read-only SQL |
+| `POST` | `/api/v1/invariants/{id}/reject` | Operator+ | Reject candidate invariant |
+| `POST` | `/api/v1/invariants/{id}/execute` | Operator+ | Run an **approved** read-only invariant against an allowed DSN (`FAULTLINE_ALLOW_CUSTOM_SQL_DSN=true`, `REPEATABLE READ READ ONLY`, `5s` timeout) |
+| `GET` | `/api/v1/audit-logs` | Admin | Recent immutable audit trail (`limit`, `offset`) |
 
 Rate limiting: `cmd/api` enables a bounded-memory per-IP token bucket (`-rate-limit-rps`, default `20`, burst `40`, `0` disables). `/health/live` and `/health/ready` remain exempt; throttled callers receive `429 Too Many Requests` with `Retry-After` (`max(1, ceil(1/rps))` seconds). Security headers `X-Request-Id`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store` are set on all responses.

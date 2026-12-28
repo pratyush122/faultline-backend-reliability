@@ -27,9 +27,9 @@ Faultline is a language-independent, data-aware backend reliability testing plat
 
 ## Status
 
-**Current release:** **`v1.0.2`** — All 12 planned phases complete + full-project bug-fix & security hardening pass (sandboxed crash/duplicate/deploy engines, PostgreSQL 18 / Protocol 3.2 wire proxy, digest-pinned replay & `ddmin` minimization, control-plane REST API + fenced `SKIP LOCKED` job queue + rate limiting + audit logs, React dashboard live on GitHub Pages, secure GitHub PR integration, `.devcontainer`, fuzz tests, and cross-platform release workflow).
+**Current release:** **`v1.1.0`** — End-to-end backend reliability testing platform with OpenTelemetry trace export (`--profile observability` Tempo/Prometheus/Grafana), schema-derived human-approved read-only SQL invariants, GitHub App RS256 JWT auto-rotation, OIDC JWT RBAC auth, and fail-closed `gVisor` / `Kata` / `Firecracker` sandbox runtime support — alongside all 12 core phases and the live React dashboard on GitHub Pages.
 
-See [Roadmap](#roadmap) for full phase status and [docs/demo.md](docs/demo.md) for the 5-minute demo walkthrough.
+See [Roadmap](#roadmap), [docs/deployment.md](docs/deployment.md) for deployment tiers (`$0` GitHub Pages through microVM production clusters), and [docs/demo.md](docs/demo.md) for the 5-minute walkthrough.
 
 ---
 
@@ -137,6 +137,7 @@ Faultline is built to run and showcase completely free with zero credit card req
 | 10 | React dashboard (`live` API + `static-demo` GitHub Pages mode) | **Done (Playwright & Pages live)** |
 | 11 | GitHub PR integration & `.devcontainer` | **Done (10/10 CI/E2E green)** |
 | 12 | Hardening (rate limits, audit logs, fuzz tests, `security.yml`, `release.yml`, demo guide) | **Done (`v1.0.2` — all CI/E2E/Security/Fuzz green)** |
+| 13 | Observability (OTel traces + Tempo/Prometheus/Grafana), human-approved SQL invariants, GitHub App JWT rotation, OIDC RBAC, `gVisor`/`Kata`/`Firecracker` runtimes | **Done (`v1.1.0`)** |
 
 ---
 
@@ -146,7 +147,8 @@ Faultline is built to run and showcase completely free with zero credit card req
 - [docs/setup-log.md](docs/setup-log.md) — Chronological machine setup & command verification log
 - [docs/api.md](docs/api.md) — Control-plane REST API v1 contract & auth model
 - [docs/phases/phase-10.md](docs/phases/phase-10.md) — Dashboard architecture, data modes, and verification notes
-- [docs/demo.md](docs/demo.md) — 5-minute \$0 interview demo walkthrough (live Pages + local Docker)
+- [docs/deployment.md](docs/deployment.md) — Deployment guide (`$0` Pages, Compose observability, VPS + OIDC/GitHub App, microVM workers)
+- [docs/demo.md](docs/demo.md) — 5-minute $0 interview demo walkthrough (live Pages + local Docker)
 - [docs/phases/phase-11.md](docs/phases/phase-11.md) — GitHub webhooks, secure PR reporting workflow, and Codespaces devcontainer
 - [docs/phases/phase-12.md](docs/phases/phase-12.md) — v1.0.0 hardening, fuzzing, security audit, and release workflow
 - [docs/architecture.md](docs/architecture.md) — System boundaries, components, and invariants
