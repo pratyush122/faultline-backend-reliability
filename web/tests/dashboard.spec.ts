@@ -71,6 +71,12 @@ test.describe('Faultline Dashboard (static CI snapshot mode)', () => {
     await page.getByRole('button', { name: 'Zoom in timeline' }).click();
     await expect(page.getByText('2x', { exact: true })).toBeVisible();
 
+    // Invariants page shows real demo schema candidates awaiting human approval.
+    await page.getByRole('button', { name: 'Invariants' }).click();
+    await expect(page.getByRole('heading', { name: 'Schema Invariant Review' })).toBeVisible();
+    await expect(page.getByText('inventory_stock_non_negative')).toBeVisible();
+    await expect(page.getByText('pending review').first()).toBeVisible();
+
     // Projects page shows derived real run count.
     await page.getByRole('button', { name: 'Projects' }).click();
     await expect(page.getByRole('heading', { name: 'Projects' })).toBeVisible();

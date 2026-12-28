@@ -166,3 +166,32 @@ export interface LiveTestRun {
   finished_at?: string | null;
   created_at: string;
 }
+
+export type InvariantStatus = 'pending_review' | 'approved' | 'rejected';
+
+export interface InvariantDefinition {
+  id: string;
+  project_id: string;
+  name: string;
+  description: string;
+  category: string;
+  query_sql: string;
+  expected_operator: 'eq_zero' | 'gt_zero';
+  source: 'schema_heuristic' | 'llm_suggested' | 'manual';
+  status: InvariantStatus;
+  rationale: string;
+  schema_fingerprint: string;
+  created_by: string;
+  reviewed_by?: string | null;
+  review_note?: string;
+  reviewed_at?: string | null;
+  approved_at?: string | null;
+  created_at?: string;
+}
+
+export interface AuthPrincipal {
+  subject: string;
+  email?: string;
+  role: 'viewer' | 'operator' | 'admin' | 'none';
+  auth_method: string;
+}

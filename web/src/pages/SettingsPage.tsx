@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { AlertTriangle, CheckCircle2, PlugZap, Shield, Trash2 } from 'lucide-react';
 import type { LiveConnectionConfig } from '../types';
-import { testLiveConnection } from '../api/client';
+import { fetchAuthMe, testLiveConnection } from '../api/client';
 import { sanitizeBaseUrl } from '../lib/format';
 
 interface SettingsPageProps {
@@ -36,9 +36,18 @@ export function SettingsPage({ config, onSave }: SettingsPageProps) {
     setProbeMsg(null);
     try {
       const res = await testLiveConnection(draft);
+      let identity = '';
+      if (draft.apiToken.trim()) {
+        try {
+          const me = await fetchAuthMe(draft);
+          identity = ` Authenticated as ${me.subject} (${me.role}, ${me.auth_method}).`;
+        } catch {
+          identity = ' Note: /health/ready succeeded, but bearer token was rejected by /api/v1/auth/me.';
+        }
+      }
       setProbeMsg({
         ok: true,
-        text: `Connected (${res.status}). Queue: ${res.queue.queued} queued, ${res.queue.running} running, ${res.queue.succeeded} succeeded.`,
+        text: `Connected (${res.status}). Queue: ${res.queue.queued} queued, ${res.queue.running} running, ${res.queue.succeeded} succeeded.${identity}`,
       });
     } catch (err) {
       setProbeMsg({
@@ -133,7 +142,7 @@ export function SettingsPage({ config, onSave }: SettingsPageProps) {
 
         <div>
           <label htmlFor="api-token" className="block text-xs font-medium text-[#CBD5E1]">
-            API Bearer token
+            API Bearer token or OIDC JWT
           </label>
           <div className="mt-1 flex gap-2">
             <input

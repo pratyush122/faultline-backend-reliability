@@ -18,6 +18,7 @@ import { Layout, type NavPage } from './components/Layout';
 import { OverviewPage } from './pages/OverviewPage';
 import { RunsPage, type RunsFilters } from './pages/RunsPage';
 import { RunDetailsPage } from './pages/RunDetailsPage';
+import { InvariantsPage } from './pages/InvariantsPage';
 import { ProjectsPage } from './pages/ProjectsPage';
 import { WorkersPage } from './pages/WorkersPage';
 import { SettingsPage } from './pages/SettingsPage';
@@ -207,6 +208,8 @@ export function App() {
           onChangeFilters={setRunsFilters}
           onSelectRun={handleSelectRun}
         />
+      ) : page === 'invariants' ? (
+        <InvariantsPage mode={conn.mode} conn={conn} projects={visibleProjects} />
       ) : page === 'projects' ? (
         <ProjectsPage
           mode={conn.mode}

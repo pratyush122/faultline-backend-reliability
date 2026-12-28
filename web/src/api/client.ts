@@ -1,7 +1,9 @@
 import type {
   ApiQueueStats,
+  AuthPrincipal,
   DataMode,
   DemoSnapshot,
+  InvariantDefinition,
   LiveConnectionConfig,
   LiveTestRun,
   ProjectSummary,
@@ -225,6 +227,92 @@ export async function replayLiveRun(cfg: LiveConnectionConfig, runId: string): P
     { method: 'POST' },
   );
   return { id: res.run.id };
+}
+
+export async function fetchAuthMe(cfg: LiveConnectionConfig): Promise<AuthPrincipal> {
+  return fetchLiveJSON<AuthPrincipal>(cfg, '/api/v1/auth/me');
+}
+
+export async function loadProjectInvariants(
+  cfg: LiveConnectionConfig,
+  projectId: string,
+  signal?: AbortSignal,
+): Promise<InvariantDefinition[]> {
+  const data = await fetchLiveJSON<{ invariants: InvariantDefinition[] }>(
+    cfg,
+    `/api/v1/projects/${encodeURIComponent(projectId)}/invariants`,
+    { signal },
+  );
+  return data.invariants ?? [];
+}
+
+export async function suggestDemoSchemaInvariants(
+  cfg: LiveConnectionConfig,
+  projectId: string,
+  useLLM = false,
+): Promise<InvariantDefinition[]> {
+  const data = await fetchLiveJSON<{ invariants: InvariantDefinition[] }>(
+    cfg,
+    `/api/v1/projects/${encodeURIComponent(projectId)}/invariants/suggest`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        use_llm: useLLM,
+        schema: {
+          tables: [
+            {
+              schema: 'public',
+              name: 'inventory',
+              columns: [
+                { name: 'product_id', data_type: 'text', is_primary: true },
+                { name: 'stock', data_type: 'integer' },
+                { name: 'unit_price_minor', data_type: 'bigint' },
+              ],
+            },
+            {
+              schema: 'public',
+              name: 'checkout_requests',
+              columns: [
+                { name: 'idempotency_key', data_type: 'text', is_primary: true },
+                { name: 'status', data_type: 'text' },
+                { name: 'order_id', data_type: 'uuid', is_nullable: true },
+                { name: 'charge_id', data_type: 'uuid', is_nullable: true },
+                { name: 'amount_minor', data_type: 'bigint' },
+              ],
+            },
+            {
+              schema: 'public',
+              name: 'orders',
+              columns: [
+                { name: 'id', data_type: 'uuid', is_primary: true },
+                { name: 'idempotency_key', data_type: 'text', is_nullable: true },
+                { name: 'amount_minor', data_type: 'bigint' },
+                { name: 'quantity', data_type: 'integer' },
+              ],
+            },
+          ],
+        },
+      }),
+    },
+  );
+  return data.invariants ?? [];
+}
+
+export async function reviewLiveInvariant(
+  cfg: LiveConnectionConfig,
+  invariantId: string,
+  approve: boolean,
+  note: string,
+): Promise<InvariantDefinition> {
+  const action = approve ? 'approve' : 'reject';
+  return fetchLiveJSON<InvariantDefinition>(
+    cfg,
+    `/api/v1/invariants/${encodeURIComponent(invariantId)}/${action}`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ note }),
+    },
+  );
 }
 
 export function modeLabel(mode: DataMode): string {

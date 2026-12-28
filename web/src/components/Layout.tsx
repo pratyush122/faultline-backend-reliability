@@ -9,12 +9,13 @@ import {
   Server,
   Settings,
   ShieldAlert,
+  ShieldCheck,
   X,
 } from 'lucide-react';
 import type { DataMode } from '../types';
 import { modeLabel } from '../api/client';
 
-export type NavPage = 'overview' | 'runs' | 'projects' | 'workers' | 'settings';
+export type NavPage = 'overview' | 'runs' | 'invariants' | 'projects' | 'workers' | 'settings';
 
 interface LayoutProps {
   activePage: NavPage;
@@ -29,6 +30,7 @@ interface LayoutProps {
 const NAV_ITEMS: Array<{ id: NavPage; label: string; icon: typeof LayoutDashboard }> = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'runs', label: 'Test Runs', icon: ListChecks },
+  { id: 'invariants', label: 'Invariants', icon: ShieldCheck },
   { id: 'projects', label: 'Projects', icon: FolderGit2 },
   { id: 'workers', label: 'Workers', icon: Server },
   { id: 'settings', label: 'Settings', icon: Settings },
