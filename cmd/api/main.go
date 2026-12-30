@@ -24,7 +24,7 @@ import (
 	"github.com/pratyush122/faultline-backend-reliability/migrations"
 )
 
-const Version = "1.1.1"
+const Version = "1.2.0"
 
 func main() {
 	listenAddr := flag.String("listen", "127.0.0.1:8080", "HTTP listen address")

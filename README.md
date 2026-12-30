@@ -20,7 +20,7 @@
 **Crash-test your backend before production does.**
 Faultline injects real production failures — dropped payment responses, ambiguous PostgreSQL commits, container crashes, concurrent duplicate bursts, and abrupt `SIGTERM`/`SIGKILL` shutdowns — and **proves whether persistent business data stayed correct**.
 
-**[Explore Live Dashboard (20 Real CI Runs) →](https://pratyush122.github.io/faultline-backend-reliability/)** · **[Watch 69s Walkthrough (MP4)](docs/media/faultline-demo.mp4)** · **[Planned v1.2 Roadmap](docs/roadmap-modern-features.md)** · **[Resume & Showcase Kit](docs/showcase.md)**
+**[Explore Live Dashboard (20 Real CI Runs) →](https://pratyush122.github.io/faultline-backend-reliability/)** · **[Watch 69s Walkthrough (MP4)](docs/media/faultline-demo.mp4)** · **[GitHub Action & SARIF](docs/github-action.md)** · **[PG Interleaving Gate](docs/pg-interleaving.md)** · **[Roadmap](docs/roadmap-modern-features.md)** · **[Showcase Kit](docs/showcase.md)**
 
 ![Faultline live dashboard walkthrough](docs/media/faultline-demo.gif)
 
@@ -28,16 +28,18 @@ Faultline injects real production failures — dropped payment responses, ambigu
 
 ---
 
-## Why Faultline (`v1.1.0`)
+## Why Faultline (`v1.2.0`)
 
-| Capability | What Ships in `v1.1.0` |
+| Capability | What Ships in `v1.2.0` |
 | --- | --- |
-| **Language-independent sandbox** | Tests any containerized backend inside an isolated `internal: true` Docker network (`cap_drop: ["ALL"]`, `no-new-privileges`, non-root, fail-closed `gVisor` / `Kata` / `Firecracker` worker runtime profiles) |
+| **Language-independent sandbox** | Tests any containerized backend inside an isolated `internal: true` Docker network (`cap_drop: ["ALL"]`, `no-new-privileges`, non-root, per-run CSPRNG DB passwords, backend-only proxy isolation, fail-closed `gVisor` / `Kata` / `Firecracker` profiles) |
 | **HTTP payment fault proxy** | Injects `drop_response`, `close_connection`, `synthetic_http_error` (e.g. `504`), and `hold_for_trigger` between your app and external payment APIs |
-| **PostgreSQL 18 / Protocol 3.2 proxy** | Wire-level `pgproto3` proxy with `C05` (`before_commit`) and `C06` (`after_commit_before_ack`) fault suppression and `psycopg` v3 / `asyncpg` compatibility |
+| **PostgreSQL 18 / Protocol 3.2 proxy** | Wire-level `pgproto3` proxy with `C05` (`before_commit`), `C06` (`after_commit_before_ack`), **deterministic multi-session interleaving gate** (`GenerateSchedules`, completion-gated barrier handoff, exact schedule replay), and `psycopg` v3 / `asyncpg` compatibility |
 | **Crash, concurrency & deploy engines** | Barrier-synchronized duplicate requests (`10` simultaneous buyers), mid-checkout crashes, and `SIGTERM` vs. `SIGKILL` / `OOMKilled` / readiness-gap deploy telemetry |
 | **Read-only invariant verification** | Dedicated read-only PG role (`default_transaction_read_only = on`, `5s` timeout) producing `PASS` / `FAIL` / `INCONCLUSIVE` / `ERROR` / `SKIPPED` plus human-approved schema-derived SQL invariant candidates |
 | **Replay & delta debugging** | Digest-pinned replay (`exact_boundary` and honest `m/k` best-effort concurrency replay) + causal-preserving `ddmin` minimization (e.g. `10` requests → `2`) |
+| **CI/CD Action & SARIF v2.1.0** | Drop-in reusable [action.yml](action.yml) composite action + `--format sarif` / `--sarif-out` / `faultline sarif` for GitHub Code Scanning annotations |
+| **Side-by-side Trace Diff & permalinks** | Interactive **Compare** page (`PASS` vs. `FAIL` presets, invariant delta table, dual monotonic SVG swimlanes) with shareable `?run=` & `?compare=` URL permalinks |
 | **Control plane, auth & observability** | Go REST API, PostgreSQL `SKIP LOCKED` queue with monotonic fence tokens, OIDC JWT RBAC, GitHub App RS256 JWT rotation, OTel → Tempo / Prometheus / Grafana (`--profile observability`), 7 Go fuzz targets, and SHA-pinned workflows |
 | **Cross-platform releases** | GitHub Releases publishes `linux/amd64`, `linux/arm64`, and `windows/amd64` binaries (`faultline`, `api`, `worker`, `httpproxy`, `pgproxy`) with SHA-256 checksums |
 
@@ -73,7 +75,7 @@ Control-plane metadata and target application databases remain strictly separate
 | --- | --- | --- |
 | **Antithesis** | Commercial deterministic hypervisor ($2,999/mo Teams) | Proprietary instruction-level determinism vs. MIT / $0 container & proxy testing (Faultline is **not** a deterministic hypervisor) |
 | **FoundationDB DST / TigerBeetle VOPR / MadSim** | In-process deterministic async simulation (OSS) | Requires writing apps on a simulation runtime; Faultline tests unmodified black-box containers (**not** seed-deterministic thread scheduling) |
-| **PgLoom** (`Voskan/pgloom`) | Rust PG v3 proxy for systematic tx interleaving gates | Lacks HTTP/payment proxy, crash/`SIGTERM` deploy tests, ledger reconciliation, `ddmin`, and dashboard. *Gap: Faultline does not yet have a systematic multi-session SQL interleaving gate — planned in `v1.2.0`.* |
+| **PgLoom** (`Voskan/pgloom`) | Rust PG v3 proxy for systematic tx interleaving gates | Lacks HTTP/payment proxy, crash/`SIGTERM` deploy tests, ledger reconciliation, `ddmin`, and dashboard. Faultline `v1.2.0` adds a deterministic 2–4 session SQL interleaving gate (`pgproxy -interleave-plan`) — see [docs/pg-interleaving.md](docs/pg-interleaving.md) |
 | **Jepsen** | Multi-node distributed DB linearizability (Clojure) | Targets DB cluster internals rather than single-service app business invariants & CI ledger reconciliation |
 | **ResilienceCheck** (`kirilkirkov/node-resilience-check`) | Node.js/TS runtime resilience CLI | Language-specific (Node/TS) vs. language-independent Docker + PG wire-protocol invariants |
 | **Toxiproxy** | TCP network chaos proxy (Go, MIT) | Unaware of PG commit boundaries, HTTP correlation, crash orchestration, or SQL invariants |
@@ -156,7 +158,8 @@ go test -race -count=1 ./...
 | 11 | GitHub PR integration & `.devcontainer` | **Done (E2E green)** |
 | 12 | Hardening (rate limits, audit logs, 7 fuzz targets, `security.yml`, `release.yml`) | **Done (`v1.0.2`)** |
 | 13 | Observability (OTel/Tempo/Prometheus/Grafana), human-approved SQL invariants, GitHub App JWT rotation, OIDC RBAC, `gVisor`/`Kata`/`Firecracker` profiles | **Done (`v1.1.0`)** |
-| **Next** | Reusable `action.yml` + SARIF export, side-by-side Buggy vs. Correct swimlane diff, `pgproxy` 2-session interleaving gate ("PgLoom-lite"), `retry_storm`, read-only `faultline mcp` | **Planned** ([full roadmap](docs/roadmap-modern-features.md)) |
+| 14 | Full-repo audit fixes, bundle split (`707 kB → 37 kB` entry), reusable `action.yml` + SARIF v2.1.0, side-by-side Trace Diff + permalinks, `pgproxy` deterministic interleaving gate | **Built (`v1.2.0` — local tests green, CI verification pending)** |
+| **Next** | `retry_storm` / out-of-order webhooks, read-only `faultline mcp`, JUnit XML + Testcontainers example, OpenAPI auto-discovery, DDL lock-safety gate | **Planned** ([full roadmap](docs/roadmap-modern-features.md)) |
 
 ---
 
@@ -164,7 +167,9 @@ go test -race -count=1 ./...
 
 - [docs/demo.md](docs/demo.md) — 5-minute $0 walkthrough (live Pages + local Docker)
 - [docs/showcase.md](docs/showcase.md) — Resume bullets, LinkedIn post & Codespaces kit
-- [docs/roadmap-modern-features.md](docs/roadmap-modern-features.md) — Competitive analysis & planned `v1.2.0`+ features
+- [docs/github-action.md](docs/github-action.md) — Reusable `action.yml` & SARIF v2.1.0 Code Scanning integration
+- [docs/pg-interleaving.md](docs/pg-interleaving.md) — Deterministic multi-session PostgreSQL interleaving gate
+- [docs/roadmap-modern-features.md](docs/roadmap-modern-features.md) — Competitive analysis & future planned features
 - [docs/deployment.md](docs/deployment.md) — `$0` Pages, Compose observability, VPS (OIDC/GitHub App), and microVM workers
 - [docs/architecture.md](docs/architecture.md) · [docs/threat-model.md](docs/threat-model.md) · [docs/api.md](docs/api.md) · [docs/configuration.md](docs/configuration.md)
 - [docs/blueprint-review.md](docs/blueprint-review.md) · [docs/decisions/0001-architecture-and-build-order.md](docs/decisions/0001-architecture-and-build-order.md)

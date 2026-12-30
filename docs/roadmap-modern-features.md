@@ -2,7 +2,7 @@
 
 This document tracks Faultline's **verified competitive landscape** as of **`v1.1.0`**, honest capability gaps, and **planned** post-`v1.1.0` features prioritized for high developer/recruiter impact under the **$0 public demo** constraint.
 
-> **Status note:** Everything in Sections 2–4 below is **planned / not yet implemented** unless explicitly listed under the `v1.1.0` baseline.
+> **Status note:** The 3 **`v1.2.0`** quick wins (reusable `action.yml` + SARIF v2.1.0, side-by-side Trace Diff + URL permalinks, and `pgproxy` deterministic interleaving gate) are now **implemented** (`v1.2.0`). Items #4–#10 remain **planned / not yet implemented**.
 
 ---
 
@@ -54,9 +54,9 @@ All items below are **planned** and designed to stay **$0** on GitHub Actions / 
 
 | Rank | Feature (Planned) | Impact / Effort | Cost / Infra | Why It Matters |
 | --- | --- | --- | --- | --- |
-| 1 | **Reusable GitHub Action (`action.yml`) + SARIF export (`--format sarif`)** | Very High / Low | $0 (GitHub Actions + public Code Scanning) | Makes Faultline a 6-line drop-in CI gate surfacing invariant bugs directly in PR annotations and Security -> Code Scanning |
-| 2 | **Side-by-side "Buggy vs. Correct" swimlane diff + URL permalinks on Pages** | Very High / Low | $0 (static GitHub Pages, real CI artifacts) | Immediate visual comprehension: click once to compare `buggy-commit` diverging from `correct` at the exact fault boundary |
-| 3 | **PG wire-proxy interleaving gate ("PgLoom-lite")** | Very High / Medium | $0 (extends `internal/proxy/postgres`) | Closes the sharpest comparison vs. `PgLoom`: hold 2–3 concurrent sessions at SQL barriers (`SELECT`/`UPDATE`/`BEGIN`) and permute deterministic schedules to catch `READ COMMITTED` lost updates and write skew with exact replay |
+| 1 | **Reusable GitHub Action (`action.yml`) + SARIF export (`--format sarif`)** | Very High / Low | $0 (GitHub Actions + public Code Scanning) | **Shipped in `v1.2.0`** ([action.yml](../action.yml), [docs/github-action.md](github-action.md)) |
+| 2 | **Side-by-side "Buggy vs. Correct" swimlane diff + URL permalinks on Pages** | Very High / Low | $0 (static GitHub Pages, real CI artifacts) | **Shipped in `v1.2.0`** (`Compare` view + `?run=` / `?compare=`) |
+| 3 | **PG wire-proxy interleaving gate ("PgLoom-lite")** | Very High / Medium | $0 (extends `internal/proxy/postgres`) | **Shipped in `v1.2.0`** ([docs/pg-interleaving.md](pg-interleaving.md)) |
 | 4 | **Retry-storm & out-of-order webhook replay (`retry_storm`)** | High / Low–Medium | $0 (reuses `httpproxy` + `concurrent` driver) | Directly exercises payment-webhook failure modes: duplicate bursts, reversed delivery order, `429`/`503` retry amplification, and outbox deduplication |
 | 5 | **Read-only Faultline MCP server (`faultline mcp` over `stdio`)** | High / Low–Medium | $0 (local stdio, zero cloud) | Lets coding agents validate configs, inspect minimized `replay.yaml`, and propose unapproved human-gated scenarios without exposing Docker sockets |
 | 6 | **JUnit XML export (`--format junit`) + Testcontainers example** | Med–High / Low | $0 (CLI formatter + example repo docs) | Drops cleanly into GitHub test summaries, GitLab, and Buildkite while clarifying how Faultline complements Testcontainers |
