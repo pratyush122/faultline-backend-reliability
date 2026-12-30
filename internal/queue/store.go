@@ -184,7 +184,7 @@ func (s *Store) ListProjects(ctx context.Context, limit, offset int) ([]Project,
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, name, repository_url, default_branch, config, created_at, updated_at
 		FROM projects
-		ORDER BY created_at DESC
+		ORDER BY created_at DESC, id DESC
 		LIMIT $1 OFFSET $2
 	`, limit, offset)
 	if err != nil {
@@ -333,7 +333,7 @@ func (s *Store) ListScenarios(ctx context.Context, projectID string, limit, offs
 		SELECT id, project_id, name, type, config, created_at, updated_at
 		FROM scenarios
 		WHERE project_id = $1::uuid
-		ORDER BY created_at DESC
+		ORDER BY created_at DESC, id DESC
 		LIMIT $2 OFFSET $3
 	`, pid, limit, offset)
 	if err != nil {
@@ -634,13 +634,14 @@ func (s *Store) ListRuns(ctx context.Context, f RunFilter) ([]TestRun, error) {
 
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, project_id, scenario_id::text, commit_sha, scenario_name, scenario_type, idempotency_key,
-		       config, status, verdict, exit_code, seed, infra_error, cancel_requested, result,
+		       config, status, verdict, exit_code, seed, infra_error, cancel_requested,
+		       CASE WHEN result IS NULL THEN NULL ELSE result - 'events' - 'requests' END,
 		       started_at, finished_at, created_at
 		FROM test_runs
 		WHERE ($1::uuid IS NULL OR project_id = $1::uuid)
 		  AND ($2::text IS NULL OR status = $2::text)
 		  AND ($3::text IS NULL OR verdict = $3::text)
-		ORDER BY created_at DESC
+		ORDER BY created_at DESC, id DESC
 		LIMIT $4 OFFSET $5
 	`, projArg, statusArg, verdictArg, limit, offset)
 	if err != nil {
@@ -652,7 +653,8 @@ func (s *Store) ListRuns(ctx context.Context, f RunFilter) ([]TestRun, error) {
 		var r TestRun
 		if err := rows.Scan(
 			&r.ID, &r.ProjectID, &r.ScenarioID, &r.CommitSHA, &r.ScenarioName, &r.ScenarioType, &r.IdempotencyKey,
-			&r.Config, &r.Status, &r.Verdict, &r.ExitCode, &r.Seed, &r.InfraError, &r.CancelRequested, &r.Result,
+			&r.Config, &r.Status, &r.Verdict, &r.ExitCode, &r.Seed, &r.InfraError, &r.CancelRequested,
+			&r.Result,
 			&r.StartedAt, &r.FinishedAt, &r.CreatedAt,
 		); err != nil {
 			return nil, err
@@ -660,6 +662,26 @@ func (s *Store) ListRuns(ctx context.Context, f RunFilter) ([]TestRun, error) {
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// GetRunRequests fetches only result->'requests' JSONB for a run without loading the full report.
+func (s *Store) GetRunRequests(ctx context.Context, id string) (json.RawMessage, error) {
+	uid, err := NormalizeUUID(id)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	var raw json.RawMessage
+	err = s.pool.QueryRow(ctx, `SELECT result->'requests' FROM test_runs WHERE id = $1::uuid`, uid).Scan(&raw)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	if len(raw) == 0 || isJSONNull(raw) {
+		return json.RawMessage(`[]`), nil
+	}
+	return raw, nil
 }
 
 // CancelRun marks active runs cancel_requested=true (leaving terminal runs untouched)
@@ -918,6 +940,7 @@ func (s *Store) HeartbeatWorker(ctx context.Context, id, status string) (*Worker
 	err := s.pool.QueryRow(ctx, `
 		UPDATE workers
 		SET status = COALESCE($2::text, status),
+		    current_job_id = CASE WHEN $2::text IN ('ONLINE', 'OFFLINE') THEN NULL ELSE current_job_id END,
 		    last_heartbeat = now()
 		WHERE id = $1
 		RETURNING id, status, last_heartbeat, current_job_id::text, completed_jobs, failed_jobs, version, capabilities, created_at

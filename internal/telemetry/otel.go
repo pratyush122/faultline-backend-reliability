@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pratyush122/faultline-backend-reliability/internal/domain"
 	"go.opentelemetry.io/otel"
@@ -94,20 +96,66 @@ func EmitEventSpans(ctx context.Context, events []domain.Event) {
 	if len(events) == 0 || !trace.SpanContextFromContext(ctx).IsValid() {
 		return
 	}
+	const maxSpanDuration = 24 * time.Hour
 	tracer := otel.Tracer(DefaultTracerName)
 	for _, ev := range events {
 		ts := ev.OccurredAt
 		if ts.IsZero() {
 			ts = time.Now().UTC()
 		}
+		var payloadAttrs []attribute.KeyValue
+		var dur time.Duration
+		hasDur := false
+		if len(ev.Payload) > 0 {
+			var payload map[string]any
+			if err := json.Unmarshal(ev.Payload, &payload); err == nil {
+				for k, v := range payload {
+					if IsSensitiveKey(k) {
+						continue
+					}
+					switch val := v.(type) {
+					case string:
+						redacted := truncateUTF8Bytes(RedactDSN(val), 256)
+						payloadAttrs = append(payloadAttrs, attribute.String("faultline.payload."+k, redacted))
+					case bool:
+						payloadAttrs = append(payloadAttrs, attribute.Bool("faultline.payload."+k, val))
+					case float64:
+						payloadAttrs = append(payloadAttrs, attribute.Float64("faultline.payload."+k, val))
+						if k == "duration_ms" && val > 0 && !math.IsNaN(val) && !math.IsInf(val, 0) {
+							ns := val * float64(time.Millisecond)
+							if ns > float64(maxSpanDuration) {
+								dur = maxSpanDuration
+							} else {
+								dur = time.Duration(ns)
+							}
+							if dur > 0 {
+								hasDur = true
+							}
+						}
+					}
+				}
+			}
+		}
+
+		startTS := ts
 		endTS := ts.Add(time.Millisecond)
+		if hasDur {
+			if ev.Type == "response_received" || ev.Type == "request_error" {
+				startTS = ts.Add(-dur)
+				endTS = ts
+			} else {
+				startTS = ts
+				endTS = ts.Add(dur)
+			}
+		}
+
 		kind := trace.SpanKindInternal
 		if ev.Component == "driver" {
 			kind = trace.SpanKindClient
 		}
 		spanName := fmt.Sprintf("%s.%s", sanitizeSpanSegment(ev.Component), sanitizeSpanSegment(ev.Type))
 		_, span := tracer.Start(ctx, spanName,
-			trace.WithTimestamp(ts),
+			trace.WithTimestamp(startTS),
 			trace.WithSpanKind(kind),
 		)
 
@@ -124,30 +172,7 @@ func EmitEventSpans(ctx context.Context, events []domain.Event) {
 		if ev.ParentEventID > 0 {
 			attrs = append(attrs, attribute.Int64("faultline.parent_sequence", int64(ev.ParentEventID)))
 		}
-		if len(ev.Payload) > 0 {
-			var payload map[string]any
-			if err := json.Unmarshal(ev.Payload, &payload); err == nil {
-				for k, v := range payload {
-					if IsSensitiveKey(k) {
-						continue
-					}
-					switch val := v.(type) {
-					case string:
-						if len(val) > 256 {
-							val = val[:256]
-						}
-						attrs = append(attrs, attribute.String("faultline.payload."+k, RedactDSN(val)))
-					case bool:
-						attrs = append(attrs, attribute.Bool("faultline.payload."+k, val))
-					case float64:
-						attrs = append(attrs, attribute.Float64("faultline.payload."+k, val))
-						if k == "duration_ms" && val > 0 {
-							endTS = ts.Add(time.Duration(val) * time.Millisecond)
-						}
-					}
-				}
-			}
-		}
+		attrs = append(attrs, payloadAttrs...)
 		span.SetAttributes(attrs...)
 		if ev.Type == "fault_triggered" || strings.HasSuffix(ev.Type, "_failed") || ev.Type == "request_error" {
 			span.SetStatus(codes.Error, ev.Type)
@@ -182,10 +207,21 @@ func sanitizeSpanSegment(s string) string {
 	if s == "" {
 		return "unknown"
 	}
-	if len(s) > 64 {
-		s = s[:64]
+	return truncateUTF8Bytes(s, 64)
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
 	}
-	return s
+	if len(s) <= maxBytes {
+		return s
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
 }
 
 // RecordSpanError marks a span as failed with a redacted error description.

@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/pratyush122/faultline-backend-reliability/internal/config"
 	gh "github.com/pratyush122/faultline-backend-reliability/internal/github"
+	"github.com/pratyush122/faultline-backend-reliability/internal/runner"
 )
 
 // GitHubInstallation links a GitHub repository to a Faultline project and optional default scenario.
@@ -289,6 +290,9 @@ func (s *Store) ProcessGitHubWebhook(ctx context.Context, deliveryID, payloadSHA
 		return nil, fmt.Errorf("decode installation scenario config: %w", err)
 	}
 	if err := config.Validate(&cfg); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	if err := runner.ValidateExecutionSupport(&cfg); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
 	if err := rejectSensitiveConfigSecrets(&cfg); err != nil {

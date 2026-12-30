@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/pratyush122/faultline-backend-reliability/internal/invariants"
@@ -147,8 +148,26 @@ func (s *Store) UpsertSuggestedInvariants(ctx context.Context, projectID, create
 		return nil, err
 	}
 
-	out := make([]InvariantDefinition, 0, len(items))
+	const maxSuggestedInvariants = 200
+	capHint := len(items)
+	if capHint > maxSuggestedInvariants {
+		capHint = maxSuggestedInvariants
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	out := make([]InvariantDefinition, 0, capHint)
 	for _, it := range items {
+		if len(out) >= maxSuggestedInvariants {
+			break
+		}
+		name := truncateRunes(strings.TrimSpace(it.Name), 128)
+		if utf8.RuneCountInString(name) < 2 {
+			continue
+		}
 		if err := invariants.ValidateReadOnlyInvariantSQL(it.QuerySQL); err != nil {
 			continue
 		}
@@ -169,7 +188,7 @@ func (s *Store) UpsertSuggestedInvariants(ctx context.Context, projectID, create
 			return nil, err
 		}
 		var def InvariantDefinition
-		err = s.pool.QueryRow(ctx, `
+		err = tx.QueryRow(ctx, `
 			INSERT INTO invariant_definitions (
 				id, project_id, name, description, category, query_sql, expected_operator,
 				source, status, rationale, schema_fingerprint, created_by
@@ -180,7 +199,7 @@ func (s *Store) UpsertSuggestedInvariants(ctx context.Context, projectID, create
 			RETURNING id, project_id, name, description, category, query_sql, expected_operator,
 			          source, status, rationale, schema_fingerprint, created_by, reviewed_by,
 			          review_note, reviewed_at, approved_at, created_at, updated_at
-		`, id, pid, truncateRunes(strings.TrimSpace(it.Name), 128), truncateRunes(strings.TrimSpace(it.Description), 1024),
+		`, id, pid, name, truncateRunes(strings.TrimSpace(it.Description), 1024),
 			cat, strings.TrimSpace(it.QuerySQL), op, src, truncateRunes(strings.TrimSpace(it.Rationale), 1024),
 			truncateRunes(it.SchemaFingerprint, 64), truncateRunes(strings.TrimSpace(createdBy), 255),
 		).Scan(
@@ -192,6 +211,9 @@ func (s *Store) UpsertSuggestedInvariants(ctx context.Context, projectID, create
 			return nil, err
 		}
 		out = append(out, def)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

@@ -3,6 +3,7 @@ package telemetry
 import (
 	"bytes"
 	"log/slog"
+	"net/http"
 	"strings"
 	"testing"
 )
@@ -120,5 +121,74 @@ func TestSanitizePathRedactsSensitiveQueryParams(t *testing.T) {
 	}
 	if plain := SanitizePath("/checkout"); plain != "/checkout" {
 		t.Fatalf("plain path modified: %q", plain)
+	}
+	badURL := "/checkout?token=abc%ZZ&api_key=k99&item=book"
+	gotBad := SanitizePath(badURL)
+	if strings.Contains(gotBad, "abc%ZZ") || strings.Contains(gotBad, "k99") {
+		t.Fatalf("secret leaked on unparseable URL: %q", gotBad)
+	}
+	if !strings.Contains(gotBad, "item=book") {
+		t.Fatalf("safe param lost on unparseable URL: %q", gotBad)
+	}
+}
+
+func TestRedactWidenedPatternsAndHeaderAndYAMLMap(t *testing.T) {
+	cases := []struct {
+		in      string
+		secrets []string
+	}{
+		{"postgres://app:p:a:s:s@db:5432/orders", []string{"p:a:s:s"}},
+		{"postgres://app:p@ss@db:5432/orders", []string{"p@ss"}},
+		{"postgres://:onlypass@db:5432/orders", []string{"onlypass"}},
+		{"Authorization: Basic dXNlcjpwYXNz", []string{"dXNlcjpwYXNz"}},
+		{"Authorization: token mylittletoken", []string{"mylittletoken"}},
+		{"leaked ghp_1234567890abcd and gho_abcdef123456 and ghs_xyz987654", []string{"ghp_1234567890abcd", "gho_abcdef123456", "ghs_xyz987654"}},
+		{"pat github_pat_11ABCDEFG_123456 and openai sk-proj123456789", []string{"github_pat_11ABCDEFG_123456", "sk-proj123456789"}},
+	}
+	for i, tc := range cases {
+		got := RedactDSN(tc.in)
+		for _, sec := range tc.secrets {
+			if strings.Contains(got, sec) {
+				t.Fatalf("case %d leaked secret %q in %q", i, sec, got)
+			}
+		}
+	}
+
+	hdr := http.Header{
+		"Authorization": {"Bearer topsecret"},
+		"X-Trace":       {"postgres://u:pw@db/app"},
+	}
+	redHdr := RedactAny(hdr).(map[string]any)
+	if redHdr["Authorization"] != RedactedValue {
+		t.Fatalf("http.Header Authorization not redacted: %#v", redHdr)
+	}
+	if strings.Contains(redHdr["X-Trace"].([]string)[0], ":pw@") {
+		t.Fatalf("http.Header X-Trace DSN leaked: %#v", redHdr)
+	}
+
+	rawHeaderMap := map[string][]string{
+		"Cookie": {"sid=secret"},
+		"Accept": {"application/json"},
+	}
+	redSliceMap := RedactAny(rawHeaderMap).(map[string]any)
+	if redSliceMap["Cookie"] != RedactedValue {
+		t.Fatalf("map[string][]string Cookie not redacted: %#v", redSliceMap)
+	}
+
+	yamlMap := map[any]any{
+		"secret_key": "s3cr3t",
+		"nested":     map[any]any{"dsn": "postgres://u:ypw@db/app"},
+		"ok":         "yes",
+	}
+	redYAML := RedactAny(yamlMap).(map[string]any)
+	if redYAML["secret_key"] != RedactedValue {
+		t.Fatalf("map[any]any secret_key not redacted: %#v", redYAML)
+	}
+	nested := redYAML["nested"].(map[string]any)
+	if strings.Contains(nested["dsn"].(string), "ypw") {
+		t.Fatalf("map[any]any nested DSN leaked: %#v", nested)
+	}
+	if redYAML["ok"] != "yes" {
+		t.Fatalf("safe yaml key altered: %#v", redYAML)
 	}
 }

@@ -27,7 +27,7 @@ import (
 	"github.com/pratyush122/faultline-backend-reliability/internal/telemetry"
 )
 
-const Version = "1.1.0"
+const Version = "1.1.1"
 
 const defaultConfigTemplate = `version: "1"
 project:
@@ -505,11 +505,17 @@ func cmdPRReport(args []string, stdout, stderr io.Writer) int {
 	prNum := fs.Int("pr", 0, "Pull request number")
 	commitSHA := fs.String("commit", "", "Commit SHA pinned to the report")
 	post := fs.Bool("post", false, "Upsert the comment via GitHub API (reads GITHUB_TOKEN or GITHUB_APP_* env)")
-	authorLogin := fs.String("author", "github-actions[bot]", "Only update existing PR comments authored by this login (empty disables check)")
+	authorLogin := fs.String("author", "github-actions[bot]", "Only update existing PR comments authored by this login (defaults to empty when using GitHub App auth; empty disables check)")
 	apiBase := fs.String("github-api-url", "", "Optional GitHub API base URL (defaults to https://api.github.com)")
 	if err := fs.Parse(args); err != nil {
 		return domain.ExitInvalidInput
 	}
+	authorSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "author" {
+			authorSet = true
+		}
+	})
 	if fs.NArg() == 0 {
 		fmt.Fprintln(stderr, "usage: faultline pr-report [flags] <report1.json> [report2.json ...]")
 		return domain.ExitInvalidInput
@@ -622,11 +628,15 @@ func cmdPRReport(args []string, stdout, stderr io.Writer) int {
 				return domain.ExitInfraError
 			}
 		}
+		effectiveAuthor := *authorLogin
+		if usingAppAuth && !authorSet {
+			effectiveAuthor = ""
+		}
 		res, err := gh.UpsertPRComment(ctx, gh.ClientConfig{
 			BaseURL:     *apiBase,
 			Token:       token,
 			Repository:  *repo,
-			AuthorLogin: *authorLogin,
+			AuthorLogin: effectiveAuthor,
 		}, *prNum, md)
 		if err != nil {
 			fmt.Fprintf(stderr, "post PR comment failed: %v\n", err)

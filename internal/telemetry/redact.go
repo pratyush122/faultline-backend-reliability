@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"fmt"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
@@ -10,8 +11,11 @@ import (
 const RedactedValue = "[REDACTED]"
 
 var (
-	dsnURLPattern     = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://[^\s:@/]+:)([^\s@/]+)(@)`)
+	dsnURLPattern     = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://[^\s:@/]*:)([^\s/?#,;"'<>]+)(@)`)
 	keywordPassRe     = regexp.MustCompile(`(?i)(\bpassword\s*=\s*)(?:'[^']*'|"[^"]*"|[^\s]+)`)
+	queryParamRe      = regexp.MustCompile(`([?&])([^=&\s#]+)=([^&\s#]*)`)
+	standaloneTokenRe = regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,}|\bgithub_pat_[A-Za-z0-9_]{6,}|\bsk-[A-Za-z0-9_-]{6,}`)
+	authTokenSchemeRe = regexp.MustCompile(`(?i)(\bauthorization\s*[:=]\s*token\s+)[A-Za-z0-9._~+/=-]+`)
 	sensitiveExactSet = map[string]struct{}{
 		"authorization":       {},
 		"proxy-authorization": {},
@@ -54,7 +58,7 @@ var (
 		"client-secret",
 		"signature",
 	}
-	bearerValueRe = regexp.MustCompile(`(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]+`)
+	bearerValueRe = regexp.MustCompile(`(?i)\b((?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]+|\b(token\s+)(?:[A-Za-z0-9._~+/=-]*[0-9_][A-Za-z0-9._~+/=-]*|[A-Za-z0-9._~+/=-]{16,})`)
 )
 
 // IsSensitiveKey reports whether a header or object key should be redacted.
@@ -110,6 +114,21 @@ func RedactAny(v any) any {
 			out[k] = RedactDSN(val)
 		}
 		return out
+	case map[string][]string:
+		return redactStringSliceMap(t)
+	case http.Header:
+		return redactStringSliceMap(t)
+	case map[any]any:
+		out := make(map[string]any, len(t))
+		for k, val := range t {
+			ks := fmt.Sprint(k)
+			if IsSensitiveKey(ks) {
+				out[ks] = RedactedValue
+				continue
+			}
+			out[ks] = RedactAny(val)
+		}
+		return out
 	case []any:
 		out := make([]any, len(t))
 		for i, item := range t {
@@ -143,11 +162,30 @@ func RedactAny(v any) any {
 	}
 }
 
-// RedactDSN masks userinfo passwords in URL/DSN substrings, libpq password=... tokens, and Bearer tokens anywhere in text.
+// RedactDSN masks userinfo passwords in URL/DSN substrings, libpq password=... tokens,
+// Bearer/Basic/token authorization values, and standalone provider tokens anywhere in text.
 func RedactDSN(s string) string {
 	out := dsnURLPattern.ReplaceAllString(s, "${1}"+RedactedValue+"${3}")
 	out = keywordPassRe.ReplaceAllString(out, "${1}"+RedactedValue)
-	out = bearerValueRe.ReplaceAllString(out, "${1}"+RedactedValue)
+	out = authTokenSchemeRe.ReplaceAllString(out, "${1}"+RedactedValue)
+	out = bearerValueRe.ReplaceAllString(out, "${1}${2}"+RedactedValue)
+	out = standaloneTokenRe.ReplaceAllString(out, RedactedValue)
+	return out
+}
+
+func redactStringSliceMap(m map[string][]string) map[string]any {
+	out := make(map[string]any, len(m))
+	for k, vals := range m {
+		if IsSensitiveKey(k) {
+			out[k] = RedactedValue
+			continue
+		}
+		cp := make([]string, len(vals))
+		for i, s := range vals {
+			cp[i] = RedactDSN(s)
+		}
+		out[k] = cp
+	}
 	return out
 }
 
@@ -155,7 +193,25 @@ func RedactDSN(s string) string {
 func SanitizePath(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return RedactDSN(raw)
+		redacted := queryParamRe.ReplaceAllStringFunc(raw, func(match string) string {
+			m := queryParamRe.FindStringSubmatch(match)
+			if len(m) != 4 {
+				return match
+			}
+			key := m[2]
+			if unesc, uErr := url.QueryUnescape(key); uErr == nil {
+				key = unesc
+			}
+			if IsSensitiveKey(key) {
+				return m[1] + m[2] + "=" + RedactedValue
+			}
+			val := m[3]
+			if unesc, uErr := url.QueryUnescape(val); uErr == nil && RedactDSN(unesc) != unesc {
+				return m[1] + m[2] + "=" + url.QueryEscape(RedactDSN(unesc))
+			}
+			return m[1] + m[2] + "=" + RedactDSN(val)
+		})
+		return RedactDSN(redacted)
 	}
 	if u.RawQuery == "" {
 		return RedactDSN(raw)

@@ -97,6 +97,16 @@ type jwkKey struct {
 	Y   string `json:"y"`
 }
 
+type jwkEntry struct {
+	key crypto.PublicKey
+	alg string
+}
+
+type jwksFlight struct {
+	done chan struct{}
+	err  error
+}
+
 // OIDCVerifier validates OIDC bearer JWTs against a cached, HTTPS-enforced JWKS endpoint.
 type OIDCVerifier struct {
 	issuer        string
@@ -109,11 +119,12 @@ type OIDCVerifier struct {
 	hc            *http.Client
 	now           func() time.Time
 
-	mu          sync.Mutex
-	keys        map[string]crypto.PublicKey
-	fetchedAt   time.Time
-	lastRefresh time.Time
-	cacheTTL    time.Duration
+	mu            sync.Mutex
+	keys          map[string]jwkEntry
+	fetchedAt     time.Time
+	lastRefresh   time.Time
+	cacheTTL      time.Duration
+	refreshFlight *jwksFlight
 }
 
 // NewOIDCVerifier validates configuration fail-closed and constructs a JWKS-backed verifier.
@@ -160,7 +171,7 @@ func NewOIDCVerifier(cfg OIDCConfig) (*OIDCVerifier, error) {
 		viewerRoles:   toRoleSet(cfg.ViewerRoles),
 		hc:            hc,
 		now:           nowFn,
-		keys:          make(map[string]crypto.PublicKey),
+		keys:          make(map[string]jwkEntry),
 		cacheTTL:      15 * time.Minute,
 	}, nil
 }
@@ -203,7 +214,7 @@ func (v *OIDCVerifier) Verify(ctx context.Context, rawToken string) (Principal, 
 		return Principal{}, fmt.Errorf("unsupported or forbidden JWT alg %q", hdr.Alg)
 	}
 
-	pubKey, err := v.lookupKey(ctx, hdr.Kid)
+	pubKey, err := v.lookupKey(ctx, hdr.Kid, hdr.Alg)
 	if err != nil {
 		return Principal{}, err
 	}
@@ -259,88 +270,148 @@ func (v *OIDCVerifier) Verify(ctx context.Context, rawToken string) (Principal, 
 	}, nil
 }
 
-func (v *OIDCVerifier) lookupKey(ctx context.Context, kid string) (crypto.PublicKey, error) {
+func (v *OIDCVerifier) lookupKey(ctx context.Context, kid, alg string) (crypto.PublicKey, error) {
 	now := v.now()
 	v.mu.Lock()
 	stale := now.Sub(v.fetchedAt) >= v.cacheTTL || len(v.keys) == 0
-	pub, found := v.keys[kid]
-	canRefresh := now.Sub(v.lastRefresh) >= 30*time.Second || len(v.keys) == 0
+	entry, found := v.keys[kid]
+	if !found && kid == "" && len(v.keys) == 1 {
+		for _, only := range v.keys {
+			entry = only
+			found = true
+		}
+	}
+	canRefresh := v.lastRefresh.IsZero() || now.Sub(v.lastRefresh) >= 30*time.Second
 	v.mu.Unlock()
 
 	if !stale && found {
-		return pub, nil
+		if entry.alg != "" && entry.alg != alg {
+			return nil, fmt.Errorf("JWK alg %q does not match JWT alg %q", entry.alg, alg)
+		}
+		return entry.key, nil
 	}
 	if !stale && !found && !canRefresh {
 		return nil, errors.New("signing key not found in JWKS cache")
 	}
+	if stale && !canRefresh {
+		return nil, errors.New("JWKS refresh throttled after recent attempt")
+	}
 	if err := v.refreshJWKS(ctx, now); err != nil {
 		if found && !stale {
-			return pub, nil
+			if entry.alg != "" && entry.alg != alg {
+				return nil, fmt.Errorf("JWK alg %q does not match JWT alg %q", entry.alg, alg)
+			}
+			return entry.key, nil
 		}
 		return nil, err
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if pub, ok := v.keys[kid]; ok {
-		return pub, nil
+	if e, ok := v.keys[kid]; ok {
+		if e.alg != "" && e.alg != alg {
+			return nil, fmt.Errorf("JWK alg %q does not match JWT alg %q", e.alg, alg)
+		}
+		return e.key, nil
 	}
 	if kid == "" && len(v.keys) == 1 {
 		for _, only := range v.keys {
-			return only, nil
+			if only.alg != "" && only.alg != alg {
+				return nil, fmt.Errorf("JWK alg %q does not match JWT alg %q", only.alg, alg)
+			}
+			return only.key, nil
 		}
 	}
 	return nil, errors.New("signing key not found in JWKS")
 }
 
 func (v *OIDCVerifier) refreshJWKS(ctx context.Context, now time.Time) error {
+	v.mu.Lock()
+	if fl := v.refreshFlight; fl != nil {
+		v.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-fl.done:
+			return fl.err
+		}
+	}
+	if !v.lastRefresh.IsZero() && now.Sub(v.lastRefresh) < 30*time.Second {
+		v.mu.Unlock()
+		return errors.New("JWKS refresh throttled after recent attempt")
+	}
 	target := v.jwksURL
+	fl := &jwksFlight{done: make(chan struct{})}
+	v.refreshFlight = fl
+	v.mu.Unlock()
+
+	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	go func() {
+		defer cancel()
+		parsed, discoveredTarget, err := v.fetchJWKS(fetchCtx, target)
+		refreshNow := v.now()
+
+		v.mu.Lock()
+		v.lastRefresh = refreshNow
+		if err == nil {
+			v.keys = parsed
+			v.fetchedAt = refreshNow
+			v.jwksURL = discoveredTarget
+		}
+		fl.err = err
+		v.refreshFlight = nil
+		close(fl.done)
+		v.mu.Unlock()
+	}()
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-fl.done:
+		return fl.err
+	}
+}
+
+func (v *OIDCVerifier) fetchJWKS(ctx context.Context, target string) (map[string]jwkEntry, string, error) {
 	if target == "" {
 		discovered, err := v.discoverJWKSURL(ctx)
 		if err != nil {
-			return err
+			return nil, "", err
 		}
 		target = discovered
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 	resp, err := v.hc.Do(req)
 	if err != nil {
-		return fmt.Errorf("fetch JWKS failed: %w", err)
+		return nil, "", fmt.Errorf("fetch JWKS failed: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("JWKS endpoint returned status %d", resp.StatusCode)
+		return nil, "", fmt.Errorf("JWKS endpoint returned status %d", resp.StatusCode)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 	var doc jwkDoc
 	if err := json.Unmarshal(data, &doc); err != nil {
-		return fmt.Errorf("parse JWKS JSON: %w", err)
+		return nil, "", fmt.Errorf("parse JWKS JSON: %w", err)
 	}
-	parsed := make(map[string]crypto.PublicKey, len(doc.Keys))
+	parsed := make(map[string]jwkEntry, len(doc.Keys))
 	for _, k := range doc.Keys {
 		if k.Use != "" && k.Use != "sig" {
 			continue
 		}
 		if pk, err := parseJWKPublicKey(k); err == nil {
-			parsed[k.Kid] = pk
+			parsed[k.Kid] = jwkEntry{key: pk, alg: strings.TrimSpace(k.Alg)}
 		}
 	}
 	if len(parsed) == 0 {
-		return errors.New("JWKS contained no usable signing keys")
+		return nil, "", errors.New("JWKS contained no usable signing keys")
 	}
-
-	v.mu.Lock()
-	v.keys = parsed
-	v.fetchedAt = now
-	v.lastRefresh = now
-	v.jwksURL = target
-	v.mu.Unlock()
-	return nil
+	return parsed, target, nil
 }
 
 func (v *OIDCVerifier) discoverJWKSURL(ctx context.Context) (string, error) {
@@ -439,9 +510,14 @@ func verifyJWSSignature(alg string, key crypto.PublicKey, input, sig []byte) err
 		if !ok {
 			return errors.New("key type mismatch for ECDSA algorithm")
 		}
+		wantCurve := elliptic.P256()
 		coordLen := 32
 		if alg == "ES384" {
+			wantCurve = elliptic.P384()
 			coordLen = 48
+		}
+		if pub.Curve != wantCurve {
+			return errors.New("EC curve mismatch for algorithm")
 		}
 		if len(sig) != 2*coordLen {
 			return errors.New("invalid ECDSA signature length")
@@ -473,9 +549,9 @@ func hashForAlg(alg string, input []byte) (crypto.Hash, []byte) {
 }
 
 func (v *OIDCVerifier) resolveRole(claims map[string]any) Role {
-	// Default viewer role only if no role-mapping lists are configured.
+	// Fail closed if no role-mapping lists are configured.
 	if len(v.adminRoles) == 0 && len(v.operatorRoles) == 0 && len(v.viewerRoles) == 0 {
-		return RoleViewer
+		return RoleNone
 	}
 	found := extractClaimStrings(claims[v.roleClaim])
 	best := RoleNone

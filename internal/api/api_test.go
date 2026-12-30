@@ -2,12 +2,18 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/pratyush122/faultline-backend-reliability/internal/queue"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 func TestNewServerFailClosedAuthConfig(t *testing.T) {
@@ -129,5 +135,49 @@ func TestAuthSeparationHealthAndHeaders(t *testing.T) {
 	// Unknown HTTP methods fold into OTHER in metrics cardinality allowlist.
 	if got := metricMethod("WEIRDMETHOD"); got != "OTHER" {
 		t.Fatalf("expected OTHER for non-standard HTTP method, got %q", got)
+	}
+}
+
+func TestServerRecordsHTTPStatusOnOTelSpan(t *testing.T) {
+	exp := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+	prevTP := otel.GetTracerProvider()
+	otel.SetTracerProvider(tp)
+	defer func() {
+		_ = tp.Shutdown(context.Background())
+		otel.SetTracerProvider(prevTP)
+	}()
+
+	srv, err := NewServer(ServerConfig{
+		Store:       queue.NewStore(nil),
+		APIToken:    "api-secret-token",
+		WorkerToken: "worker-secret-token",
+		Version:     "test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Trigger a 503 on unconfigured webhook secret (no DB needed).
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/github", bytes.NewBufferString(`{}`))
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503, got %d", rec.Code)
+	}
+	spans := exp.GetSpans()
+	if len(spans) != 1 {
+		t.Fatalf("expected 1 span, got %d", len(spans))
+	}
+	var gotStatus int64
+	for _, a := range spans[0].Attributes {
+		if a.Key == attribute.Key("http.response.status_code") {
+			gotStatus = a.Value.AsInt64()
+		}
+	}
+	if gotStatus != http.StatusServiceUnavailable {
+		t.Fatalf("span http.response.status_code=%d, want 503", gotStatus)
+	}
+	if spans[0].Status.Code != codes.Error {
+		t.Fatalf("expected span error status on 503, got %v", spans[0].Status)
 	}
 }

@@ -2,13 +2,92 @@ package api
 
 import (
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/pratyush122/faultline-backend-reliability/internal/invariants"
 	"github.com/pratyush122/faultline-backend-reliability/internal/queue"
 	"github.com/pratyush122/faultline-backend-reliability/internal/telemetry"
 )
+
+func (s *Server) authorizeCustomDSN(w http.ResponseWriter, r *http.Request, rawDSN string) bool {
+	if principalFromContext(r.Context()).Role < RoleAdmin {
+		s.writeError(w, r, http.StatusForbidden, "forbidden", "DSN-mode invariant operations require admin role")
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(os.Getenv("FAULTLINE_ALLOW_CUSTOM_SQL_DSN")), "true") {
+		s.writeError(w, r, http.StatusForbidden, "dsn_disabled", "live DSN access requires FAULTLINE_ALLOW_CUSTOM_SQL_DSN=true; pass inline schema JSON otherwise")
+		return false
+	}
+	matched, err := matchesControlPlaneDB(s.cfg.ControlDBURL, rawDSN)
+	if err != nil {
+		s.writeError(w, r, http.StatusBadRequest, "invalid_dsn", telemetry.SafeError(err))
+		return false
+	}
+	if matched {
+		s.writeError(w, r, http.StatusForbidden, "control_db_forbidden", "custom SQL DSN must not target the control-plane database")
+		return false
+	}
+	return true
+}
+
+func matchesControlPlaneDB(controlURL, candidateURL string) (bool, error) {
+	controlURL = strings.TrimSpace(controlURL)
+	if controlURL == "" {
+		return false, nil
+	}
+	candCfg, err := pgconn.ParseConfig(candidateURL)
+	if err != nil {
+		return false, err
+	}
+	ctrlCfg, err := pgconn.ParseConfig(controlURL)
+	if err != nil {
+		// Control URL malformed: fail closed rather than allowing blind dial.
+		return true, nil
+	}
+	ctrlDB := strings.TrimSpace(ctrlCfg.Database)
+	candDB := strings.TrimSpace(candCfg.Database)
+	if ctrlDB == "" || candDB == "" || ctrlDB != candDB {
+		return false, nil
+	}
+	ctrlHosts := collectNormalizedDBHosts(ctrlCfg)
+	candHosts := collectNormalizedDBHosts(candCfg)
+	for h := range candHosts {
+		if _, ok := ctrlHosts[h]; ok {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func collectNormalizedDBHosts(cfg *pgconn.Config) map[string]struct{} {
+	hosts := make(map[string]struct{}, 1+len(cfg.Fallbacks))
+	add := func(h string) {
+		hosts[normalizeDBHost(h)] = struct{}{}
+	}
+	add(cfg.Host)
+	for _, fb := range cfg.Fallbacks {
+		add(fb.Host)
+	}
+	return hosts
+}
+
+func normalizeDBHost(h string) string {
+	h = strings.ToLower(strings.TrimSpace(strings.Trim(h, "[]")))
+	if h == "" || h == "localhost" {
+		return "loopback"
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		addr = addr.Unmap()
+		if addr.IsLoopback() {
+			return "loopback"
+		}
+		return addr.String()
+	}
+	return h
+}
 
 func (s *Server) handleSuggestInvariants(w http.ResponseWriter, r *http.Request) {
 	projectID := r.PathValue("id")
@@ -27,8 +106,7 @@ func (s *Server) handleSuggestInvariants(w http.ResponseWriter, r *http.Request)
 	case body.Schema != nil:
 		schema = *body.Schema
 	case strings.TrimSpace(body.DBURL) != "":
-		if !strings.EqualFold(strings.TrimSpace(os.Getenv("FAULTLINE_ALLOW_CUSTOM_SQL_DSN")), "true") {
-			s.writeError(w, r, http.StatusForbidden, "dsn_disabled", "live DSN schema inspection requires FAULTLINE_ALLOW_CUSTOM_SQL_DSN=true; pass inline schema JSON otherwise")
+		if !s.authorizeCustomDSN(w, r, body.DBURL) {
 			return
 		}
 		inspected, err := invariants.InspectSchema(r.Context(), body.DBURL, body.DBSchema)
@@ -137,9 +215,6 @@ func (s *Server) reviewInvariant(w http.ResponseWriter, r *http.Request, approve
 	}
 	principal := principalFromContext(r.Context())
 	reviewer := principal.Subject
-	if principal.AuthMethod == "api_token" && strings.TrimSpace(body.Reviewer) != "" {
-		reviewer = strings.TrimSpace(body.Reviewer)
-	}
 	def, err := s.cfg.Store.ReviewInvariantDefinition(r.Context(), r.PathValue("id"), approve, reviewer, body.Note)
 	if err != nil {
 		s.writeStoreError(w, r, err)
@@ -149,7 +224,7 @@ func (s *Server) reviewInvariant(w http.ResponseWriter, r *http.Request, approve
 	if approve {
 		action = "invariant.approved"
 	}
-	s.audit(r, reviewer, action, "invariant_definition", def.ID, map[string]any{"name": def.Name, "status": def.Status})
+	s.audit(r, principal.Subject, action, "invariant_definition", def.ID, map[string]any{"name": def.Name, "status": def.Status})
 	s.writeJSON(w, http.StatusOK, def)
 }
 
@@ -160,8 +235,7 @@ func (s *Server) handleExecuteInvariant(w http.ResponseWriter, r *http.Request) 
 	if !s.decodeJSONOrRespond(w, r, &body) {
 		return
 	}
-	if !strings.EqualFold(strings.TrimSpace(os.Getenv("FAULTLINE_ALLOW_CUSTOM_SQL_DSN")), "true") {
-		s.writeError(w, r, http.StatusForbidden, "dsn_disabled", "ad-hoc DSN execution requires FAULTLINE_ALLOW_CUSTOM_SQL_DSN=true")
+	if !s.authorizeCustomDSN(w, r, body.DBURL) {
 		return
 	}
 	def, err := s.cfg.Store.GetInvariantDefinition(r.Context(), r.PathValue("id"))

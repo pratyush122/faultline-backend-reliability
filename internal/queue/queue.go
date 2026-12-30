@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -203,10 +205,13 @@ func (s *Store) StartJob(ctx context.Context, j Job, leaseDur time.Duration) err
 		return err
 	}
 	if cancelRequested || runStatus == RunCancelled {
-		if _, err := tx.Exec(ctx, `
+		tag, err := tx.Exec(ctx, `
 			UPDATE jobs
 			SET status = 'cancelled',
+			    lease_owner = NULL,
+			    lease_token = NULL,
 			    lease_expires_at = NULL,
+			    fence_token = fence_token + 1,
 			    last_error = 'cancelled before start',
 			    updated_at = now()
 			WHERE id = $1::uuid
@@ -214,13 +219,26 @@ func (s *Store) StartJob(ctx context.Context, j Job, leaseDur time.Duration) err
 			  AND lease_owner = $2
 			  AND lease_token = $3::uuid
 			  AND fence_token = $4
-		`, j.ID, *j.LeaseOwner, *j.LeaseToken, j.FenceToken); err != nil {
+		`, j.ID, *j.LeaseOwner, *j.LeaseToken, j.FenceToken)
+		if err != nil {
 			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return ErrLeaseLost
 		}
 		if runStatus == RunQueued || runStatus == RunRunning {
 			if _, err := tx.Exec(ctx, `UPDATE test_runs SET status = 'cancelled', finished_at = COALESCE(finished_at, now()) WHERE id = $1::uuid`, j.RunID); err != nil {
 				return err
 			}
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE workers
+			SET status = CASE WHEN status = 'BUSY' THEN 'ONLINE' ELSE status END,
+			    current_job_id = NULL,
+			    last_heartbeat = now()
+			WHERE id = $1 AND current_job_id = $2::uuid
+		`, *j.LeaseOwner, j.ID); err != nil {
+			return err
 		}
 		if err := tx.Commit(ctx); err != nil {
 			return err
@@ -922,7 +940,9 @@ func sanitizeReportForStorage(rep *domain.RunReport) domain.RunReport {
 			ec.CorrelationID = redactErrorText(ev.CorrelationID)
 			if len(ev.Payload) > 0 {
 				var decoded any
-				if err := json.Unmarshal(ev.Payload, &decoded); err == nil {
+				dec := json.NewDecoder(bytes.NewReader(ev.Payload))
+				dec.UseNumber()
+				if err := dec.Decode(&decoded); err == nil {
 					if b, err := json.Marshal(telemetry.RedactAny(decoded)); err == nil {
 						ec.Payload = b
 					}
@@ -938,8 +958,15 @@ func sanitizeReportForStorage(rep *domain.RunReport) domain.RunReport {
 }
 
 func truncate(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
 	if len(s) <= maxBytes {
 		return s
 	}
-	return s[:maxBytes]
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
 }

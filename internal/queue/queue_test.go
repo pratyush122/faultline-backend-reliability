@@ -2,8 +2,12 @@ package queue
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
+
+	"github.com/pratyush122/faultline-backend-reliability/internal/domain"
 )
 
 func TestUUIDAndValidation(t *testing.T) {
@@ -82,6 +86,34 @@ func TestValidateProjectRepoAndConfig(t *testing.T) {
 
 func contains(s, sub string) bool {
 	return len(sub) > 0 && len(s) >= len(sub) && indexOf(s, sub) >= 0
+}
+
+func TestTruncateUTF8RuneSafe(t *testing.T) {
+	in := strings.Repeat("a", 2047) + "ééé"
+	got := truncate(in, 2048)
+	if !utf8.ValidString(got) {
+		t.Fatalf("truncate produced invalid UTF-8: len=%d", len(got))
+	}
+	if len(got) != 2047 {
+		t.Fatalf("expected truncate to stop before 2-byte rune, got len=%d", len(got))
+	}
+}
+
+func TestSanitizeReportPreservesLargeIntegerPrecision(t *testing.T) {
+	rep := &domain.RunReport{
+		Events: []domain.Event{{
+			Sequence: 1,
+			Payload:  json.RawMessage(`{"order_id":9007199254740993,"authorization":"Bearer sec"}`),
+		}},
+	}
+	sanitized := sanitizeReportForStorage(rep)
+	got := string(sanitized.Events[0].Payload)
+	if !strings.Contains(got, "9007199254740993") {
+		t.Fatalf("large integer precision lost in event payload: %s", got)
+	}
+	if strings.Contains(got, "sec") {
+		t.Fatalf("secret leaked in event payload: %s", got)
+	}
 }
 
 func indexOf(s, sub string) int {

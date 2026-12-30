@@ -98,7 +98,7 @@ func (s *Server) handleUpsertGitHubInstallation(w http.ResponseWriter, r *http.R
 		s.writeStoreError(w, r, err)
 		return
 	}
-	s.audit(r, "api", "github.installation.upsert", "github_installation", strconv.FormatInt(inst.ID, 10), map[string]any{"repository": inst.Repository, "status": inst.Status})
+	s.audit(r, principalFromContext(r.Context()).Subject, "github.installation.upsert", "github_installation", strconv.FormatInt(inst.ID, 10), map[string]any{"repository": inst.Repository, "status": inst.Status})
 	s.writeJSON(w, http.StatusOK, inst)
 }
 
@@ -122,6 +122,6 @@ func (s *Server) handleSyncGitHubInstallation(w http.ResponseWriter, r *http.Req
 		s.writeStoreError(w, r, err)
 		return
 	}
-	s.audit(r, "api", "github.installation.sync", "github_installation", strconv.FormatInt(inst.ID, 10), map[string]any{"repository": inst.Repository, "status": inst.Status})
+	s.audit(r, principalFromContext(r.Context()).Subject, "github.installation.sync", "github_installation", strconv.FormatInt(inst.ID, 10), map[string]any{"repository": inst.Repository, "status": inst.Status})
 	s.writeJSON(w, http.StatusOK, inst)
 }

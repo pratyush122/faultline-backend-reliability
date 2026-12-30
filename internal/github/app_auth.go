@@ -205,18 +205,28 @@ func (s *AppTokenSource) InstallationToken(ctx context.Context, installationID i
 	s.inflight[installationID] = flight
 	s.mu.Unlock()
 
-	tok, exp, err := s.exchangeInstallationToken(ctx, installationID, now)
+	exchangeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	go func() {
+		defer cancel()
+		tok, exp, err := s.exchangeInstallationToken(exchangeCtx, installationID, now)
 
-	s.mu.Lock()
-	delete(s.inflight, installationID)
-	if err == nil {
-		s.tokens[installationID] = cachedInstallationToken{token: tok, expiresAt: exp}
+		s.mu.Lock()
+		delete(s.inflight, installationID)
+		if err == nil {
+			s.tokens[installationID] = cachedInstallationToken{token: tok, expiresAt: exp}
+		}
+		flight.token = tok
+		flight.err = err
+		close(flight.done)
+		s.mu.Unlock()
+	}()
+
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-flight.done:
+		return flight.token, flight.err
 	}
-	flight.token = tok
-	flight.err = err
-	close(flight.done)
-	s.mu.Unlock()
-	return tok, err
 }
 
 // Invalidate drops a cached token (e.g., after an upstream 401) so the next call rotates immediately.

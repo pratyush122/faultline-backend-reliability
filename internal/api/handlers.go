@@ -62,7 +62,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 
 	fmt.Fprintf(&b, "# HELP faultline_runs_created_total Total test runs accepted by this API instance.\n# TYPE faultline_runs_created_total counter\nfaultline_runs_created_total %d\n", created)
 
-	if stats, err := s.cfg.Store.QueueStats(ctx); err == nil {
+	if stats, err := s.cachedQueueStats(ctx); err == nil {
 		b.WriteString("# HELP faultline_job_queue_depth Current job counts grouped by queue status.\n")
 		b.WriteString("# TYPE faultline_job_queue_depth gauge\n")
 		fmt.Fprintf(&b, "faultline_job_queue_depth{status=\"queued\"} %d\n", stats.Queued)
@@ -76,6 +76,28 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.WriteString(w, b.String())
+}
+
+func (s *Server) cachedQueueStats(ctx context.Context) (queue.QueueStats, error) {
+	now := time.Now()
+	s.statsCacheMu.Lock()
+	if s.statsCacheOK && now.Sub(s.statsCacheAt) < 5*time.Second {
+		st := s.cachedStats
+		s.statsCacheMu.Unlock()
+		return st, nil
+	}
+	s.statsCacheMu.Unlock()
+
+	st, err := s.cfg.Store.QueueStats(ctx)
+	if err != nil {
+		return queue.QueueStats{}, err
+	}
+	s.statsCacheMu.Lock()
+	s.cachedStats = st
+	s.statsCacheAt = now
+	s.statsCacheOK = true
+	s.statsCacheMu.Unlock()
+	return st, nil
 }
 
 // --- Projects ---
@@ -95,7 +117,7 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
-	s.audit(r, "api", "project.create", "project", proj.ID, map[string]any{"name": proj.Name})
+	s.audit(r, principalFromContext(r.Context()).Subject, "project.create", "project", proj.ID, map[string]any{"name": proj.Name})
 	s.writeJSON(w, http.StatusCreated, proj)
 }
 
@@ -132,7 +154,7 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
-	s.audit(r, "api", "project.update", "project", proj.ID, map[string]any{"default_branch": proj.DefaultBranch})
+	s.audit(r, principalFromContext(r.Context()).Subject, "project.update", "project", proj.ID, map[string]any{"default_branch": proj.DefaultBranch})
 	s.writeJSON(w, http.StatusOK, proj)
 }
 
@@ -141,7 +163,7 @@ func (s *Server) handleDeleteProject(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
-	s.audit(r, "api", "project.delete", "project", r.PathValue("id"), nil)
+	s.audit(r, principalFromContext(r.Context()).Subject, "project.delete", "project", r.PathValue("id"), nil)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -171,7 +193,7 @@ func (s *Server) handleCreateScenario(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
-	s.audit(r, "api", "scenario.create", "scenario", sc.ID, map[string]any{"project_id": sc.ProjectID, "name": sc.Name})
+	s.audit(r, principalFromContext(r.Context()).Subject, "scenario.create", "scenario", sc.ID, map[string]any{"project_id": sc.ProjectID, "name": sc.Name})
 	s.writeJSON(w, http.StatusCreated, sc)
 }
 
@@ -218,7 +240,7 @@ func (s *Server) handleUpdateScenario(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
-	s.audit(r, "api", "scenario.update", "scenario", sc.ID, map[string]any{"project_id": sc.ProjectID, "name": sc.Name})
+	s.audit(r, principalFromContext(r.Context()).Subject, "scenario.update", "scenario", sc.ID, map[string]any{"project_id": sc.ProjectID, "name": sc.Name})
 	s.writeJSON(w, http.StatusOK, sc)
 }
 
@@ -227,7 +249,7 @@ func (s *Server) handleDeleteScenario(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
-	s.audit(r, "api", "scenario.delete", "scenario", r.PathValue("id"), nil)
+	s.audit(r, principalFromContext(r.Context()).Subject, "scenario.delete", "scenario", r.PathValue("id"), nil)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -348,7 +370,7 @@ func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {
 		s.metricsMu.Lock()
 		s.runsCreated++
 		s.metricsMu.Unlock()
-		s.audit(r, "api", "run.create", "run", run.ID, map[string]any{"project_id": projectID, "scenario": run.ScenarioName})
+		s.audit(r, principalFromContext(r.Context()).Subject, "run.create", "run", run.ID, map[string]any{"project_id": projectID, "scenario": run.ScenarioName})
 		s.writeJSON(w, http.StatusAccepted, map[string]any{"run": run, "job": job, "replayed": false})
 		return
 	}
@@ -387,7 +409,7 @@ func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, r, err)
 		return
 	}
-	s.audit(r, "api", "run.cancel", "run", run.ID, map[string]any{"status": run.Status})
+	s.audit(r, principalFromContext(r.Context()).Subject, "run.cancel", "run", run.ID, map[string]any{"status": run.Status})
 	s.writeJSON(w, http.StatusOK, run)
 }
 
@@ -402,7 +424,7 @@ func (s *Server) handleReplayRun(w http.ResponseWriter, r *http.Request) {
 		s.metricsMu.Lock()
 		s.runsCreated++
 		s.metricsMu.Unlock()
-		s.audit(r, "api", "run.replay", "run", run.ID, map[string]any{"source_run_id": r.PathValue("id")})
+		s.audit(r, principalFromContext(r.Context()).Subject, "run.replay", "run", run.ID, map[string]any{"source_run_id": r.PathValue("id")})
 		s.writeJSON(w, http.StatusAccepted, map[string]any{"run": run, "job": job, "replayed": false})
 		return
 	}
@@ -445,23 +467,12 @@ func (s *Server) handleListRunEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListRunRequests(w http.ResponseWriter, r *http.Request) {
-	run, err := s.cfg.Store.GetRun(r.Context(), r.PathValue("id"))
+	reqs, err := s.cfg.Store.GetRunRequests(r.Context(), r.PathValue("id"))
 	if err != nil {
 		s.writeStoreError(w, r, err)
 		return
 	}
-	if len(run.Result) == 0 {
-		s.writeJSON(w, http.StatusOK, map[string]any{"requests": []any{}})
-		return
-	}
-	var parsed struct {
-		Requests json.RawMessage `json:"requests"`
-	}
-	if err := json.Unmarshal(run.Result, &parsed); err != nil || len(parsed.Requests) == 0 || strings.TrimSpace(string(parsed.Requests)) == "null" {
-		s.writeJSON(w, http.StatusOK, map[string]any{"requests": []any{}})
-		return
-	}
-	s.writeJSON(w, http.StatusOK, map[string]any{"requests": parsed.Requests})
+	s.writeJSON(w, http.StatusOK, map[string]any{"requests": reqs})
 }
 
 func (s *Server) handleListRunInvariants(w http.ResponseWriter, r *http.Request) {

@@ -18,6 +18,9 @@ import (
 	"github.com/pratyush122/faultline-backend-reliability/internal/artifacts"
 	"github.com/pratyush122/faultline-backend-reliability/internal/queue"
 	"github.com/pratyush122/faultline-backend-reliability/internal/telemetry"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const MaxRequestBodyBytes = 1 << 20 // 1 MiB
@@ -32,6 +35,7 @@ type ServerConfig struct {
 	APIToken            string
 	WorkerToken         string
 	GitHubWebhookSecret string
+	ControlDBURL        string
 	OIDC                *OIDCVerifier
 	CORSOrigins         []string
 	RateLimitRPS        float64
@@ -48,9 +52,13 @@ type Server struct {
 	origins map[string]struct{}
 	limiter *rateLimiter
 
-	metricsMu   sync.Mutex
-	apiRequests map[string]uint64
-	runsCreated uint64
+	metricsMu    sync.Mutex
+	apiRequests  map[string]uint64
+	runsCreated  uint64
+	statsCacheMu sync.Mutex
+	cachedStats  queue.QueueStats
+	statsCacheAt time.Time
+	statsCacheOK bool
 }
 
 func NewServer(cfg ServerConfig) (*Server, error) {
@@ -114,8 +122,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/projects/{id}/invariants/suggest", s.requireRole(RoleOperator, s.handleSuggestInvariants))
 	s.mux.HandleFunc("GET /api/v1/projects/{id}/invariants", s.requireRole(RoleViewer, s.handleListProjectInvariants))
 	s.mux.HandleFunc("POST /api/v1/invariants", s.requireRole(RoleOperator, s.handleCreateInvariant))
-	s.mux.HandleFunc("POST /api/v1/invariants/{id}/approve", s.requireRole(RoleOperator, s.handleApproveInvariant))
-	s.mux.HandleFunc("POST /api/v1/invariants/{id}/reject", s.requireRole(RoleOperator, s.handleRejectInvariant))
+	s.mux.HandleFunc("POST /api/v1/invariants/{id}/approve", s.requireRole(RoleAdmin, s.handleApproveInvariant))
+	s.mux.HandleFunc("POST /api/v1/invariants/{id}/reject", s.requireRole(RoleAdmin, s.handleRejectInvariant))
 	s.mux.HandleFunc("POST /api/v1/invariants/{id}/execute", s.requireRole(RoleOperator, s.handleExecuteInvariant))
 
 	// Scenarios
@@ -223,6 +231,9 @@ func (s *Server) wrapMiddleware(next http.Handler) http.Handler {
 		if s.limiter != nil && r.URL.Path != "/health/live" && r.URL.Path != "/health/ready" {
 			if !s.limiter.allow(clientIP(r)) {
 				w.Header().Set("Retry-After", s.limiter.retryAfterHeader())
+				if span := trace.SpanFromContext(r.Context()); span.IsRecording() {
+					span.SetAttributes(attribute.Int("http.response.status_code", http.StatusTooManyRequests))
+				}
 				s.writeError(w, r, http.StatusTooManyRequests, "rate_limited", "too many requests")
 				return
 			}
@@ -234,6 +245,12 @@ func (s *Server) wrapMiddleware(next http.Handler) http.Handler {
 				s.logger.Error("http handler panic", "request_id", reqID, "method", metricMethod(r.Method), "path", telemetry.SanitizePath(r.URL.Path))
 				if !sr.wroteHeader {
 					s.writeError(sr, r, http.StatusInternalServerError, "internal_error", "internal server error")
+				}
+			}
+			if span := trace.SpanFromContext(r.Context()); span.IsRecording() {
+				span.SetAttributes(attribute.Int("http.response.status_code", sr.status))
+				if sr.status >= 500 {
+					span.SetStatus(codes.Error, http.StatusText(sr.status))
 				}
 			}
 			statusClass := fmt.Sprintf("%dxx", sr.status/100)

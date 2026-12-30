@@ -24,7 +24,7 @@ import (
 	"github.com/pratyush122/faultline-backend-reliability/migrations"
 )
 
-const Version = "1.1.0"
+const Version = "1.1.1"
 
 func main() {
 	listenAddr := flag.String("listen", "127.0.0.1:8080", "HTTP listen address")
@@ -130,6 +130,7 @@ func main() {
 		APIToken:            apiToken,
 		WorkerToken:         workerToken,
 		GitHubWebhookSecret: os.Getenv("GITHUB_WEBHOOK_SECRET"),
+		ControlDBURL:        dbURL,
 		OIDC:                oidcVerifier,
 		CORSOrigins:         origins,
 		RateLimitRPS:        *rateLimitRPS,

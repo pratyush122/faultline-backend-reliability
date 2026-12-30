@@ -140,3 +140,63 @@ func TestAppTokenSourceCachesRotatesAndDeduplicates(t *testing.T) {
 		t.Fatalf("expected invalidation rotation (calls=%d, tok3=%q)", calls.Load(), tok3)
 	}
 }
+
+func TestAppTokenSourceFirstCallerCancelDoesNotPoisonWaiter(t *testing.T) {
+	_, pemBytes := generateTestRSAPEM(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		close(started)
+		<-release
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"token":      "ghs_shared_flight_token",
+			"expires_at": time.Now().UTC().Add(time.Hour).Format(time.RFC3339),
+		})
+	}))
+	defer srv.Close()
+
+	src, err := NewAppTokenSource(AppAuthConfig{
+		AppID:         12345,
+		PrivateKeyPEM: pemBytes,
+		BaseURL:       srv.URL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	err1Ch := make(chan error, 1)
+	go func() {
+		_, err := src.InstallationToken(ctx1, 99)
+		err1Ch <- err
+	}()
+	<-started
+
+	tok2Ch := make(chan string, 1)
+	err2Ch := make(chan error, 1)
+	go func() {
+		tok, err := src.InstallationToken(context.Background(), 99)
+		tok2Ch <- tok
+		err2Ch <- err
+	}()
+	time.Sleep(15 * time.Millisecond)
+
+	cancel1()
+	if err := <-err1Ch; err == nil {
+		t.Fatal("expected cancelled first caller to return context error")
+	}
+	close(release)
+	if err := <-err2Ch; err != nil {
+		t.Fatalf("second waiter poisoned by first caller cancel: %v", err)
+	}
+	if tok := <-tok2Ch; tok != "ghs_shared_flight_token" {
+		t.Fatalf("unexpected token: %q", tok)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected single shared exchange, got %d", got)
+	}
+}
