@@ -38,11 +38,17 @@ export function SettingsPage({ config, onSave }: SettingsPageProps) {
       const res = await testLiveConnection(draft);
       let identity = '';
       if (draft.apiToken.trim()) {
-        try {
-          const me = await fetchAuthMe(draft);
-          identity = ` Authenticated as ${me.subject} (${me.role}, ${me.auth_method}).`;
-        } catch {
-          identity = ' Note: /health/ready succeeded, but bearer token was rejected by /api/v1/auth/me.';
+        if (insecureRemote) {
+          identity =
+            ' Refused to send Bearer token to /api/v1/auth/me over non-loopback HTTP. Use HTTPS or loopback.';
+        } else {
+          try {
+            const me = await fetchAuthMe(draft);
+            identity = ` Authenticated as ${me.subject} (${me.role}, ${me.auth_method}).`;
+          } catch {
+            identity =
+              ' Note: /health/ready succeeded, but bearer token was rejected by /api/v1/auth/me.';
+          }
         }
       }
       setProbeMsg({
@@ -69,10 +75,10 @@ export function SettingsPage({ config, onSave }: SettingsPageProps) {
         });
         return;
       }
-      onSave({ ...draft, apiBaseUrl: safe });
+      onSave({ ...draft, apiBaseUrl: safe, persistToken: Boolean(draft.persistToken) });
       return;
     }
-    onSave({ ...draft, apiToken: '' });
+    onSave({ ...draft, apiToken: '', persistToken: false });
   }
 
   const insecureRemote = isNonLoopbackHTTP(draft.apiBaseUrl);
@@ -151,7 +157,11 @@ export function SettingsPage({ config, onSave }: SettingsPageProps) {
               autoComplete="off"
               value={draft.apiToken}
               onChange={(e) => setDraft({ ...draft, apiToken: e.target.value })}
-              placeholder="Stored in origin-scoped sessionStorage only"
+              placeholder={
+                draft.persistToken
+                  ? 'Stored in origin-scoped sessionStorage for this tab'
+                  : 'Kept in memory only (cleared on refresh)'
+              }
               className="flex-1 rounded-lg border border-[#293548] bg-[#0B1020] px-3 py-2 font-mono text-xs text-[#F1F5F9]"
             />
             {draft.apiToken && (
@@ -166,10 +176,25 @@ export function SettingsPage({ config, onSave }: SettingsPageProps) {
               </button>
             )}
           </div>
-          <p className="mt-1 flex items-start gap-1.5 text-[11px] text-[#94A3B8]">
+          <label className="mt-2 flex cursor-pointer items-start gap-2 text-[11px] text-[#CBD5E1]">
+            <input
+              type="checkbox"
+              checked={Boolean(draft.persistToken)}
+              onChange={(e) => setDraft({ ...draft, persistToken: e.target.checked })}
+              className="mt-0.5 accent-[#3B82F6]"
+            />
+            <span>
+              Remember token in <code className="font-mono">sessionStorage</code> for this tab (opt-in).{' '}
+              <span className="text-[#F59E0B]">
+                On shared <code className="font-mono">github.io</code> origins, other sites under the same user share{' '}
+                <code className="font-mono">sessionStorage</code> — use a dedicated origin for admin tokens.
+              </span>
+            </span>
+          </label>
+          <p className="mt-1.5 flex items-start gap-1.5 text-[11px] text-[#94A3B8]">
             <Shield className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#3B82F6]" />
             <span>
-              Token stays in origin-scoped browser sessionStorage (cleared on tab close or when saving Static CI Snapshot mode) and is never sent to public <code className="font-mono">/health/ready</code> probes.
+              Tokens stay in memory by default (cleared on reload or when saving Static CI Snapshot mode) and are never sent to public <code className="font-mono">/health/ready</code> probes.
             </span>
           </p>
         </div>

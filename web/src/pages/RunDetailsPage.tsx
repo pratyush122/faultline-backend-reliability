@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Bar,
   BarChart,
@@ -37,8 +37,21 @@ export function RunDetailsPage({
   const [copied, setCopied] = useState(false);
   const [actionState, setActionState] = useState<{ ok: boolean; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
     setTab('timeline');
     setCopied(false);
     setActionState(null);
@@ -50,7 +63,13 @@ export function RunDetailsPage({
     try {
       await navigator.clipboard.writeText(replayCmd);
       setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 1800);
     } catch {
       setActionState({
         ok: false,
@@ -243,7 +262,7 @@ export function RunDetailsPage({
                   <YAxis
                     type="category"
                     dataKey="outcome"
-                    width={150}
+                    width={120}
                     stroke="#94A3B8"
                     fontSize={10}
                   />

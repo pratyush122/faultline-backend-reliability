@@ -87,14 +87,6 @@ export function TimelineSwimlane({ events }: { events: RunEvent[] }) {
     [events],
   );
 
-  if (events.length === 0) {
-    return (
-      <div className="rounded-xl border border-[#293548] bg-[#182235] p-8 text-center text-sm text-[#94A3B8]">
-        No monotonic timeline events recorded for this run.
-      </div>
-    );
-  }
-
   const labelWidth = 148;
   const trackBaseWidth = 860;
   const trackWidth = trackBaseWidth * zoom;
@@ -104,38 +96,51 @@ export function TimelineSwimlane({ events }: { events: RunEvent[] }) {
   const svgHeight = topPad + visibleLanes.length * rowHeight + 24;
   const ticks = 6 * zoom;
 
+  const laneData = useMemo(() => {
+    const xPos = (offsetNS: number) =>
+      labelWidth + 16 + (Math.max(0, offsetNS) / maxOffset) * (trackWidth - 32);
+
+    return visibleLanes.map((lane) => {
+      const laneEvents = filtered
+        .filter((e) => e.component === lane)
+        .slice()
+        .sort((a, b) => a.offset_ns - b.offset_ns || a.sequence - b.sequence);
+      const dyMap = new Map<number, number>();
+      const clusters: RunEvent[][] = [];
+      for (const ev of laneEvents) {
+        const x = xPos(ev.offset_ns);
+        const lastCluster = clusters[clusters.length - 1];
+        if (lastCluster && Math.abs(x - xPos(lastCluster[0].offset_ns)) < 14) {
+          lastCluster.push(ev);
+        } else {
+          clusters.push([ev]);
+        }
+      }
+      for (const cluster of clusters) {
+        if (cluster.length === 1) {
+          dyMap.set(cluster[0].sequence, 0);
+        } else {
+          const span = Math.min(36, (cluster.length - 1) * 18);
+          cluster.forEach((ev, idx) => {
+            const dy = -span / 2 + (span * idx) / (cluster.length - 1);
+            dyMap.set(ev.sequence, dy);
+          });
+        }
+      }
+      return { lane, laneEvents, dyMap };
+    });
+  }, [filtered, visibleLanes, maxOffset, zoom, trackWidth]);
+
+  if (events.length === 0) {
+    return (
+      <div className="rounded-xl border border-[#293548] bg-[#182235] p-8 text-center text-sm text-[#94A3B8]">
+        No monotonic timeline events recorded for this run.
+      </div>
+    );
+  }
+
   const xFor = (offsetNS: number) =>
     labelWidth + 16 + (Math.max(0, offsetNS) / maxOffset) * (trackWidth - 32);
-
-  // Fan out markers that share nearly identical X coordinates within a lane so every concurrent event stays clickable.
-  const yOffsetsForLane = (laneEvents: RunEvent[]): Map<number, number> => {
-    const out = new Map<number, number>();
-    const sorted = laneEvents
-      .slice()
-      .sort((a, b) => a.offset_ns - b.offset_ns || a.sequence - b.sequence);
-    const clusters: RunEvent[][] = [];
-    for (const ev of sorted) {
-      const x = xFor(ev.offset_ns);
-      const lastCluster = clusters[clusters.length - 1];
-      if (lastCluster && Math.abs(x - xFor(lastCluster[0].offset_ns)) < 14) {
-        lastCluster.push(ev);
-      } else {
-        clusters.push([ev]);
-      }
-    }
-    for (const cluster of clusters) {
-      if (cluster.length === 1) {
-        out.set(cluster[0].sequence, 0);
-      } else {
-        const span = Math.min(36, (cluster.length - 1) * 18);
-        cluster.forEach((ev, idx) => {
-          const dy = -span / 2 + (span * idx) / (cluster.length - 1);
-          out.set(ev.sequence, dy);
-        });
-      }
-    }
-    return out;
-  };
 
   return (
     <div className="space-y-4">
@@ -182,7 +187,7 @@ export function TimelineSwimlane({ events }: { events: RunEvent[] }) {
           value={eventQuery}
           onChange={(e) => setEventQuery(e.target.value)}
           placeholder="Search event type…"
-          className="w-44 rounded-lg border border-[#293548] bg-[#0B1020] px-2.5 py-1.5 text-xs text-[#F1F5F9] placeholder:text-[#64748B]"
+          className="w-44 rounded-lg border border-[#293548] bg-[#0B1020] px-2.5 py-1.5 text-xs text-[#F1F5F9] placeholder:text-[#94A3B8]"
         />
 
         <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#293548] bg-[#0B1020] px-2.5 py-1.5 text-xs text-[#CBD5E1]">
@@ -223,7 +228,7 @@ export function TimelineSwimlane({ events }: { events: RunEvent[] }) {
         <svg
           width={svgWidth}
           height={svgHeight}
-          role="img"
+          role="group"
           aria-label="Monotonic execution timeline swimlanes"
           className="block"
         >
@@ -245,7 +250,7 @@ export function TimelineSwimlane({ events }: { events: RunEvent[] }) {
                   x={x}
                   y={topPad - 12}
                   textAnchor="middle"
-                  fill="#64748B"
+                  fill="#94A3B8"
                   fontSize="10"
                   fontFamily="JetBrains Mono, ui-monospace, monospace"
                 >
@@ -256,11 +261,9 @@ export function TimelineSwimlane({ events }: { events: RunEvent[] }) {
           })}
 
           {/* Component swimlanes */}
-          {visibleLanes.map((lane, rowIdx) => {
+          {laneData.map(({ lane, laneEvents, dyMap }, rowIdx) => {
             const cy = topPad + rowIdx * rowHeight + rowHeight / 2;
             const laneColor = LANE_COLORS[lane] ?? '#94A3B8';
-            const laneEvents = filtered.filter((e) => e.component === lane);
-            const dyMap = yOffsetsForLane(laneEvents);
 
             return (
               <g key={lane}>

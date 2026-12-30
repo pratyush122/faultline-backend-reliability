@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   Activity,
   FolderGit2,
@@ -46,17 +46,36 @@ export function Layout({
   children,
 }: LayoutProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
+  const openBtnRef = useRef<HTMLButtonElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const wasOpenRef = useRef(false);
+  const restoreFocusRef = useRef(true);
+
+  const closeMobileDrawer = (restoreFocus = true) => {
+    restoreFocusRef.current = restoreFocus;
+    setMobileOpen(false);
+  };
 
   useEffect(() => {
-    if (!mobileOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMobileOpen(false);
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    if (mobileOpen) {
+      wasOpenRef.current = true;
+      restoreFocusRef.current = true;
+      closeBtnRef.current?.focus();
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key === 'Escape') closeMobileDrawer(true);
+      };
+      window.addEventListener('keydown', onKeyDown);
+      return () => window.removeEventListener('keydown', onKeyDown);
+    }
+    if (wasOpenRef.current) {
+      wasOpenRef.current = false;
+      if (restoreFocusRef.current) {
+        openBtnRef.current?.focus();
+      }
+    }
   }, [mobileOpen]);
 
-  const navContent = (
+  const renderNav = (isMobile: boolean) => (
     <div className="flex h-full flex-col">
       <div className="flex items-center gap-2.5 border-b border-[#293548] px-5 py-4">
         <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#3B82F6]/15 text-[#3B82F6] ring-1 ring-[#3B82F6]/30">
@@ -67,9 +86,10 @@ export function Layout({
           <div className="text-[11px] text-[#94A3B8]">Reliability Platform</div>
         </div>
         <button
+          ref={isMobile ? closeBtnRef : undefined}
           type="button"
           className="ml-auto rounded p-1 text-[#94A3B8] hover:text-white lg:hidden"
-          onClick={() => setMobileOpen(false)}
+          onClick={() => closeMobileDrawer(true)}
           aria-label="Close navigation"
         >
           <X className="h-5 w-5" />
@@ -85,7 +105,7 @@ export function Layout({
               type="button"
               onClick={() => {
                 onNavigate(id);
-                setMobileOpen(false);
+                if (isMobile) closeMobileDrawer(false);
               }}
               aria-current={active ? 'page' : undefined}
               className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm font-medium transition-colors ${
@@ -114,7 +134,7 @@ export function Layout({
             : 'Loaded from real CI-captured GitHub Actions traces. Zero mock data.'}
         </p>
         {mode === 'snapshot' && snapshotGeneratedAt && (
-          <p className="mt-1 font-mono text-[10px] text-[#64748B]">
+          <p className="mt-1 font-mono text-[10px] text-[#94A3B8]">
             Snapshot: {snapshotGeneratedAt.slice(0, 10)}
           </p>
         )}
@@ -126,7 +146,7 @@ export function Layout({
     <div className="flex min-h-screen bg-[#0B1020] text-[#F1F5F9]">
       {/* Desktop sidebar */}
       <aside className="hidden w-60 shrink-0 border-r border-[#293548] bg-[#111827] lg:sticky lg:top-0 lg:block lg:h-screen">
-        {navContent}
+        {renderNav(false)}
       </aside>
 
       {/* Mobile drawer */}
@@ -139,11 +159,11 @@ export function Layout({
         >
           <div
             className="fixed inset-0 bg-black/60"
-            onClick={() => setMobileOpen(false)}
+            onClick={() => closeMobileDrawer(true)}
             aria-hidden="true"
           />
           <aside className="relative z-10 w-64 border-r border-[#293548] bg-[#111827]">
-            {navContent}
+            {renderNav(true)}
           </aside>
         </div>
       )}
@@ -153,6 +173,7 @@ export function Layout({
         <header className="sticky top-0 z-20 flex h-14 items-center justify-between border-b border-[#293548] bg-[#0B1020]/90 px-4 backdrop-blur lg:px-6">
           <div className="flex items-center gap-3">
             <button
+              ref={openBtnRef}
               type="button"
               onClick={() => setMobileOpen(true)}
               className="rounded-lg border border-[#293548] bg-[#182235] p-1.5 text-[#CBD5E1] hover:text-white lg:hidden"

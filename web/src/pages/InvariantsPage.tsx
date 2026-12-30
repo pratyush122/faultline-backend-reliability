@@ -51,7 +51,7 @@ const DEMO_SCHEMA_CANDIDATES: InvariantDefinition[] = [
     description: 'Ensure completed checkout_requests rows always reference an order_id.',
     category: 'order',
     query_sql:
-      'SELECT COUNT(*) FROM "checkout_requests" WHERE status IN (\'ORDER_COMPLETED\', \'COMPLETED\') AND order_id IS NULL',
+      'SELECT COUNT(*) FROM "checkout_requests" WHERE status = \'ORDER_COMPLETED\' AND order_id IS NULL',
     expected_operator: 'eq_zero',
     source: 'schema_heuristic',
     status: 'pending_review',
@@ -66,7 +66,7 @@ const DEMO_SCHEMA_CANDIDATES: InvariantDefinition[] = [
     description: 'Ensure confirmed/completed checkout_requests rows carry a charge_id.',
     category: 'payment',
     query_sql:
-      'SELECT COUNT(*) FROM "checkout_requests" WHERE status IN (\'PAYMENT_CONFIRMED\', \'ORDER_COMPLETED\', \'COMPLETED\') AND charge_id IS NULL',
+      'SELECT COUNT(*) FROM "checkout_requests" WHERE status IN (\'PAYMENT_CONFIRMED\', \'ORDER_COMPLETED\') AND charge_id IS NULL',
     expected_operator: 'eq_zero',
     source: 'schema_heuristic',
     status: 'pending_review',
@@ -102,7 +102,8 @@ function statusBadge(status: InvariantDefinition['status']) {
 }
 
 export function InvariantsPage({ mode, conn, projects }: InvariantsPageProps) {
-  const [selectedProjectId, setSelectedProjectId] = useState<string>(projects[0]?.id ?? '');
+  const [selectedProjectId, setSelectedProjectId] = useState<string>('');
+  const activeProjectId = selectedProjectId || projects[0]?.id || '';
   const [items, setItems] = useState<InvariantDefinition[]>(
     mode === 'snapshot' ? DEMO_SCHEMA_CANDIDATES : [],
   );
@@ -110,18 +111,17 @@ export function InvariantsPage({ mode, conn, projects }: InvariantsPageProps) {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    setError(null);
     if (mode !== 'live') {
       setItems(DEMO_SCHEMA_CANDIDATES);
       return;
     }
-    const targetId = selectedProjectId || projects[0]?.id || '';
-    if (!targetId) {
+    if (!activeProjectId) {
       setItems([]);
       return;
     }
-    if (selectedProjectId !== targetId) setSelectedProjectId(targetId);
     const ac = new AbortController();
-    loadProjectInvariants(conn, targetId, ac.signal)
+    loadProjectInvariants(conn, activeProjectId, ac.signal)
       .then((list) => {
         if (!ac.signal.aborted) setItems(list);
       })
@@ -129,15 +129,15 @@ export function InvariantsPage({ mode, conn, projects }: InvariantsPageProps) {
         if (!ac.signal.aborted) setError(err instanceof Error ? err.message : 'Failed to load invariants.');
       });
     return () => ac.abort();
-  }, [mode, conn, projects, selectedProjectId]);
+  }, [mode, conn, activeProjectId]);
 
   async function handleSuggest() {
-    if (!selectedProjectId) return;
+    if (!activeProjectId) return;
     setBusy(true);
     setError(null);
     try {
-      await suggestDemoSchemaInvariants(conn, selectedProjectId, false);
-      const list = await loadProjectInvariants(conn, selectedProjectId);
+      await suggestDemoSchemaInvariants(conn, activeProjectId, false);
+      const list = await loadProjectInvariants(conn, activeProjectId);
       setItems(list);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Suggestion request failed.');
@@ -181,7 +181,7 @@ export function InvariantsPage({ mode, conn, projects }: InvariantsPageProps) {
           <div className="flex flex-wrap items-center gap-2">
             <select
               aria-label="Select project"
-              value={selectedProjectId}
+              value={activeProjectId}
               onChange={(e) => setSelectedProjectId(e.target.value)}
               className="rounded-lg border border-[#293548] bg-[#182235] px-3 py-1.5 text-xs text-[#F1F5F9]"
             >

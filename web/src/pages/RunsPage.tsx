@@ -41,14 +41,14 @@ export function RunsPage({
       {/* Filters */}
       <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[#293548] bg-[#182235] p-3">
         <div className="relative min-w-[220px] flex-1">
-          <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[#64748B]" />
+          <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[#94A3B8]" />
           <input
             type="search"
             aria-label="Search test runs"
             value={query}
             onChange={(e) => onChangeFilters({ ...filters, query: e.target.value })}
             placeholder="Search scenario, image, or run ID…"
-            className="w-full rounded-lg border border-[#293548] bg-[#0B1020] py-1.5 pr-3 pl-8 text-xs text-[#F1F5F9] placeholder:text-[#64748B]"
+            className="w-full rounded-lg border border-[#293548] bg-[#0B1020] py-1.5 pr-3 pl-8 text-xs text-[#F1F5F9] placeholder:text-[#94A3B8]"
           />
         </div>
 
@@ -135,7 +135,7 @@ export function RunsPage({
                       >
                         {r.scenario}
                       </button>
-                      <div className="font-mono text-[11px] text-[#64748B]">{r.run_id}</div>
+                      <div className="font-mono text-[11px] text-[#94A3B8]">{r.run_id}</div>
                     </td>
                     <td className="px-4 py-3 whitespace-nowrap">
                       <ScenarioTypePill type={r.scenario_type} />

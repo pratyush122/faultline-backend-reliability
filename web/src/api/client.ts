@@ -14,27 +14,57 @@ import { sanitizeBaseUrl } from '../lib/format';
 
 const SESSION_KEY = 'faultline_dashboard_connection_v1';
 
+let inMemoryToken = '';
+
 export function loadConnectionConfig(): LiveConnectionConfig {
   try {
     const raw = sessionStorage.getItem(SESSION_KEY);
     if (!raw) {
-      return { mode: 'snapshot', apiBaseUrl: 'http://127.0.0.1:8080', apiToken: '' };
+      return {
+        mode: 'snapshot',
+        apiBaseUrl: 'http://127.0.0.1:8080',
+        apiToken: '',
+        persistToken: false,
+      };
     }
     const parsed = JSON.parse(raw) as Partial<LiveConnectionConfig>;
+    const mode: DataMode = parsed.mode === 'live' ? 'live' : 'snapshot';
+    const persistToken = mode === 'live' && parsed.persistToken === true;
+    const apiToken =
+      mode === 'live'
+        ? persistToken && typeof parsed.apiToken === 'string'
+          ? parsed.apiToken
+          : inMemoryToken
+        : '';
     return {
-      mode: parsed.mode === 'live' ? 'live' : 'snapshot',
+      mode,
       apiBaseUrl: typeof parsed.apiBaseUrl === 'string' ? parsed.apiBaseUrl : 'http://127.0.0.1:8080',
-      apiToken: typeof parsed.apiToken === 'string' ? parsed.apiToken : '',
+      apiToken,
+      persistToken,
     };
   } catch {
-    return { mode: 'snapshot', apiBaseUrl: 'http://127.0.0.1:8080', apiToken: '' };
+    return {
+      mode: 'snapshot',
+      apiBaseUrl: 'http://127.0.0.1:8080',
+      apiToken: '',
+      persistToken: false,
+    };
   }
 }
 
 export function saveConnectionConfig(cfg: LiveConnectionConfig): void {
+  const persistToken = cfg.mode === 'live' && cfg.persistToken === true;
+  inMemoryToken = cfg.mode === 'live' ? cfg.apiToken : '';
   try {
     const toStore: LiveConnectionConfig =
-      cfg.mode === 'snapshot' ? { ...cfg, apiToken: '' } : cfg;
+      cfg.mode === 'snapshot'
+        ? { mode: 'snapshot', apiBaseUrl: cfg.apiBaseUrl, apiToken: '', persistToken: false }
+        : {
+            mode: 'live',
+            apiBaseUrl: cfg.apiBaseUrl,
+            apiToken: persistToken ? cfg.apiToken : '',
+            persistToken,
+          };
     sessionStorage.setItem(SESSION_KEY, JSON.stringify(toStore));
   } catch {
     // Ignore storage errors in restricted browser contexts.
@@ -104,12 +134,27 @@ export async function testLiveConnection(
   cfg: LiveConnectionConfig,
 ): Promise<{ status: string; queue: ApiQueueStats }> {
   // /health/ready is public; never send the Bearer token to an unverified probe URL.
-  return fetchLiveJSON<{ status: string; queue: ApiQueueStats }>(
+  const res = await fetchLiveJSON<{ status: string; queue: ApiQueueStats }>(
     cfg,
     '/health/ready',
     undefined,
     false,
   );
+  if (
+    !res ||
+    typeof res !== 'object' ||
+    res.status !== 'ready' ||
+    !res.queue ||
+    typeof res.queue !== 'object' ||
+    typeof res.queue.queued !== 'number'
+  ) {
+    throw new ApiError(
+      0,
+      'invalid_health_response',
+      'Endpoint did not return a valid Faultline /health/ready response (expected status "ready" and numeric queue stats).',
+    );
+  }
+  return res;
 }
 
 function mapLiveRun(r: LiveTestRun): RunReport {
@@ -171,6 +216,22 @@ export async function loadLiveRuns(
     mapped.project = projectNames?.get(r.project_id) ?? mapped.project;
     return mapped;
   });
+}
+
+export async function loadLiveRun(
+  cfg: LiveConnectionConfig,
+  runId: string,
+  projectNames?: Map<string, string>,
+  signal?: AbortSignal,
+): Promise<RunReport> {
+  const r = await fetchLiveJSON<LiveTestRun>(
+    cfg,
+    `/api/v1/runs/${encodeURIComponent(runId)}`,
+    { signal },
+  );
+  const mapped = mapLiveRun(r);
+  mapped.project = projectNames?.get(r.project_id) ?? mapped.project;
+  return mapped;
 }
 
 export async function loadLiveProjects(

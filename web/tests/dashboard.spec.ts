@@ -38,7 +38,7 @@ test.describe('Faultline Dashboard (static CI snapshot mode)', () => {
     await expect(page.getByText('Deploy & shutdown telemetry')).toBeVisible();
     await expect(page.getByText('SIGTERM', { exact: true })).toBeVisible();
 
-    const swimlane = page.getByRole('img', { name: 'Monotonic execution timeline swimlanes' });
+    const swimlane = page.getByRole('group', { name: 'Monotonic execution timeline swimlanes' });
     await expect(swimlane).toBeVisible();
     await swimlane.getByRole('button', { name: /shutdown_started/ }).click();
     await expect(page.getByTestId('event-inspector')).toBeVisible();

@@ -135,6 +135,8 @@ export interface LiveConnectionConfig {
   mode: DataMode;
   apiBaseUrl: string;
   apiToken: string;
+  /** Opt-in: persist apiToken in origin-scoped sessionStorage for the current tab (defaults to false / memory only). */
+  persistToken?: boolean;
 }
 
 export interface ApiQueueStats {
