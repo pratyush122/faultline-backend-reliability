@@ -1,0 +1,237 @@
+name: "Faultline Reliability Check"
+description: "Run Faultline data-aware reliability scenarios in an isolated Docker sandbox and export SARIF v2.1.0 results."
+author: "Pratyush Mishra"
+
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  version:
+    description: "Faultline release tag (e.g. v1.2.0) or 'source' to build from this action checkout."
+    required: false
+    default: "v1.2.0"
+  config:
+    description: "Path to the Faultline YAML scenario configuration file."
+    required: true
+  image:
+    description: "Optional override for the target application container image."
+    required: false
+    default: ""
+  demo-mode:
+    description: "Explicitly pass --demo-mode (FAULTLINE_DEMO_MODE=true) to the target app container."
+    required: false
+    default: "false"
+  out-dir:
+    description: "Directory for report.json, events.jsonl, and report.html artifacts."
+    required: false
+    default: "faultline-artifacts"
+  sarif-file:
+    description: "Output path for the generated OASIS SARIF v2.1.0 file."
+    required: false
+    default: "faultline-artifacts/results.sarif"
+  fail-on-violation:
+    description: "Exit non-zero when Faultline reports an invariant violation or execution error."
+    required: false
+    default: "true"
+
+outputs:
+  exit-code:
+    description: "Exit code returned by faultline run (0=PASS, 1=FAIL, 2=invalid input, 3=infra error, 4=inconclusive, 5=cancelled)."
+    value: ${{ steps.run-faultline.outputs.exit-code }}
+  verdict:
+    description: "Overall Faultline verdict (PASS, FAIL, INCONCLUSIVE, ERROR, SKIPPED, or CANCELLED)."
+    value: ${{ steps.run-faultline.outputs.verdict }}
+  sarif-file:
+    description: "Path to the written SARIF v2.1.0 file."
+    value: ${{ steps.run-faultline.outputs.sarif-file }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Go toolchain (source build)
+      if: inputs.version == 'source'
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version-file: ${{ github.action_path }}/go.mod
+        cache: false
+
+    - name: Install Faultline CLI
+      id: install-faultline
+      shell: bash
+      env:
+        FAULTLINE_VERSION: ${{ inputs.version }}
+        FAULTLINE_CONFIG: ${{ inputs.config }}
+        FAULTLINE_DEMO_MODE: ${{ inputs.demo-mode }}
+        FAULTLINE_OUT_DIR: ${{ inputs.out-dir }}
+        FAULTLINE_SARIF_FILE: ${{ inputs.sarif-file }}
+        FAULTLINE_FAIL_ON_VIOLATION: ${{ inputs.fail-on-violation }}
+        ACTION_PATH: ${{ github.action_path }}
+        RUNNER_TEMP_DIR: ${{ runner.temp }}
+      run: |
+        set -euo pipefail
+
+        reject_control_chars() {
+          local name="$1"
+          local val="$2"
+          if [[ "$val" =~ [[:cntrl:]] ]]; then
+            echo "::error::Input '${name}' must not contain control characters or newlines."
+            exit 2
+          fi
+        }
+
+        if [ -z "$FAULTLINE_CONFIG" ]; then
+          echo "::error::Input 'config' must not be empty."
+          exit 2
+        fi
+        if [ -z "$FAULTLINE_OUT_DIR" ]; then
+          echo "::error::Input 'out-dir' must not be empty."
+          exit 2
+        fi
+        if [ -z "$FAULTLINE_SARIF_FILE" ]; then
+          echo "::error::Input 'sarif-file' must not be empty."
+          exit 2
+        fi
+        reject_control_chars "version" "$FAULTLINE_VERSION"
+        reject_control_chars "config" "$FAULTLINE_CONFIG"
+        reject_control_chars "out-dir" "$FAULTLINE_OUT_DIR"
+        reject_control_chars "sarif-file" "$FAULTLINE_SARIF_FILE"
+
+        if [ "$FAULTLINE_DEMO_MODE" != "true" ] && [ "$FAULTLINE_DEMO_MODE" != "false" ]; then
+          echo "::error::Input 'demo-mode' must be 'true' or 'false'."
+          exit 2
+        fi
+        if [ "$FAULTLINE_FAIL_ON_VIOLATION" != "true" ] && [ "$FAULTLINE_FAIL_ON_VIOLATION" != "false" ]; then
+          echo "::error::Input 'fail-on-violation' must be 'true' or 'false'."
+          exit 2
+        fi
+
+        OS="$(uname -s)"
+        if [ "$OS" != "Linux" ]; then
+          echo "::error::Unsupported runner OS '${OS}'; this action supports Linux runners."
+          exit 3
+        fi
+        MACHINE="$(uname -m)"
+        case "$MACHINE" in
+          x86_64|amd64)
+            ARCH="amd64"
+            ;;
+          aarch64|arm64)
+            ARCH="arm64"
+            ;;
+          *)
+            echo "::error::Unsupported runner architecture '${MACHINE}'."
+            exit 3
+            ;;
+        esac
+
+        BIN_DIR="${RUNNER_TEMP_DIR}/faultline-bin"
+        BIN_PATH="${BIN_DIR}/faultline"
+        mkdir -p "$BIN_DIR"
+
+        if [ "$FAULTLINE_VERSION" = "source" ]; then
+          echo "Building Faultline CLI from action source..."
+          (cd "$ACTION_PATH" && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$BIN_PATH" ./cmd/faultline)
+        else
+          if [[ ! "$FAULTLINE_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
+            echo "::error::Input 'version' must match vX.Y.Z[-prerelease] or be 'source'."
+            exit 2
+          fi
+
+          ASSET="faultline_linux_${ARCH}"
+          BASE_URL="https://github.com/pratyush122/faultline-backend-reliability/releases/download/${FAULTLINE_VERSION}"
+          TMP_DIR="$(mktemp -d "${RUNNER_TEMP_DIR}/faultline-dl.XXXXXX")"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+
+          echo "Downloading ${ASSET} and checksums.txt for ${FAULTLINE_VERSION}..."
+          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --retry-delay 2 \
+            -o "${TMP_DIR}/${ASSET}" "${BASE_URL}/${ASSET}"
+          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --retry-delay 2 \
+            -o "${TMP_DIR}/checksums.txt" "${BASE_URL}/checksums.txt"
+
+          MATCH_COUNT="$(awk -v asset="$ASSET" '$2 == asset || $2 == ("*" asset) { count++ } END { print count+0 }' "${TMP_DIR}/checksums.txt")"
+          if [ "$MATCH_COUNT" -ne 1 ]; then
+            echo "::error::Expected exactly 1 checksum entry for ${ASSET}, found ${MATCH_COUNT}."
+            exit 3
+          fi
+          EXPECTED_SHA="$(awk -v asset="$ASSET" '$2 == asset || $2 == ("*" asset) { print tolower($1) }' "${TMP_DIR}/checksums.txt")"
+          if [[ ! "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid SHA-256 checksum format for ${ASSET}."
+            exit 3
+          fi
+          ACTUAL_SHA="$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{ print tolower($1) }')"
+          if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+            echo "::error::SHA-256 verification failed for ${ASSET} (expected ${EXPECTED_SHA}, got ${ACTUAL_SHA})."
+            exit 3
+          fi
+
+          install -m 0755 "${TMP_DIR}/${ASSET}" "$BIN_PATH"
+          echo "Verified SHA-256 for ${ASSET}: ${ACTUAL_SHA}"
+        fi
+
+        echo "bin-path=${BIN_PATH}" >> "$GITHUB_OUTPUT"
+
+    - name: Run Faultline scenario
+      id: run-faultline
+      shell: bash
+      env:
+        FAULTLINE_BIN: ${{ steps.install-faultline.outputs.bin-path }}
+        FAULTLINE_CONFIG: ${{ inputs.config }}
+        FAULTLINE_IMAGE: ${{ inputs.image }}
+        FAULTLINE_DEMO_MODE: ${{ inputs.demo-mode }}
+        FAULTLINE_OUT_DIR: ${{ inputs.out-dir }}
+        FAULTLINE_SARIF_FILE: ${{ inputs.sarif-file }}
+        FAULTLINE_FAIL_ON_VIOLATION: ${{ inputs.fail-on-violation }}
+      run: |
+        set -euo pipefail
+
+        if [ -L "$FAULTLINE_SARIF_FILE" ] || [ -d "$FAULTLINE_SARIF_FILE" ]; then
+          echo "::error::Input 'sarif-file' must not be a symlink or directory."
+          exit 3
+        fi
+        mkdir -p "$FAULTLINE_OUT_DIR"
+        mkdir -p "$(dirname "$FAULTLINE_SARIF_FILE")"
+
+        ARGS=(run --out "$FAULTLINE_OUT_DIR" --sarif-out "$FAULTLINE_SARIF_FILE")
+        if [ -n "$FAULTLINE_IMAGE" ]; then
+          ARGS+=(--image "$FAULTLINE_IMAGE")
+        fi
+        if [ "$FAULTLINE_DEMO_MODE" = "true" ]; then
+          ARGS+=(--demo-mode)
+        fi
+        ARGS+=(-- "$FAULTLINE_CONFIG")
+
+        set +e
+        "$FAULTLINE_BIN" "${ARGS[@]}"
+        RC=$?
+        set -e
+
+        REPORT_JSON="${FAULTLINE_OUT_DIR}/report.json"
+        VERDICT=""
+        if [ -f "$REPORT_JSON" ] && [ ! -L "$REPORT_JSON" ] && command -v jq >/dev/null 2>&1; then
+          PARSED="$(jq -r '.verdict // empty' "$REPORT_JSON" 2>/dev/null || true)"
+          case "$PARSED" in
+            PASS|FAIL|INCONCLUSIVE|ERROR|SKIPPED)
+              VERDICT="$PARSED"
+              ;;
+          esac
+        fi
+        if [ -z "$VERDICT" ]; then
+          case "$RC" in
+            0) VERDICT="PASS" ;;
+            1) VERDICT="FAIL" ;;
+            4) VERDICT="INCONCLUSIVE" ;;
+            5) VERDICT="CANCELLED" ;;
+            *) VERDICT="ERROR" ;;
+          esac
+        fi
+
+        {
+          echo "exit-code=${RC}"
+          echo "verdict=${VERDICT}"
+          echo "sarif-file=${FAULTLINE_SARIF_FILE}"
+        } >> "$GITHUB_OUTPUT"
+
+        if [ "$FAULTLINE_FAIL_ON_VIOLATION" = "true" ] && [ "$RC" -ne 0 ]; then
+          exit "$RC"
+        fi

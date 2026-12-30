@@ -27,7 +27,7 @@ import (
 	"github.com/pratyush122/faultline-backend-reliability/internal/telemetry"
 )
 
-const Version = "1.1.1"
+const Version = "1.2.0"
 
 const defaultConfigTemplate = `version: "1"
 project:
@@ -99,6 +99,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdSnapshot(args[1:], stdout, stderr)
 	case "pr-report":
 		return cmdPRReport(args[1:], stdout, stderr)
+	case "sarif":
+		return cmdSarif(args[1:], stdout, stderr)
 	case "cleanup":
 		return cmdCleanup(args[1:], stdout, stderr)
 	default:
@@ -119,6 +121,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  faultline replay [flags] <yaml>    Reproduce a recorded failure artifact (m/k rate)")
 	fmt.Fprintln(w, "  faultline minimize [flags] <yaml>  Shrink a failing replay artifact via causal ddmin")
 	fmt.Fprintln(w, "  faultline snapshot --out <f> <r..> Export redacted snapshot.json for static dashboard")
+	fmt.Fprintln(w, "  faultline sarif [--out <f>] <r..>  Export OASIS SARIF v2.1.0 report(s)")
 	fmt.Fprintln(w, "  faultline pr-report [flags] <r..>  Render (or post via GITHUB_TOKEN) Markdown PR report")
 	fmt.Fprintln(w, "  faultline doctor [--strict]        Check local toolchain and prerequisites")
 	fmt.Fprintln(w, "  faultline cleanup [--run id]       Remove Faultline-managed Docker resources")
@@ -170,7 +173,8 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	outDir := fs.String("out", "", "Directory for report.json, events.jsonl, and report.html")
-	format := fs.String("format", "terminal", "Output format: terminal|json")
+	format := fs.String("format", "terminal", "Output format: terminal|json|sarif")
+	sarifOut := fs.String("sarif-out", "", "Optional path to atomically write SARIF v2.1.0 output alongside stdout format")
 	seedFlag := fs.Int64("seed", 0, "Override scenario random seed")
 	imageFlag := fs.String("image", "", "Override target application image")
 	relayImage := fs.String("relay-image", sandbox.RelayImageDefault, "Image for isolated loopback netrelay")
@@ -187,9 +191,20 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		return domain.ExitInvalidInput
 	}
 	fmtLower := strings.ToLower(*format)
-	if fmtLower != "terminal" && fmtLower != "json" {
-		fmt.Fprintf(stderr, "unsupported --format %q (expected terminal or json)\n", *format)
+	if fmtLower != "terminal" && fmtLower != "json" && fmtLower != "sarif" {
+		fmt.Fprintf(stderr, "unsupported --format %q (expected terminal, json, or sarif)\n", *format)
 		return domain.ExitInvalidInput
+	}
+	sarifOutSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "sarif-out" {
+			sarifOutSet = true
+		}
+	})
+	if sarifOutSet {
+		if code := validateOutputFilePath(*sarifOut, "SARIF report", stderr); code != domain.ExitPass {
+			return code
+		}
 	}
 	if *repeat < 1 || *repeat > 50 {
 		fmt.Fprintln(stderr, "--repeat must be between 1 and 50")
@@ -239,12 +254,23 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 
 	report, err := runner.Execute(ctx, cfg, opts)
 	if report != nil {
+		if sarifOutSet {
+			if sErr := reports.WriteSARIFFile(*sarifOut, []*domain.RunReport{report}); sErr != nil {
+				fmt.Fprintf(stderr, "failed writing SARIF report: %v\n", sErr)
+				return domain.ExitInfraError
+			}
+		}
 		switch fmtLower {
 		case "json":
 			enc := json.NewEncoder(stdout)
 			enc.SetIndent("", "  ")
 			if encErr := enc.Encode(report); encErr != nil {
 				fmt.Fprintf(stderr, "failed encoding JSON report: %v\n", encErr)
+				return domain.ExitInfraError
+			}
+		case "sarif":
+			if sErr := reports.WriteSARIF(stdout, []*domain.RunReport{report}); sErr != nil {
+				fmt.Fprintf(stderr, "failed encoding SARIF report: %v\n", sErr)
 				return domain.ExitInfraError
 			}
 		default:
@@ -540,63 +566,14 @@ func cmdPRReport(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	if strings.TrimSpace(*outPath) != "" {
-		cleaned := filepath.Clean(*outPath)
-		if fi, statErr := os.Lstat(cleaned); statErr == nil {
-			if fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
-				fmt.Fprintf(stderr, "refusing to write PR report to directory or symlink %q\n", cleaned)
-				return domain.ExitInfraError
-			}
+		if code := validateOutputFilePath(*outPath, "PR report", stderr); code != domain.ExitPass {
+			return code
 		}
 	}
 
-	const (
-		maxReportBytes     = 16 << 20 // 16 MiB per report file
-		maxTotalReportSize = 64 << 20 // 64 MiB aggregate across all reports
-		maxReportFiles     = 100
-	)
-	if fs.NArg() > maxReportFiles {
-		fmt.Fprintf(stderr, "too many report files (%d > %d)\n", fs.NArg(), maxReportFiles)
-		return domain.ExitInvalidInput
-	}
-	reps := make([]*domain.RunReport, 0, fs.NArg())
-	seenIDs := make(map[string]struct{}, fs.NArg())
-	var totalBytes int64
-	for _, p := range fs.Args() {
-		f, err := os.Open(p)
-		if err != nil {
-			fmt.Fprintf(stderr, "open report %q failed: %v\n", p, err)
-			return domain.ExitInfraError
-		}
-		data, readErr := io.ReadAll(io.LimitReader(f, maxReportBytes+1))
-		_ = f.Close()
-		if readErr != nil {
-			fmt.Fprintf(stderr, "read report %q failed: %v\n", p, readErr)
-			return domain.ExitInfraError
-		}
-		if len(data) > maxReportBytes {
-			fmt.Fprintf(stderr, "report %q exceeds %d bytes\n", p, maxReportBytes)
-			return domain.ExitInvalidInput
-		}
-		totalBytes += int64(len(data))
-		if totalBytes > maxTotalReportSize {
-			fmt.Fprintf(stderr, "aggregate report size exceeds %d bytes\n", maxTotalReportSize)
-			return domain.ExitInvalidInput
-		}
-		var rep domain.RunReport
-		if err := json.Unmarshal(data, &rep); err != nil {
-			fmt.Fprintf(stderr, "parse report %q failed: %v\n", p, err)
-			return domain.ExitInvalidInput
-		}
-		if rep.SchemaVersion != "1" || strings.TrimSpace(rep.RunID) == "" {
-			fmt.Fprintf(stderr, "report %q must have schema_version \"1\" and non-empty run_id\n", p)
-			return domain.ExitInvalidInput
-		}
-		if _, dup := seenIDs[rep.RunID]; dup {
-			fmt.Fprintf(stderr, "duplicate run_id %q in report inputs\n", rep.RunID)
-			return domain.ExitInvalidInput
-		}
-		seenIDs[rep.RunID] = struct{}{}
-		reps = append(reps, &rep)
+	reps, code := loadReportFiles(fs.Args(), stderr)
+	if code != domain.ExitPass {
+		return code
 	}
 
 	md := gh.RenderMarkdownReport(reps, gh.PRMetadata{
@@ -649,6 +626,121 @@ func cmdPRReport(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "%s PR comment %d (%s)\n", action, res.CommentID, res.HTMLURL)
 	}
 	return domain.ExitPass
+}
+
+func cmdSarif(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("sarif", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	outPath := fs.String("out", "", "Optional output SARIF v2.1.0 path (defaults to stdout)")
+	if err := fs.Parse(args); err != nil {
+		return domain.ExitInvalidInput
+	}
+	if fs.NArg() == 0 {
+		fmt.Fprintln(stderr, "usage: faultline sarif [--out path] <report1.json> [report2.json ...]")
+		return domain.ExitInvalidInput
+	}
+	outSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "out" {
+			outSet = true
+		}
+	})
+	if outSet {
+		if code := validateOutputFilePath(*outPath, "SARIF report", stderr); code != domain.ExitPass {
+			return code
+		}
+	}
+
+	reps, code := loadReportFiles(fs.Args(), stderr)
+	if code != domain.ExitPass {
+		return code
+	}
+
+	if outSet {
+		if err := reports.WriteSARIFFile(*outPath, reps); err != nil {
+			fmt.Fprintf(stderr, "write SARIF report failed: %v\n", err)
+			if errors.Is(err, reports.ErrSARIFIO) {
+				return domain.ExitInfraError
+			}
+			return domain.ExitInvalidInput
+		}
+		fmt.Fprintf(stdout, "wrote SARIF report %s (%d run(s))\n", filepath.Clean(strings.TrimSpace(*outPath)), len(reps))
+		return domain.ExitPass
+	}
+	if err := reports.WriteSARIF(stdout, reps); err != nil {
+		fmt.Fprintf(stderr, "encode SARIF report failed: %v\n", err)
+		return domain.ExitInfraError
+	}
+	return domain.ExitPass
+}
+
+func validateOutputFilePath(rawPath, label string, stderr io.Writer) int {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		fmt.Fprintf(stderr, "%s output path must not be empty\n", label)
+		return domain.ExitInvalidInput
+	}
+	cleaned := filepath.Clean(trimmed)
+	if fi, statErr := os.Lstat(cleaned); statErr == nil {
+		if fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+			fmt.Fprintf(stderr, "refusing to write %s to directory or symlink %q\n", label, cleaned)
+			return domain.ExitInfraError
+		}
+	}
+	return domain.ExitPass
+}
+
+func loadReportFiles(paths []string, stderr io.Writer) ([]*domain.RunReport, int) {
+	const (
+		maxReportBytes     = 16 << 20 // 16 MiB per report file
+		maxTotalReportSize = 64 << 20 // 64 MiB aggregate across all reports
+		maxReportFiles     = 100
+	)
+	if len(paths) > maxReportFiles {
+		fmt.Fprintf(stderr, "too many report files (%d > %d)\n", len(paths), maxReportFiles)
+		return nil, domain.ExitInvalidInput
+	}
+	reps := make([]*domain.RunReport, 0, len(paths))
+	seenIDs := make(map[string]struct{}, len(paths))
+	var totalBytes int64
+	for _, p := range paths {
+		f, err := os.Open(p)
+		if err != nil {
+			fmt.Fprintf(stderr, "open report %q failed: %v\n", p, err)
+			return nil, domain.ExitInfraError
+		}
+		data, readErr := io.ReadAll(io.LimitReader(f, maxReportBytes+1))
+		_ = f.Close()
+		if readErr != nil {
+			fmt.Fprintf(stderr, "read report %q failed: %v\n", p, readErr)
+			return nil, domain.ExitInfraError
+		}
+		if len(data) > maxReportBytes {
+			fmt.Fprintf(stderr, "report %q exceeds %d bytes\n", p, maxReportBytes)
+			return nil, domain.ExitInvalidInput
+		}
+		totalBytes += int64(len(data))
+		if totalBytes > maxTotalReportSize {
+			fmt.Fprintf(stderr, "aggregate report size exceeds %d bytes\n", maxTotalReportSize)
+			return nil, domain.ExitInvalidInput
+		}
+		var rep domain.RunReport
+		if err := json.Unmarshal(data, &rep); err != nil {
+			fmt.Fprintf(stderr, "parse report %q failed: %v\n", p, err)
+			return nil, domain.ExitInvalidInput
+		}
+		if rep.SchemaVersion != "1" || strings.TrimSpace(rep.RunID) == "" {
+			fmt.Fprintf(stderr, "report %q must have schema_version \"1\" and non-empty run_id\n", p)
+			return nil, domain.ExitInvalidInput
+		}
+		if _, dup := seenIDs[rep.RunID]; dup {
+			fmt.Fprintf(stderr, "duplicate run_id %q in report inputs\n", rep.RunID)
+			return nil, domain.ExitInvalidInput
+		}
+		seenIDs[rep.RunID] = struct{}{}
+		reps = append(reps, &rep)
+	}
+	return reps, domain.ExitPass
 }
 
 func cmdCleanup(args []string, stdout, stderr io.Writer) int {
