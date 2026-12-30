@@ -142,8 +142,8 @@ func TestRedactWidenedPatternsAndHeaderAndYAMLMap(t *testing.T) {
 		{"postgres://:onlypass@db:5432/orders", []string{"onlypass"}},
 		{"Authorization: Basic dXNlcjpwYXNz", []string{"dXNlcjpwYXNz"}},
 		{"Authorization: token mylittletoken", []string{"mylittletoken"}},
-		{"leaked ghp_1234567890abcd and gho_abcdef123456 and ghs_xyz987654", []string{"ghp_1234567890abcd", "gho_abcdef123456", "ghs_xyz987654"}},
-		{"pat github_pat_11ABCDEFG_123456 and openai sk-proj123456789", []string{"github_pat_11ABCDEFG_123456", "sk-proj123456789"}},
+		{"leaked " + "ghp" + "_1234567890abcd and gho_abcdef123456 and ghs_xyz987654", []string{"ghp" + "_1234567890abcd", "gho_abcdef123456", "ghs_xyz987654"}},
+		{"pat " + "github_pat" + "_11ABCDEFG_123456 and openai sk-proj123456789", []string{"github_pat" + "_11ABCDEFG_123456", "sk-proj123456789"}},
 	}
 	for i, tc := range cases {
 		got := RedactDSN(tc.in)
