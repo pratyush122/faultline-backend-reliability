@@ -37,14 +37,28 @@ const (
 	PGProxyImageDefault = "faultline/pgproxy:local"
 
 	pgAdminUser    = "faultline"
-	pgAdminPass    = "faultline_local_dev_only"
 	pgCheckoutUser = "checkout_app"
-	pgCheckoutPass = "checkout_local_dev_only"
 	pgPaymentUser  = "payment_app"
-	pgPaymentPass  = "payment_local_dev_only"
 	pgROUser       = "faultline_ro"
-	pgROPass       = "faultline_ro_local_dev_only"
 )
+
+type networkTopology struct {
+	useBackend  bool
+	pgInternal  bool
+	pgBackend   bool
+	payInternal bool
+	payBackend  bool
+}
+
+func computeNetworkTopology(pgProxied, payProxied bool) networkTopology {
+	return networkTopology{
+		useBackend:  pgProxied || payProxied,
+		pgInternal:  !pgProxied,
+		pgBackend:   pgProxied || payProxied,
+		payInternal: !payProxied,
+		payBackend:  payProxied || pgProxied,
+	}
+}
 
 // NewRunID generates a compact cryptographically random run identifier.
 func NewRunID() (string, error) {
@@ -109,8 +123,15 @@ type Manager struct {
 	runID           string
 	internalNetID   string
 	internalNetName string
+	backendNetID    string
+	backendNetName  string
 	mgmtNetID       string
 	mgmtNetName     string
+
+	pgAdminPass    string
+	pgCheckoutPass string
+	pgPaymentPass  string
+	pgROPass       string
 
 	pgContainerID            string
 	paymentContainerID       string
@@ -162,6 +183,7 @@ func NewManager(cli *client.Client, runID string) *Manager {
 		cli:             cli,
 		runID:           runID,
 		internalNetName: "faultline-run-" + runID,
+		backendNetName:  "faultline-backend-" + runID,
 		mgmtNetName:     "faultline-mgmt-" + runID,
 		readyClient: &http.Client{
 			Timeout:       1 * time.Second,
@@ -210,6 +232,22 @@ func (m *Manager) Start(ctx context.Context, cfg *config.Config, opts StartOptio
 		return err
 	}
 
+	// Generate per-run CSPRNG database passwords so untrusted target apps cannot reuse constants.
+	if m.pgAdminPass, err = newRandomToken(); err != nil {
+		return fmt.Errorf("generate postgres admin password: %w", err)
+	}
+	if m.pgCheckoutPass, err = newRandomToken(); err != nil {
+		return fmt.Errorf("generate checkout DB password: %w", err)
+	}
+	if m.pgPaymentPass, err = newRandomToken(); err != nil {
+		return fmt.Errorf("generate payment DB password: %w", err)
+	}
+	if m.pgROPass, err = newRandomToken(); err != nil {
+		return fmt.Errorf("generate read-only DB password: %w", err)
+	}
+
+	topo := computeNetworkTopology(len(opts.PostgresRules) > 0, len(opts.PaymentRules) > 0)
+
 	// 1. Create isolated internal network (no outbound internet egress for target app).
 	intNet, err := m.cli.NetworkCreate(ctx, m.internalNetName, network.CreateOptions{
 		Driver:   "bridge",
@@ -220,6 +258,19 @@ func (m *Manager) Start(ctx context.Context, cfg *config.Config, opts StartOptio
 		return fmt.Errorf("create internal network: %w", err)
 	}
 	m.internalNetID = intNet.ID
+
+	// 1b. Create isolated backend internal network when any proxy is active so target app cannot bypass proxies.
+	if topo.useBackend {
+		backNet, err := m.cli.NetworkCreate(ctx, m.backendNetName, network.CreateOptions{
+			Driver:   "bridge",
+			Internal: true,
+			Labels:   ResourceLabels(m.runID, "backend"),
+		})
+		if err != nil {
+			return fmt.Errorf("create backend network: %w", err)
+		}
+		m.backendNetID = backNet.ID
+	}
 
 	// 2. Create management network strictly for loopback port bindings on DB/payment/proxy/relay.
 	mgmtNet, err := m.cli.NetworkCreate(ctx, m.mgmtNetName, network.CreateOptions{
@@ -234,13 +285,13 @@ func (m *Manager) Start(ctx context.Context, cfg *config.Config, opts StartOptio
 
 	// 3. Start PostgreSQL 18 container (keep default entrypoint caps needed by postgres init).
 	pgImage := fmt.Sprintf("postgres:%s-alpine", cfg.Dependencies.Database.Version)
-	pgHostPort, err := m.startPostgres(ctx, pgImage)
+	pgHostPort, err := m.startPostgres(ctx, pgImage, topo)
 	if err != nil {
 		return err
 	}
-	m.PostgresHostURL = fmt.Sprintf("postgresql://%s:%s@127.0.0.1:%s/postgres", pgAdminUser, pgAdminPass, pgHostPort)
-	m.CheckoutROURL = fmt.Sprintf("postgresql://%s:%s@127.0.0.1:%s/checkout_db", pgROUser, pgROPass, pgHostPort)
-	m.PaymentROURL = fmt.Sprintf("postgresql://%s:%s@127.0.0.1:%s/payment_db", pgROUser, pgROPass, pgHostPort)
+	m.PostgresHostURL = fmt.Sprintf("postgresql://%s:%s@127.0.0.1:%s/postgres", pgAdminUser, m.pgAdminPass, pgHostPort)
+	m.CheckoutROURL = fmt.Sprintf("postgresql://%s:%s@127.0.0.1:%s/checkout_db", pgROUser, m.pgROPass, pgHostPort)
+	m.PaymentROURL = fmt.Sprintf("postgresql://%s:%s@127.0.0.1:%s/payment_db", pgROUser, m.pgROPass, pgHostPort)
 
 	if err := m.initDatabases(ctx); err != nil {
 		return err
@@ -267,13 +318,13 @@ func (m *Manager) Start(ctx context.Context, cfg *config.Config, opts StartOptio
 
 	// 5. Optional fake payment provider with independent ledger DB (and optional HTTP fault proxy).
 	appEnv := []string{
-		fmt.Sprintf("%s=postgresql://%s:%s@%s/checkout_db", cfg.Dependencies.Database.EnvVar, pgCheckoutUser, pgCheckoutPass, appDBHost),
+		fmt.Sprintf("%s=postgresql://%s:%s@%s/checkout_db", cfg.Dependencies.Database.EnvVar, pgCheckoutUser, m.pgCheckoutPass, appDBHost),
 	}
 	if opts.EnableDemoMode {
 		appEnv = append(appEnv, "FAULTLINE_DEMO_MODE=true")
 	}
 	if cfg.Dependencies.Payment != nil {
-		payHostPort, err := m.startPaymentProvider(ctx, cfg.Dependencies.Payment.Image)
+		payHostPort, err := m.startPaymentProvider(ctx, cfg.Dependencies.Payment.Image, topo)
 		if err != nil {
 			return err
 		}
@@ -332,7 +383,7 @@ func (m *Manager) ensureImage(ctx context.Context, ref string) error {
 	return nil
 }
 
-func (m *Manager) startPostgres(ctx context.Context, ref string) (string, error) {
+func (m *Manager) startPostgres(ctx context.Context, ref string, topo networkTopology) (string, error) {
 	if err := m.ensureImage(ctx, ref); err != nil {
 		return "", err
 	}
@@ -340,18 +391,24 @@ func (m *Manager) startPostgres(ctx context.Context, ref string) (string, error)
 	hc := BuildHardenedHostConfig(1.0, 512<<20, 128, false, nat.PortMap{
 		pgPort: {{HostIP: "127.0.0.1", HostPort: ""}},
 	})
+	primaryNetName := m.internalNetName
+	primaryNetID := m.internalNetID
+	if !topo.pgInternal {
+		primaryNetName = m.backendNetName
+		primaryNetID = m.backendNetID
+	}
 	resp, err := m.cli.ContainerCreate(ctx, &container.Config{
 		Image: ref,
 		Env: []string{
 			"POSTGRES_USER=" + pgAdminUser,
-			"POSTGRES_PASSWORD=" + pgAdminPass,
+			"POSTGRES_PASSWORD=" + m.pgAdminPass,
 			"POSTGRES_DB=postgres",
 		},
 		ExposedPorts: nat.PortSet{pgPort: {}},
 		Labels:       ResourceLabels(m.runID, "postgres"),
 	}, hc, &network.NetworkingConfig{
 		EndpointsConfig: map[string]*network.EndpointSettings{
-			m.internalNetName: {NetworkID: m.internalNetID, Aliases: []string{"postgres"}},
+			primaryNetName: {NetworkID: primaryNetID, Aliases: []string{"postgres"}},
 		},
 	}, nil, "faultline-"+m.runID+"-postgres")
 	if err != nil {
@@ -359,6 +416,11 @@ func (m *Manager) startPostgres(ctx context.Context, ref string) (string, error)
 	}
 	m.pgContainerID = resp.ID
 
+	if topo.pgInternal && topo.pgBackend {
+		if err := m.cli.NetworkConnect(ctx, m.backendNetID, resp.ID, &network.EndpointSettings{Aliases: []string{"postgres"}}); err != nil {
+			return "", fmt.Errorf("connect postgres to backend network: %w", err)
+		}
+	}
 	if err := m.cli.NetworkConnect(ctx, m.mgmtNetID, resp.ID, &network.EndpointSettings{}); err != nil {
 		return "", fmt.Errorf("connect postgres to mgmt network: %w", err)
 	}
@@ -394,9 +456,9 @@ func (m *Manager) initDatabases(ctx context.Context) error {
 	}{
 		{"create database checkout_db", `CREATE DATABASE checkout_db`},
 		{"create database payment_db", `CREATE DATABASE payment_db`},
-		{"create user checkout_app", fmt.Sprintf(`CREATE USER %s WITH PASSWORD '%s'`, pgCheckoutUser, pgCheckoutPass)},
-		{"create user payment_app", fmt.Sprintf(`CREATE USER %s WITH PASSWORD '%s'`, pgPaymentUser, pgPaymentPass)},
-		{"create user faultline_ro", fmt.Sprintf(`CREATE USER %s WITH PASSWORD '%s'`, pgROUser, pgROPass)},
+		{"create user checkout_app", fmt.Sprintf(`CREATE USER %s WITH PASSWORD '%s'`, pgCheckoutUser, m.pgCheckoutPass)},
+		{"create user payment_app", fmt.Sprintf(`CREATE USER %s WITH PASSWORD '%s'`, pgPaymentUser, m.pgPaymentPass)},
+		{"create user faultline_ro", fmt.Sprintf(`CREATE USER %s WITH PASSWORD '%s'`, pgROUser, m.pgROPass)},
 		{"revoke public checkout_db", `REVOKE CONNECT ON DATABASE checkout_db FROM PUBLIC`},
 		{"revoke public payment_db", `REVOKE CONNECT ON DATABASE payment_db FROM PUBLIC`},
 		{"grant checkout_db", fmt.Sprintf(`GRANT ALL PRIVILEGES ON DATABASE checkout_db TO %s`, pgCheckoutUser)},
@@ -443,7 +505,7 @@ func (m *Manager) initDatabases(ctx context.Context) error {
 	return nil
 }
 
-func (m *Manager) startPaymentProvider(ctx context.Context, ref string) (string, error) {
+func (m *Manager) startPaymentProvider(ctx context.Context, ref string, topo networkTopology) (string, error) {
 	if err := m.ensureImage(ctx, ref); err != nil {
 		return "", err
 	}
@@ -451,17 +513,23 @@ func (m *Manager) startPaymentProvider(ctx context.Context, ref string) (string,
 	hc := BuildHardenedHostConfig(0.5, 256<<20, 128, true, nat.PortMap{
 		payPort: {{HostIP: "127.0.0.1", HostPort: ""}},
 	})
+	primaryNetName := m.internalNetName
+	primaryNetID := m.internalNetID
+	if !topo.payInternal {
+		primaryNetName = m.backendNetName
+		primaryNetID = m.backendNetID
+	}
 	resp, err := m.cli.ContainerCreate(ctx, &container.Config{
 		Image: ref,
 		Env: []string{
-			fmt.Sprintf("PAYMENT_DATABASE_URL=postgresql://%s:%s@postgres:5432/payment_db", pgPaymentUser, pgPaymentPass),
+			fmt.Sprintf("PAYMENT_DATABASE_URL=postgresql://%s:%s@postgres:5432/payment_db", pgPaymentUser, m.pgPaymentPass),
 			"FAULTLINE_DEMO_MODE=true",
 		},
 		ExposedPorts: nat.PortSet{payPort: {}},
 		Labels:       ResourceLabels(m.runID, "payment-provider"),
 	}, hc, &network.NetworkingConfig{
 		EndpointsConfig: map[string]*network.EndpointSettings{
-			m.internalNetName: {NetworkID: m.internalNetID, Aliases: []string{"payment-provider"}},
+			primaryNetName: {NetworkID: primaryNetID, Aliases: []string{"payment-provider"}},
 		},
 	}, nil, "faultline-"+m.runID+"-payment")
 	if err != nil {
@@ -469,6 +537,11 @@ func (m *Manager) startPaymentProvider(ctx context.Context, ref string) (string,
 	}
 	m.paymentContainerID = resp.ID
 
+	if topo.payInternal && topo.payBackend {
+		if err := m.cli.NetworkConnect(ctx, m.backendNetID, resp.ID, &network.EndpointSettings{Aliases: []string{"payment-provider"}}); err != nil {
+			return "", fmt.Errorf("connect payment-provider to backend network: %w", err)
+		}
+	}
 	if err := m.cli.NetworkConnect(ctx, m.mgmtNetID, resp.ID, &network.EndpointSettings{}); err != nil {
 		return "", fmt.Errorf("connect payment-provider to mgmt network: %w", err)
 	}
@@ -515,6 +588,11 @@ func (m *Manager) startHTTPProxy(ctx context.Context, ref, alias, component, ups
 	}
 	m.paymentProxyContainerID = resp.ID
 
+	if m.backendNetID != "" {
+		if err := m.cli.NetworkConnect(ctx, m.backendNetID, resp.ID, &network.EndpointSettings{}); err != nil {
+			return "", fmt.Errorf("connect %s to backend network: %w", alias, err)
+		}
+	}
 	if err := m.cli.NetworkConnect(ctx, m.mgmtNetID, resp.ID, &network.EndpointSettings{}); err != nil {
 		return "", fmt.Errorf("connect %s to mgmt network: %w", alias, err)
 	}
@@ -572,6 +650,11 @@ func (m *Manager) startPGProxy(ctx context.Context, ref, alias, component, upstr
 	}
 	m.postgresProxyContainerID = resp.ID
 
+	if m.backendNetID != "" {
+		if err := m.cli.NetworkConnect(ctx, m.backendNetID, resp.ID, &network.EndpointSettings{}); err != nil {
+			return "", fmt.Errorf("connect %s to backend network: %w", alias, err)
+		}
+	}
 	if err := m.cli.NetworkConnect(ctx, m.mgmtNetID, resp.ID, &network.EndpointSettings{}); err != nil {
 		return "", fmt.Errorf("connect %s to mgmt network: %w", alias, err)
 	}
@@ -593,12 +676,16 @@ func (m *Manager) ArmPostgresProxy(ctx context.Context) error {
 	if m.postgresProxyToken != "" {
 		req.Header.Set("Authorization", "Bearer "+m.postgresProxyToken)
 	}
-	hc := &http.Client{Timeout: 5 * time.Second}
+	hc := &http.Client{
+		Timeout:       5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	resp, err := hc.Do(req)
 	if err != nil {
 		return fmt.Errorf("arm postgres proxy: %w", err)
 	}
-	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("arm postgres proxy: status %d", resp.StatusCode)
 	}
@@ -638,12 +725,18 @@ func fetchProxyEvents(ctx context.Context, baseURL, token string) ([]domain.Even
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	hc := &http.Client{Timeout: 5 * time.Second}
+	hc := &http.Client{
+		Timeout:       5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	resp, err := hc.Do(req)
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("fetch proxy events: status %d", resp.StatusCode)
 	}

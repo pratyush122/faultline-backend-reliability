@@ -384,6 +384,34 @@ sandbox:
     invariants: [one_order_per_checkout]`)), "env_var: DATABASE_URL", "env_var: PYTHONPATH")),
 			wantErr: "protected environment variable",
 		},
+		{
+			name: "reject reserved PYTHONHOME env var",
+			yaml: []byte(strings.ReplaceAll(string(base(`scenario:
+  name: smoke-test
+  type: smoke
+  request:
+    method: POST
+    path: /checkout
+  verification:
+    settle_timeout: 5s
+    invariants: [one_order_per_checkout]`)), "env_var: DATABASE_URL", "env_var: PYTHONHOME")),
+			wantErr: "protected environment variable",
+		},
+		{
+			name: "reject forbidden transport header te",
+			yaml: base(`scenario:
+  name: smoke-test
+  type: smoke
+  request:
+    method: POST
+    path: /checkout
+    headers:
+      TE: trailers
+  verification:
+    settle_timeout: 5s
+    invariants: [one_order_per_checkout]`),
+			wantErr: "transport header",
+		},
 	}
 
 	for _, tc := range cases {
@@ -396,5 +424,16 @@ sandbox:
 				t.Fatalf("expected error containing %q, got %q", tc.wantErr, err.Error())
 			}
 		})
+	}
+}
+
+func TestValidateDeployConfigRejectsZeroWorkers(t *testing.T) {
+	cfg, err := LoadFile(filepath.Join("..", "..", "configs", "examples", "deploy-sigterm-graceful.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Scenario.Deploy.Workers = 0
+	if err := ValidateDeployConfig(cfg); err == nil || !strings.Contains(err.Error(), "between 1 and 32") {
+		t.Fatalf("expected workers==0 rejection, got %v", err)
 	}
 }

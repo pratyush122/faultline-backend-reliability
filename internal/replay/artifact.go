@@ -83,30 +83,13 @@ type Artifact struct {
 func BuildArtifact(cfg *config.Config, report *domain.RunReport, imageDigest string) *Artifact {
 	var safeCfg config.Config
 	if cfg != nil {
-		safeCfg = *cfg
-		safeCfg.Scenario.Request.Path = telemetry.SanitizePath(cfg.Scenario.Request.Path)
-		safeCfg.Scenario.Request.Headers = telemetry.RedactHeaders(cfg.Scenario.Request.Headers)
-		if cfg.Scenario.Request.Body != nil {
-			if red, ok := telemetry.RedactAny(cfg.Scenario.Request.Body).(map[string]any); ok {
+		safeCfg = *CloneConfig(cfg)
+		safeCfg.Scenario.Request.Path = telemetry.SanitizePath(safeCfg.Scenario.Request.Path)
+		safeCfg.Scenario.Request.Headers = telemetry.RedactHeaders(safeCfg.Scenario.Request.Headers)
+		if safeCfg.Scenario.Request.Body != nil {
+			if red, ok := telemetry.RedactAny(safeCfg.Scenario.Request.Body).(map[string]any); ok {
 				safeCfg.Scenario.Request.Body = red
 			}
-		}
-		if cfg.Scenario.Fault != nil {
-			fcp := *cfg.Scenario.Fault
-			if fcp.Match != nil {
-				mcp := *fcp.Match
-				fcp.Match = &mcp
-			}
-			safeCfg.Scenario.Fault = &fcp
-		}
-		if cfg.Scenario.Recovery != nil {
-			rcp := *cfg.Scenario.Recovery
-			safeCfg.Scenario.Recovery = &rcp
-		}
-		if cfg.Scenario.Verification.Invariants != nil {
-			inv := make([]string, len(cfg.Scenario.Verification.Invariants))
-			copy(inv, cfg.Scenario.Verification.Invariants)
-			safeCfg.Scenario.Verification.Invariants = inv
 		}
 	}
 
@@ -118,10 +101,10 @@ func BuildArtifact(cfg *config.Config, report *domain.RunReport, imageDigest str
 	for i, r := range report.Requests {
 		reqs[i] = ReplayRequest{
 			Index:          r.Index,
-			CorrelationID:  r.CorrelationID,
+			CorrelationID:  telemetry.RedactDSN(r.CorrelationID),
 			Method:         r.Method,
 			Path:           telemetry.SanitizePath(r.Path),
-			IdempotencyKey: r.IdempotencyKey,
+			IdempotencyKey: telemetry.RedactDSN(r.IdempotencyKey),
 			Headers:        telemetry.RedactHeaders(r.Headers),
 			StatusCode:     r.StatusCode,
 			DurationMS:     r.DurationMS,
@@ -286,10 +269,18 @@ func LoadYAML(path string) (*Artifact, error) {
 		return nil, fmt.Errorf("invalid replay artifact config: %s", telemetry.RedactDSN(err.Error()))
 	}
 	for i, r := range art.Requests {
+		if r.Method != "" {
+			if err := config.ValidateHTTPMethod(fmt.Sprintf("requests[%d].method", i), r.Method); err != nil {
+				return nil, fmt.Errorf("invalid replay artifact request method: %s", telemetry.RedactDSN(err.Error()))
+			}
+		}
 		if r.Path != "" {
 			if err := config.ValidateSafePath(fmt.Sprintf("requests[%d].path", i), r.Path); err != nil {
 				return nil, fmt.Errorf("invalid replay artifact request path: %s", telemetry.RedactDSN(err.Error()))
 			}
+		}
+		if err := config.ValidateRequestHeaders(fmt.Sprintf("requests[%d].headers", i), r.Headers); err != nil {
+			return nil, fmt.Errorf("invalid replay artifact request headers: %s", telemetry.RedactDSN(err.Error()))
 		}
 	}
 	return &art, nil

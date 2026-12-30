@@ -419,7 +419,7 @@ func TestCloneAnyDeepCopiesMapAnyAnyAndStringSlices(t *testing.T) {
 	src := map[string]any{
 		"nested": map[any]any{"k": []any{map[string]string{"a": "1"}, []string{"x"}}},
 	}
-	cloned := cloneAny(src).(map[string]any)
+	cloned := CloneAny(src).(map[string]any)
 	clonedNested := cloned["nested"].(map[any]any)
 	list := clonedNested["k"].([]any)
 	list[0].(map[string]string)["a"] = "mutated"
@@ -434,4 +434,37 @@ func TestCloneAnyDeepCopiesMapAnyAnyAndStringSlices(t *testing.T) {
 	if origList[0].(map[string]string)["a"] != "1" || origList[1].([]string)[0] != "x" {
 		t.Fatalf("nested map[string]string or []string mutated source: %+v", origList)
 	}
+}
+
+func TestFormatReplayTerminalValidAttemptsAndMidCancelVerdictError(t *testing.T) {
+	t.Run("format_replay_terminal_uses_valid_attempts", func(t *testing.T) {
+		var buf bytes.Buffer
+		FormatReplayTerminal(&buf, &ReplayResult{
+			OriginalSignature: "sig",
+			AppImage:          "img",
+			Attempts:          2,
+			Reproduced:        1,
+			InfraErrors:       1,
+			FlakinessRate:     1.0,
+			Classification:    "flaky",
+		})
+		if !strings.Contains(buf.String(), "1/1 (100.0%)") {
+			t.Fatalf("expected validAttempts 1/1 in terminal rate, got:\n%s", buf.String())
+		}
+	})
+
+	t.Run("canceled_during_attempt_verdict_error_stops_cleanly", func(t *testing.T) {
+		art := testArtifact("one_order_per_checkout", "")
+		ctx, cancel := context.WithCancel(context.Background())
+		res, err := Reproduce(ctx, art, ReplayOptions{Repeat: 3}, func(ctx context.Context, cfg *config.Config, img string, seed int64, reqs []ReplayRequest) (*domain.RunReport, error) {
+			cancel()
+			return &domain.RunReport{Verdict: domain.VerdictError, ExitCode: domain.ExitInfraError}, nil
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if res == nil || res.Attempts != 0 || res.InfraErrors != 0 {
+			t.Fatalf("expected 0 attempts and 0 infra errors on mid-cancel, got %+v", res)
+		}
+	})
 }

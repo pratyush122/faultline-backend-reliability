@@ -59,9 +59,6 @@ func (OneOrderPerCheckout) Check(ctx context.Context, ev domain.Evidence) (domai
 		HAVING COUNT(*) > 1 OR idempotency_key IS NULL
 		ORDER BY 1
 	`
-	if err := ValidateSingleStatement(dupSQL); err != nil {
-		return errorResult("one_order_per_checkout", start, err), nil
-	}
 	rows, err := tx.Query(ctx, dupSQL)
 	if err != nil {
 		return errorResult("one_order_per_checkout", start, err), nil
@@ -146,9 +143,6 @@ func (OneChargePerCheckout) Check(ctx context.Context, ev domain.Evidence) (doma
 		HAVING COUNT(*) > 1 OR reference_id IS NULL
 		ORDER BY 1
 	`
-	if err := ValidateSingleStatement(dupSQL); err != nil {
-		return errorResult("one_charge_per_checkout", start, err), nil
-	}
 	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return errorResult("one_charge_per_checkout", start, err), nil
@@ -243,9 +237,6 @@ func (InventoryConsistent) Check(ctx context.Context, ev domain.Evidence) (domai
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	const invSQL = `SELECT product_id, stock FROM inventory ORDER BY product_id`
-	if err := ValidateSingleStatement(invSQL); err != nil {
-		return errorResult("inventory_consistent", start, err), nil
-	}
 	invRows, err := tx.Query(ctx, invSQL)
 	if err != nil {
 		return errorResult("inventory_consistent", start, err), nil
@@ -313,6 +304,16 @@ func (InventoryConsistent) Check(ctx context.Context, ev domain.Evidence) (domai
 			mismatches[pid] = fmt.Sprintf("expected stock %d (initial %d - sold %d), got %d", want, initial, sold[pid], cur)
 		}
 	}
+	for pid := range currentStock {
+		if _, ok := ev.InitialInventory[pid]; !ok {
+			mismatches[pid] = "product absent from initial inventory snapshot"
+		}
+	}
+	for pid := range sold {
+		if _, ok := ev.InitialInventory[pid]; !ok {
+			mismatches[pid] = "sold product absent from initial inventory snapshot"
+		}
+	}
 	if len(mismatches) > 0 {
 		return domain.InvariantResult{
 			Name:       "inventory_consistent",
@@ -354,11 +355,14 @@ func (PaymentOrderReconciled) Check(ctx context.Context, ev domain.Evidence) (do
 	}
 	defer pClose()
 
-	const ordersSQL = `SELECT id::text, COALESCE(idempotency_key,''), product_id, quantity, amount_minor, currency, COALESCE(charge_id::text,''), status FROM orders`
-	if err := ValidateSingleStatement(ordersSQL); err != nil {
+	cTx, err := cPool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
 		return errorResult("payment_order_reconciled", start, err), nil
 	}
-	oRows, err := cPool.Query(ctx, ordersSQL)
+	defer func() { _ = cTx.Rollback(ctx) }()
+
+	const ordersSQL = `SELECT id::text, COALESCE(idempotency_key,''), product_id, quantity, amount_minor, currency, COALESCE(charge_id::text,''), status FROM orders`
+	oRows, err := cTx.Query(ctx, ordersSQL)
 	if err != nil {
 		return errorResult("payment_order_reconciled", start, err), nil
 	}
@@ -375,8 +379,15 @@ func (PaymentOrderReconciled) Check(ctx context.Context, ev domain.Evidence) (do
 	if err := oRows.Err(); err != nil {
 		return errorResult("payment_order_reconciled", start, err), nil
 	}
+	oRows.Close()
 
-	pRows, err := pPool.Query(ctx, `SELECT id::text, COALESCE(reference_id,''), amount_minor, currency, status FROM charges WHERE status = 'succeeded'`)
+	pTx, err := pPool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return errorResult("payment_order_reconciled", start, err), nil
+	}
+	defer func() { _ = pTx.Rollback(ctx) }()
+
+	pRows, err := pTx.Query(ctx, `SELECT id::text, COALESCE(reference_id,''), amount_minor, currency, status FROM charges WHERE status = 'succeeded'`)
 	if err != nil {
 		return errorResult("payment_order_reconciled", start, err), nil
 	}

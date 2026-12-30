@@ -402,6 +402,7 @@ func RunDeploy(ctx context.Context, opts DeployOptions, rt domain.Runtime) (Depl
 					for k, v := range item.Headers {
 						req.Header.Set(k, v)
 					}
+					telemetry.InjectTraceHeaders(reqCtx, req)
 					emit("driver", "request_sent", rr.CorrelationID, map[string]any{"index": idx, "method": item.Method, "path": safePath, "phase": phaseName(sentPhase)})
 					resp, reqErr := httpClient.Do(req)
 					endAt := time.Now()

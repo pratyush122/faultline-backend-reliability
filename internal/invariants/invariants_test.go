@@ -81,6 +81,9 @@ func TestValidateSingleStatement(t *testing.T) {
 	if err := ValidateSingleStatement(`SELECT /* /* */ $$ */ ; SELECT 2`); err == nil {
 		t.Fatal("expected nested block comment bypass multi-statement SQL to be rejected")
 	}
+	if err := ValidateSingleStatement(`SELECT a$b$c; SELECT 2`); err == nil {
+		t.Fatal("expected mid-identifier dollar sign not to open dollar-quoted block")
+	}
 	if err := ValidateSingleStatement("SELECT 1; DROP TABLE orders"); err == nil {
 		t.Fatal("expected multi-statement SQL to be rejected")
 	}
@@ -124,5 +127,21 @@ func TestErrorResultRedactsDSNPassword(t *testing.T) {
 	res := errorResult("one_order_per_checkout", time.Now(), errors.New("connect failed: postgres://ro:secretpw@db:5432/app"))
 	if strings.Contains(res.Message, "secretpw") {
 		t.Fatalf("DSN password leaked in invariant error result: %q", res.Message)
+	}
+}
+
+func TestEvaluateWithSettleFailsFastOnPoolInitError(t *testing.T) {
+	start := time.Now()
+	res := EvaluateWithSettle(context.Background(), DefaultRegistry(), []string{"one_order_per_checkout"}, domain.Evidence{
+		CheckoutDBURL: "postgres://ro:badsecret@127.0.0.1:invalidport/db",
+	}, 2*time.Second)
+	if len(res) != 1 || res[0].Verdict != domain.VerdictError {
+		t.Fatalf("expected immediate ERROR verdict, got %+v", res)
+	}
+	if strings.Contains(res[0].Message, "badsecret") {
+		t.Fatalf("password leaked in pool init error: %q", res[0].Message)
+	}
+	if time.Since(start) > 500*time.Millisecond {
+		t.Fatalf("expected fail-fast without settle retry storm, took %s", time.Since(start))
 	}
 }

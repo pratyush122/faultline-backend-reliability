@@ -273,6 +273,7 @@ func Minimize(ctx context.Context, art *replay.Artifact, opts Options, runFn rep
 	}
 
 	// Step 4: run uncached confirmation probes bounded by remaining budget/deadline.
+	confirmInfraErrors := 0
 	for i := 0; i < opts.ConfirmRuns; i++ {
 		if ctx.Err() != nil {
 			return res, ctx.Err()
@@ -289,7 +290,8 @@ func Minimize(ctx context.Context, art *replay.Artifact, opts Options, runFn rep
 			return res, ctx.Err()
 		}
 		hit := matchesSignature(rep, runErr, targetSig)
-		if isInfraFailure(rep, runErr) {
+		infra := isInfraFailure(rep, runErr)
+		if infra {
 			res.InfraErrors++
 		}
 		if !hit && deadlineCtx.Err() != nil {
@@ -297,6 +299,9 @@ func Minimize(ctx context.Context, art *replay.Artifact, opts Options, runFn rep
 			break
 		}
 		res.ConfirmAttempts++
+		if infra {
+			confirmInfraErrors++
+		}
 		if hit {
 			res.Confirmed++
 		}
@@ -306,7 +311,7 @@ func Minimize(ctx context.Context, art *replay.Artifact, opts Options, runFn rep
 		}
 	}
 	if res.ConfirmAttempts > 0 && res.Confirmed == 0 {
-		if res.InfraErrors >= res.ConfirmAttempts {
+		if confirmInfraErrors >= res.ConfirmAttempts {
 			res.Status = "inconclusive"
 		} else {
 			res.Status = "unconfirmed"
@@ -480,7 +485,7 @@ func minimizedArtifact(base *replay.Artifact, current []indexedRequest, targetSi
 }
 
 func adjustConfigForRequests(base config.Config, reqs []replay.ReplayRequest) *config.Config {
-	cfg := deepCopyConfig(base)
+	cfg := replay.CloneConfig(&base)
 	if cfg.Scenario.Concurrency != nil {
 		n := len(reqs)
 		cfg.Scenario.Concurrency.Requests = n
@@ -491,7 +496,7 @@ func adjustConfigForRequests(base config.Config, reqs []replay.ReplayRequest) *c
 			cfg.Scenario.Concurrency.Workers = 1
 		}
 	}
-	return &cfg
+	return cfg
 }
 
 func cloneRequest(r replay.ReplayRequest) replay.ReplayRequest {
@@ -507,7 +512,7 @@ func cloneRequest(r replay.ReplayRequest) replay.ReplayRequest {
 
 func deepCopyArtifact(art *replay.Artifact) *replay.Artifact {
 	cp := *art
-	cp.Config = deepCopyConfig(art.Config)
+	cp.Config = *replay.CloneConfig(&art.Config)
 	if art.Requests != nil {
 		cp.Requests = make([]replay.ReplayRequest, len(art.Requests))
 		for i, r := range art.Requests {
@@ -518,89 +523,9 @@ func deepCopyArtifact(art *replay.Artifact) *replay.Artifact {
 		cp.FaultSchedule = make([]replay.ReplayEvent, len(art.FaultSchedule))
 		for i, ev := range art.FaultSchedule {
 			ecp := ev
-			ecp.Payload = deepCopyAny(ev.Payload)
+			ecp.Payload = replay.CloneAny(ev.Payload)
 			cp.FaultSchedule[i] = ecp
 		}
 	}
 	return &cp
-}
-
-func deepCopyConfig(cfg config.Config) config.Config {
-	cp := cfg
-	if cfg.Dependencies.Payment != nil {
-		p := *cfg.Dependencies.Payment
-		cp.Dependencies.Payment = &p
-	}
-	if cfg.Scenario.Seed != nil {
-		s := *cfg.Scenario.Seed
-		cp.Scenario.Seed = &s
-	}
-	if cfg.Scenario.Request.Headers != nil {
-		cp.Scenario.Request.Headers = make(map[string]string, len(cfg.Scenario.Request.Headers))
-		for k, v := range cfg.Scenario.Request.Headers {
-			cp.Scenario.Request.Headers[k] = v
-		}
-	}
-	if cfg.Scenario.Request.Body != nil {
-		if m, ok := deepCopyAny(cfg.Scenario.Request.Body).(map[string]any); ok {
-			cp.Scenario.Request.Body = m
-		}
-	}
-	if cfg.Scenario.Concurrency != nil {
-		c := *cfg.Scenario.Concurrency
-		cp.Scenario.Concurrency = &c
-	}
-	if cfg.Scenario.Fault != nil {
-		f := *cfg.Scenario.Fault
-		if f.Match != nil {
-			m := *f.Match
-			f.Match = &m
-		}
-		cp.Scenario.Fault = &f
-	}
-	if cfg.Scenario.Recovery != nil {
-		r := *cfg.Scenario.Recovery
-		cp.Scenario.Recovery = &r
-	}
-	if cfg.Scenario.Verification.Invariants != nil {
-		inv := make([]string, len(cfg.Scenario.Verification.Invariants))
-		copy(inv, cfg.Scenario.Verification.Invariants)
-		cp.Scenario.Verification.Invariants = inv
-	}
-	return cp
-}
-
-func deepCopyAny(v any) any {
-	switch tv := v.(type) {
-	case map[string]any:
-		out := make(map[string]any, len(tv))
-		for k, val := range tv {
-			out[k] = deepCopyAny(val)
-		}
-		return out
-	case map[any]any:
-		out := make(map[any]any, len(tv))
-		for k, val := range tv {
-			out[k] = deepCopyAny(val)
-		}
-		return out
-	case map[string]string:
-		out := make(map[string]string, len(tv))
-		for k, val := range tv {
-			out[k] = val
-		}
-		return out
-	case []any:
-		out := make([]any, len(tv))
-		for i, val := range tv {
-			out[i] = deepCopyAny(val)
-		}
-		return out
-	case []string:
-		out := make([]string, len(tv))
-		copy(out, tv)
-		return out
-	default:
-		return tv
-	}
 }

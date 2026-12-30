@@ -3,9 +3,12 @@ package sandbox
 import (
 	"context"
 	"fmt"
+	"os"
+	"runtime"
 	"sort"
 	"strings"
 
+	"github.com/docker/docker/api/types/system"
 	"github.com/docker/docker/client"
 )
 
@@ -76,10 +79,32 @@ func VerifyRuntimeAvailable(ctx context.Context, cli *client.Client, profile Run
 }
 
 func checkRuntimeInMap[T any](profile RuntimeProfile, runtimes map[string]T) error {
+	return checkRuntimeInMapForHost(profile, runtimes, runtime.GOOS, os.Stat)
+}
+
+func checkRuntimeInMapForHost[T any](profile RuntimeProfile, runtimes map[string]T, goos string, statFn func(string) (os.FileInfo, error)) error {
 	if profile.OCIRuntime == "" {
 		return nil
 	}
-	if _, ok := runtimes[profile.OCIRuntime]; ok {
+	if rt, ok := runtimes[profile.OCIRuntime]; ok {
+		switch r := any(rt).(type) {
+		case system.RuntimeWithStatus:
+			if strings.TrimSpace(r.Path) == "" {
+				return fmt.Errorf("requested runtime %q requires OCI runtime %q, which has an empty executable path on this host; refusing insecure fallback",
+					profile.Name, profile.OCIRuntime)
+			}
+		case system.Runtime:
+			if strings.TrimSpace(r.Path) == "" {
+				return fmt.Errorf("requested runtime %q requires OCI runtime %q, which has an empty executable path on this host; refusing insecure fallback",
+					profile.Name, profile.OCIRuntime)
+			}
+		}
+		if profile.RequiresKVM && goos == "linux" {
+			if _, err := statFn("/dev/kvm"); err != nil {
+				return fmt.Errorf("requested runtime %q requires /dev/kvm on Linux, which is unavailable (%w); refusing insecure fallback",
+					profile.Name, err)
+			}
+		}
 		return nil
 	}
 	available := make([]string, 0, len(runtimes))

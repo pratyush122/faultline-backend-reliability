@@ -44,47 +44,74 @@ func ValidateSingleStatement(sql string) error {
 		return errors.New("SQL query is empty")
 	}
 	trimmed = strings.TrimSuffix(trimmed, ";")
+	_, hasSemicolon := scanSQL(trimmed, false, true)
+	if hasSemicolon {
+		return errors.New("multi-statement invariant queries are forbidden")
+	}
+	return nil
+}
+
+// scanSQL lexes PostgreSQL SQL outside quotes and comments. When emitWords is true,
+// it collects bare word tokens and unquoted lowercase double-quoted identifier contents.
+// When stopOnSemicolon is true, scanning stops immediately on an unquoted semicolon.
+func scanSQL(sql string, emitWords, stopOnSemicolon bool) ([]string, bool) {
+	var out []string
 	inQuote := false
 	inEscapeQuote := false
 	inDoubleQuote := false
 	inLineComment := false
-	blockCommentDepth := 0
+	blockDepth := 0
 	dollarTag := ""
 
-	for i := 0; i < len(trimmed); i++ {
-		ch := trimmed[i]
+	var cur strings.Builder
+	var dqBuf strings.Builder
+	flush := func() {
+		if emitWords && cur.Len() > 0 {
+			out = append(out, cur.String())
+		}
+		cur.Reset()
+	}
+	flushDQ := func() {
+		if emitWords && dqBuf.Len() > 0 {
+			out = append(out, strings.ToLower(dqBuf.String()))
+		}
+		dqBuf.Reset()
+	}
+
+	for i := 0; i < len(sql); i++ {
+		ch := sql[i]
 		if inLineComment {
 			if ch == '\n' {
 				inLineComment = false
 			}
 			continue
 		}
-		if blockCommentDepth > 0 {
-			if ch == '/' && i+1 < len(trimmed) && trimmed[i+1] == '*' {
-				blockCommentDepth++
+		if blockDepth > 0 {
+			if ch == '/' && i+1 < len(sql) && sql[i+1] == '*' {
+				blockDepth++
 				i++
 				continue
 			}
-			if ch == '*' && i+1 < len(trimmed) && trimmed[i+1] == '/' {
-				blockCommentDepth--
+			if ch == '*' && i+1 < len(sql) && sql[i+1] == '/' {
+				blockDepth--
 				i++
 			}
 			continue
 		}
 		if dollarTag != "" {
-			if strings.HasPrefix(trimmed[i:], dollarTag) {
+			if strings.HasPrefix(sql[i:], dollarTag) {
 				i += len(dollarTag) - 1
 				dollarTag = ""
 			}
 			continue
 		}
 		if inEscapeQuote {
-			if ch == '\\' && i+1 < len(trimmed) {
+			if ch == '\\' && i+1 < len(sql) {
 				i++
 				continue
 			}
 			if ch == '\'' {
-				if i+1 < len(trimmed) && trimmed[i+1] == '\'' {
+				if i+1 < len(sql) && sql[i+1] == '\'' {
 					i++
 					continue
 				}
@@ -94,7 +121,7 @@ func ValidateSingleStatement(sql string) error {
 		}
 		if inQuote {
 			if ch == '\'' {
-				if i+1 < len(trimmed) && trimmed[i+1] == '\'' {
+				if i+1 < len(sql) && sql[i+1] == '\'' {
 					i++
 					continue
 				}
@@ -104,43 +131,57 @@ func ValidateSingleStatement(sql string) error {
 		}
 		if inDoubleQuote {
 			if ch == '"' {
-				if i+1 < len(trimmed) && trimmed[i+1] == '"' {
+				if i+1 < len(sql) && sql[i+1] == '"' {
+					if emitWords {
+						dqBuf.WriteByte('"')
+					}
 					i++
 					continue
 				}
+				flushDQ()
 				inDoubleQuote = false
+				continue
+			}
+			if emitWords {
+				dqBuf.WriteByte(ch)
 			}
 			continue
 		}
 
-		if ch == '-' && i+1 < len(trimmed) && trimmed[i+1] == '-' {
+		if ch == '-' && i+1 < len(sql) && sql[i+1] == '-' {
+			flush()
 			inLineComment = true
 			i++
 			continue
 		}
-		if ch == '/' && i+1 < len(trimmed) && trimmed[i+1] == '*' {
-			blockCommentDepth = 1
+		if ch == '/' && i+1 < len(sql) && sql[i+1] == '*' {
+			flush()
+			blockDepth = 1
 			i++
 			continue
 		}
-		if (ch == 'E' || ch == 'e') && i+1 < len(trimmed) && trimmed[i+1] == '\'' && (i == 0 || !isWordPart(trimmed[i-1])) {
+		if (ch == 'E' || ch == 'e') && i+1 < len(sql) && sql[i+1] == '\'' && (i == 0 || !isWordPart(sql[i-1])) {
+			flush()
 			inEscapeQuote = true
 			i++
 			continue
 		}
 		if ch == '\'' {
+			flush()
 			inQuote = true
 			continue
 		}
 		if ch == '"' {
+			flush()
 			inDoubleQuote = true
 			continue
 		}
-		if ch == '$' {
-			end := strings.IndexByte(trimmed[i+1:], '$')
+		if ch == '$' && (i == 0 || !isWordPart(sql[i-1])) {
+			end := strings.IndexByte(sql[i+1:], '$')
 			if end >= 0 {
-				tag := trimmed[i : i+end+2]
+				tag := sql[i : i+end+2]
 				if isDollarTag(tag) {
+					flush()
 					dollarTag = tag
 					i += len(tag) - 1
 					continue
@@ -148,10 +189,25 @@ func ValidateSingleStatement(sql string) error {
 			}
 		}
 		if ch == ';' {
-			return errors.New("multi-statement invariant queries are forbidden")
+			flush()
+			if stopOnSemicolon {
+				return out, true
+			}
+			continue
+		}
+		if emitWords {
+			if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' {
+				cur.WriteByte(ch)
+				continue
+			}
+			flush()
 		}
 	}
-	return nil
+	flush()
+	if inDoubleQuote {
+		flushDQ()
+	}
+	return out, false
 }
 
 func isWordPart(b byte) bool {

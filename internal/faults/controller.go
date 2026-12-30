@@ -11,6 +11,7 @@ import (
 
 	"github.com/pratyush122/faultline-backend-reliability/internal/domain"
 	httpproxy "github.com/pratyush122/faultline-backend-reliability/internal/proxy/http"
+	"github.com/pratyush122/faultline-backend-reliability/internal/telemetry"
 )
 
 // EventCallback records lifecycle events into the runner's monotonic timeline.
@@ -50,8 +51,11 @@ type Controller struct {
 // NewController constructs a crash controller operating on rt.
 func NewController(rt domain.Runtime) *Controller {
 	return &Controller{
-		rt:     rt,
-		client: &http.Client{Timeout: 10 * time.Second},
+		rt: rt,
+		client: &http.Client{
+			Timeout:       10 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
 	}
 }
 
@@ -103,24 +107,24 @@ func (c *Controller) WatchAndApply(
 		relErr := c.releaseHeld(relCtx, controlURL, token, trig.TriggerID, true)
 		relCancel()
 		if actionErr != nil {
-			emit("crash_action_failed", corrID, map[string]any{"action": action, "error": actionErr.Error()})
+			emit("crash_action_failed", corrID, map[string]any{"action": action, "error": telemetry.SafeError(actionErr)})
 			return true, fmt.Errorf("execute %s: %w", action, actionErr)
 		}
 		if relErr != nil {
-			emit("trigger_release_failed", corrID, map[string]any{"trigger_id": trig.TriggerID, "error": relErr.Error()})
+			emit("trigger_release_failed", corrID, map[string]any{"trigger_id": trig.TriggerID, "error": telemetry.SafeError(relErr)})
 		}
 		emit("crash_action_completed", corrID, map[string]any{"action": action})
 
 		if restart {
 			if action != "restart_application" {
 				if err := c.rt.StartApp(ctx); err != nil {
-					emit("recovery_failed", corrID, map[string]any{"step": "start_app", "error": err.Error()})
+					emit("recovery_failed", corrID, map[string]any{"step": "start_app", "error": telemetry.SafeError(err)})
 					return true, fmt.Errorf("restart app after %s: %w", action, err)
 				}
 			}
 			emit("app_restarted", corrID, map[string]any{"after_action": action})
 			if err := c.rt.WaitReady(ctx); err != nil {
-				emit("recovery_failed", corrID, map[string]any{"step": "wait_ready", "error": err.Error()})
+				emit("recovery_failed", corrID, map[string]any{"step": "wait_ready", "error": telemetry.SafeError(err)})
 				return true, fmt.Errorf("wait app ready after %s: %w", action, err)
 			}
 			emit("app_recovered", corrID, map[string]any{"after_action": action})
@@ -141,7 +145,10 @@ func (c *Controller) waitOnce(ctx context.Context, controlURL, token string) (*h
 	if err != nil {
 		return nil, false, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 
 	switch resp.StatusCode {
 	case http.StatusNoContent:
@@ -174,7 +181,10 @@ func (c *Controller) releaseHeld(ctx context.Context, controlURL, token, trigger
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusConflict {
 		return nil // 409 means the held socket already closed/timed out.
 	}

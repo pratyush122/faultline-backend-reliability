@@ -70,8 +70,14 @@ func WriteDemoSnapshot(outPath, faultlineVersion string, reportPaths []string) (
 		}
 
 		var rep domain.RunReport
-		if err := json.Unmarshal(data, &rep); err != nil {
+		dec := json.NewDecoder(bytes.NewReader(data))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&rep); err != nil {
 			return nil, fmt.Errorf("decode report %q: %w", p, err)
+		}
+		var trailing any
+		if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("decode report %q: unexpected trailing JSON data", p)
 		}
 		if rep.SchemaVersion != "1" {
 			return nil, fmt.Errorf("report %q has unsupported schema_version %q", p, rep.SchemaVersion)
@@ -118,10 +124,10 @@ func WriteDemoSnapshot(outPath, faultlineVersion string, reportPaths []string) (
 		cleanupTmp()
 		return nil, fmt.Errorf("%w: write temp file: %v", ErrSnapshotIO, err)
 	}
-	if err := tmp.Chmod(0o600); err != nil {
+	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		cleanupTmp()
-		return nil, fmt.Errorf("%w: chmod temp file: %v", ErrSnapshotIO, err)
+		return nil, fmt.Errorf("%w: sync temp file: %v", ErrSnapshotIO, err)
 	}
 	if err := tmp.Close(); err != nil {
 		cleanupTmp()
@@ -135,6 +141,7 @@ func WriteDemoSnapshot(outPath, faultlineVersion string, reportPaths []string) (
 }
 
 func sanitizeRunReport(rep domain.RunReport) (domain.RunReport, error) {
+	rep.AppImage = telemetry.RedactDSN(rep.AppImage)
 	rep.InfraError = telemetry.RedactDSN(rep.InfraError)
 
 	reqs := make([]domain.RequestRecord, len(rep.Requests))

@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -784,8 +785,12 @@ func TestProxyParseCloseReParsePreservesOrder(t *testing.T) {
 	c, br, _ := dialAndAuth(t, addr, false, false)
 	defer c.Close()
 
-	// Pipelined: Parse("s1", SELECT) -> Close("s1") -> Parse("s1", COMMIT) -> Bind("s1") -> Execute -> Sync.
+	// Open a transaction first so before_commit applies to an active tx.
 	var buf []byte
+	buf, _ = (&pgproto3.Parse{Name: "sb", Query: "BEGIN"}).Encode(buf)
+	buf, _ = (&pgproto3.Bind{PreparedStatement: "sb"}).Encode(buf)
+	buf, _ = (&pgproto3.Execute{}).Encode(buf)
+	// Pipelined: Parse("s1", SELECT) -> Close("s1") -> Parse("s1", COMMIT) -> Bind("s1") -> Execute -> Sync.
 	buf, _ = (&pgproto3.Parse{Name: "s1", Query: "SELECT 1"}).Encode(buf)
 	buf, _ = (&pgproto3.Close{ObjectType: 'S', Name: "s1"}).Encode(buf)
 	buf, _ = (&pgproto3.Parse{Name: "s1", Query: "COMMIT"}).Encode(buf)
@@ -804,6 +809,81 @@ func TestProxyParseCloseReParsePreservesOrder(t *testing.T) {
 	}
 	if p.Stats().TriggeredFaults != 1 {
 		t.Fatalf("expected re-parsed COMMIT after Close to trigger before_commit, got %+v", p.Stats())
+	}
+}
+
+func TestProxyBeforeCommitSkipsIdleAndRejectsMultiStmtBatch(t *testing.T) {
+	fp := startFakePG(t)
+	p, addr := startTestProxy(t, fp.ln.Addr().String(), Options{
+		Rules: []FaultRule{{
+			ID:         "c05-guard",
+			Event:      "before_commit",
+			Action:     "notify_only",
+			Occurrence: 1,
+		}},
+	})
+	c, br, _ := dialAndAuth(t, addr, false, false)
+	defer c.Close()
+
+	// Standalone COMMIT outside a tx must NOT trigger before_commit.
+	q, _ := (&pgproto3.Query{String: "COMMIT"}).Encode(nil)
+	_, _ = c.Write(q)
+	for {
+		f, err := ReadTypedFrame(br, DefaultMaxMessageBytes)
+		if err != nil {
+			t.Fatalf("idle commit failed: %v", err)
+		}
+		if f.Type == 'Z' {
+			break
+		}
+	}
+	if p.Stats().TriggeredFaults != 0 {
+		t.Fatalf("idle COMMIT must not fire before_commit, got %+v", p.Stats())
+	}
+
+	// Multi-statement simple Query batch with BEGIN; INSERT; COMMIT; is rejected while before_commit is armed.
+	batchQ, _ := (&pgproto3.Query{String: "BEGIN; INSERT INTO orders VALUES (1); COMMIT;"}).Encode(nil)
+	_, _ = c.Write(batchQ)
+	if _, err := ReadTypedFrame(br, DefaultMaxMessageBytes); err == nil {
+		t.Fatal("expected multi-statement Query batch with COMMIT to be rejected while before_commit is armed")
+	}
+	if !hasEventType(p.Events(), "unsupported_protocol_mode") {
+		t.Fatalf("expected unsupported_protocol_mode event, got %+v", p.Events())
+	}
+}
+
+func TestProxyTriggerReleaseNilBody(t *testing.T) {
+	fp := startFakePG(t)
+	p, _ := startTestProxy(t, fp.ln.Addr().String(), Options{})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/trigger/release", nil)
+	req.Body = nil
+	p.ControlHandler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on nil POST /trigger/release body, got %d", rec.Code)
+	}
+}
+
+func TestProxySessionStateCap(t *testing.T) {
+	fp := startFakePG(t)
+	p, addr := startTestProxy(t, fp.ln.Addr().String(), Options{})
+	c, br, _ := dialAndAuth(t, addr, false, false)
+	defer c.Close()
+
+	// Use distinct statement names so the proxy hits the per-session cap even if upstream responds fast.
+	var buf []byte
+	for i := 0; i <= maxSessionState; i++ {
+		buf, _ = (&pgproto3.Parse{Name: fmt.Sprintf("s%d", i), Query: "SELECT 1"}).Encode(buf)
+	}
+	_, _ = c.Write(buf)
+	for {
+		_, err := ReadTypedFrame(br, DefaultMaxMessageBytes)
+		if err != nil {
+			break
+		}
+	}
+	if !hasEventType(p.Events(), "session_state_limit_reached") {
+		t.Fatalf("expected session_state_limit_reached event, got %+v", p.Events())
 	}
 }
 

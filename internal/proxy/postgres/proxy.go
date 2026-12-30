@@ -31,6 +31,8 @@ const (
 	MaxRules            = 100
 	MaxDelayDuration    = 60 * time.Second
 	maxStartupRoundTrip = 4
+	preAuthReadTimeout  = 10 * time.Second
+	maxSessionState     = 1024
 )
 
 // TriggerEvent matches the JSON contract consumed by internal/faults.Controller.
@@ -173,6 +175,24 @@ func newSession(parent context.Context, id string, clientConn, upConn net.Conn) 
 		preparedStmts: make(map[string][]StmtInfo),
 		portals:       make(map[string][]StmtInfo),
 	}
+}
+
+func (s *session) effectiveInTxLocked() bool {
+	inTx := s.txStatus == 'T'
+	for _, cmd := range s.execFIFO {
+		if s.inErrorEpoch[cmd.syncEpoch] {
+			continue
+		}
+		switch cmd.kind {
+		case StmtBegin:
+			inTx = true
+		case StmtCommit, StmtRollback:
+			if !cmd.chain {
+				inTx = false
+			}
+		}
+	}
+	return inTx
 }
 
 func (s *session) effectiveStmtLocked(name string) []StmtInfo {
@@ -409,6 +429,7 @@ func (p *Proxy) untrackConn(c net.Conn) {
 
 func (p *Proxy) handleConnection(clientConn net.Conn, connID string) {
 	cbr := bufio.NewReader(clientConn)
+	_ = clientConn.SetReadDeadline(time.Now().Add(preAuthReadTimeout))
 
 	var startup StartupFrame
 	var err error
@@ -490,6 +511,7 @@ dialUpstream:
 	if err := WriteAll(upConn, startup.Raw); err != nil {
 		return
 	}
+	_ = clientConn.SetReadDeadline(time.Time{})
 
 	sess := newSession(p.ctx, connID, clientConn, upConn)
 	closeBoth := func(resetClient bool) {
@@ -580,10 +602,15 @@ func (p *Proxy) pumpClientToServer(sess *session, r *bufio.Reader) (resetClient 
 				return true
 			}
 			infos := ClassifySQLDetailed(q.String)
-			if drop, reset := p.checkClientBoundary(sess, infos); drop {
+			if drop, reset := p.checkClientBoundary(sess, infos, true); drop {
 				return reset
 			}
 			sess.mu.Lock()
+			if len(sess.execFIFO)+len(infos) > maxSessionState {
+				sess.mu.Unlock()
+				p.recordEvent("session_state_limit_reached", sess.id, map[string]any{"conn_id": sess.id, "limit": maxSessionState, "structure": "exec_fifo"})
+				return true
+			}
 			sess.nextBatchID++
 			bid := sess.nextBatchID
 			epoch := sess.sendSyncEpoch
@@ -607,6 +634,11 @@ func (p *Proxy) pumpClientToServer(sess *session, r *bufio.Reader) (resetClient 
 			infos := ClassifySQLDetailed(parse.Query)
 			sess.mu.Lock()
 			if !sess.inErrorEpoch[sess.sendSyncEpoch] {
+				if len(sess.pendingOps) >= maxSessionState {
+					sess.mu.Unlock()
+					p.recordEvent("session_state_limit_reached", sess.id, map[string]any{"conn_id": sess.id, "limit": maxSessionState, "structure": "pending_ops"})
+					return true
+				}
 				sess.pendingOps = append(sess.pendingOps, pendingMetaOp{
 					opType:    'P',
 					syncEpoch: sess.sendSyncEpoch,
@@ -623,6 +655,11 @@ func (p *Proxy) pumpClientToServer(sess *session, r *bufio.Reader) (resetClient 
 			}
 			sess.mu.Lock()
 			if !sess.inErrorEpoch[sess.sendSyncEpoch] {
+				if len(sess.pendingOps) >= maxSessionState {
+					sess.mu.Unlock()
+					p.recordEvent("session_state_limit_reached", sess.id, map[string]any{"conn_id": sess.id, "limit": maxSessionState, "structure": "pending_ops"})
+					return true
+				}
 				src := sess.effectiveStmtLocked(bind.PreparedStatement)
 				cp := make([]StmtInfo, len(src))
 				copy(cp, src)
@@ -642,6 +679,11 @@ func (p *Proxy) pumpClientToServer(sess *session, r *bufio.Reader) (resetClient 
 			}
 			sess.mu.Lock()
 			if !sess.inErrorEpoch[sess.sendSyncEpoch] {
+				if len(sess.pendingOps) >= maxSessionState {
+					sess.mu.Unlock()
+					p.recordEvent("session_state_limit_reached", sess.id, map[string]any{"conn_id": sess.id, "limit": maxSessionState, "structure": "pending_ops"})
+					return true
+				}
 				sess.pendingOps = append(sess.pendingOps, pendingMetaOp{
 					opType:     'C',
 					syncEpoch:  sess.sendSyncEpoch,
@@ -668,7 +710,7 @@ func (p *Proxy) pumpClientToServer(sess *session, r *bufio.Reader) (resetClient 
 			sess.mu.Unlock()
 
 			if !errActive {
-				if drop, reset := p.checkClientBoundary(sess, infos); drop {
+				if drop, reset := p.checkClientBoundary(sess, infos, false); drop {
 					return reset
 				}
 				info := StmtInfo{Kind: StmtOther}
@@ -677,6 +719,11 @@ func (p *Proxy) pumpClientToServer(sess *session, r *bufio.Reader) (resetClient 
 				}
 				sess.mu.Lock()
 				if !sess.inErrorEpoch[epoch] {
+					if len(sess.execFIFO) >= maxSessionState {
+						sess.mu.Unlock()
+						p.recordEvent("session_state_limit_reached", sess.id, map[string]any{"conn_id": sess.id, "limit": maxSessionState, "structure": "exec_fifo"})
+						return true
+					}
 					sess.execFIFO = append(sess.execFIFO, pendingCmd{
 						mode:      "extended",
 						syncEpoch: epoch,
@@ -734,12 +781,22 @@ func (p *Proxy) pumpServerToClient(sess *session, r *bufio.Reader) (resetClient 
 		case '1':
 			sess.mu.Lock()
 			if op, ok := sess.popPendingOpLocked('P'); ok {
+				if _, exists := sess.preparedStmts[op.name]; !exists && len(sess.preparedStmts) >= maxSessionState {
+					sess.mu.Unlock()
+					p.recordEvent("session_state_limit_reached", sess.id, map[string]any{"conn_id": sess.id, "limit": maxSessionState, "structure": "prepared_stmts"})
+					return true
+				}
 				sess.preparedStmts[op.name] = op.stmts
 			}
 			sess.mu.Unlock()
 		case '2':
 			sess.mu.Lock()
 			if op, ok := sess.popPendingOpLocked('B'); ok {
+				if _, exists := sess.portals[op.name]; !exists && len(sess.portals) >= maxSessionState {
+					sess.mu.Unlock()
+					p.recordEvent("session_state_limit_reached", sess.id, map[string]any{"conn_id": sess.id, "limit": maxSessionState, "structure": "portals"})
+					return true
+				}
 				sess.portals[op.name] = op.stmts
 			}
 			sess.mu.Unlock()
@@ -890,21 +947,68 @@ func (p *Proxy) pumpServerToClient(sess *session, r *bufio.Reader) (resetClient 
 	}
 }
 
-func (p *Proxy) checkClientBoundary(sess *session, infos []StmtInfo) (drop bool, resetClient bool) {
-	for _, info := range infos {
+func (p *Proxy) hasArmedRule(eventName string) bool {
+	if !p.armed.Load() {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, rs := range p.rules {
+		if !rs.matched && rs.rule.Event == eventName {
+			return true
+		}
+	}
+	return false
+}
+
+// checkClientBoundary evaluates before_begin and before_commit rules.
+// before_commit is gated on an active transaction (txStatus == 'T', queued BEGIN, or prior
+// intra-batch BEGIN). Multi-statement simple Query batches containing COMMIT after prior
+// statements are rejected while before_commit is armed so faults never fire before BEGIN/INSERT run.
+func (p *Proxy) checkClientBoundary(sess *session, infos []StmtInfo, isSimpleBatch bool) (drop bool, resetClient bool) {
+	sess.mu.Lock()
+	inTx := sess.effectiveInTxLocked()
+	sess.mu.Unlock()
+
+	hasPrior := false
+	for i, info := range infos {
 		switch info.Kind {
 		case StmtBegin:
+			inTx = true
+			hasPrior = true
 			if rule, ok := p.matchRule("before_begin"); ok {
 				if d, r := p.applyFault(sess, rule, "before_begin"); d {
 					return d, r
 				}
 			}
 		case StmtCommit:
+			if !inTx {
+				hasPrior = true
+				continue
+			}
+			if isSimpleBatch && i > 0 && hasPrior && p.hasArmedRule("before_commit") {
+				p.recordEvent("unsupported_protocol_mode", sess.id, map[string]any{
+					"conn_id": sess.id,
+					"mode":    "multi_stmt_query_before_commit",
+				})
+				return true, true
+			}
 			if rule, ok := p.matchRule("before_commit"); ok {
 				if d, r := p.applyFault(sess, rule, "before_commit"); d {
 					return d, r
 				}
 			}
+			if !info.Chain {
+				inTx = false
+			}
+			hasPrior = true
+		case StmtRollback:
+			if !info.Chain {
+				inTx = false
+			}
+			hasPrior = true
+		default:
+			hasPrior = true
 		}
 	}
 	return false, false
@@ -981,11 +1085,8 @@ func (p *Proxy) applyFault(sess *session, rule FaultRule, eventName string) (dro
 		}
 		p.trigMu.Lock()
 		p.pending = append(p.pending, h)
+		p.signalTriggerLocked()
 		p.trigMu.Unlock()
-		select {
-		case p.triggerSig <- struct{}{}:
-		default:
-		}
 
 		timer := time.NewTimer(holdTimeout)
 		defer timer.Stop()
@@ -1013,8 +1114,18 @@ func (p *Proxy) removePending(triggerID string) {
 	for i, h := range p.pending {
 		if h.event.TriggerID == triggerID {
 			p.pending = append(p.pending[:i], p.pending[i+1:]...)
+			if len(p.pending) > 0 {
+				p.signalTriggerLocked()
+			}
 			return
 		}
+	}
+}
+
+func (p *Proxy) signalTriggerLocked() {
+	select {
+	case p.triggerSig <- struct{}{}:
+	default:
 	}
 }
 
@@ -1119,6 +1230,9 @@ func (p *Proxy) handleTriggerWait(w http.ResponseWriter, r *http.Request) {
 		p.trigMu.Lock()
 		if len(p.pending) > 0 {
 			ev := p.pending[0].event
+			if len(p.pending) > 1 {
+				p.signalTriggerLocked()
+			}
 			p.trigMu.Unlock()
 			writeJSON(w, http.StatusOK, ev)
 			return
@@ -1140,6 +1254,10 @@ func (p *Proxy) handleTriggerWait(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *Proxy) handleTriggerRelease(w http.ResponseWriter, r *http.Request) {
+	if r.Body == nil {
+		http.Error(w, "request body is required", http.StatusBadRequest)
+		return
+	}
 	var body struct {
 		TriggerID string `json:"trigger_id"`
 		Drop      *bool  `json:"drop"`
@@ -1172,6 +1290,9 @@ func (p *Proxy) handleTriggerRelease(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
+	}
+	if len(p.pending) > 0 {
+		p.signalTriggerLocked()
 	}
 	p.trigMu.Unlock()
 	if target == nil {

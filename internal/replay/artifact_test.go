@@ -311,3 +311,30 @@ config:
 		}
 	})
 }
+
+func TestBuildArtifactRedactsCorrIDAndIdempotencyKeyAndClonesDeploy(t *testing.T) {
+	ka := true
+	seed := int64(7)
+	cfg := validReplayConfig()
+	cfg.Dependencies.Payment = &config.PaymentDependency{Type: "fake", Image: "pay:v1", EnvVar: "PAY_URL"}
+	cfg.Scenario.Seed = &seed
+	cfg.Scenario.Deploy = &config.DeploySpec{Duration: "5s", Workers: 2, KeepAlive: &ka}
+	rep := &domain.RunReport{
+		SchemaVersion: "1",
+		RunID:         "r1",
+		AppImage:      "app:v1",
+		Requests: []domain.RequestRecord{
+			{Index: 1, CorrelationID: "postgres://u:corrpw@db/x", IdempotencyKey: "password=idempw", Method: "POST", Path: "/x"},
+		},
+	}
+	art := BuildArtifact(&cfg, rep, "")
+	if strings.Contains(art.Requests[0].CorrelationID, "corrpw") || strings.Contains(art.Requests[0].IdempotencyKey, "idempw") {
+		t.Fatalf("secrets leaked in artifact request fields: %+v", art.Requests[0])
+	}
+	*art.Config.Scenario.Deploy.KeepAlive = false
+	art.Config.Dependencies.Payment.Image = "mutated"
+	*art.Config.Scenario.Seed = 999
+	if !*cfg.Scenario.Deploy.KeepAlive || cfg.Dependencies.Payment.Image != "pay:v1" || *cfg.Scenario.Seed != 7 {
+		t.Fatalf("BuildArtifact did not deep-copy Payment/Seed/Deploy")
+	}
+}

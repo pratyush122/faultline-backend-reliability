@@ -664,3 +664,32 @@ func TestMinimizeDeepCopyStringMapAndSlice(t *testing.T) {
 		t.Fatal("input []string mutated")
 	}
 }
+
+func TestMinimizeConfirmInfraErrorsTrackedLocally(t *testing.T) {
+	art := makeDuplicateArtifact(4, 4, "idem-confirm-local")
+	calls := 0
+	runFn := func(ctx context.Context, cfg *config.Config, imageOverride string, seed int64, reqs []replay.ReplayRequest) (*domain.RunReport, error) {
+		calls++
+		// Baseline passes.
+		if calls == 1 {
+			return failReport("one_order_per_checkout"), nil
+		}
+		// One ddmin probe triggers an infra error (must NOT bleed into Step 4!).
+		if calls == 2 {
+			return nil, errors.New("transient infra glitch")
+		}
+		// Another ddmin probe triggers infra error so cumulative InfraErrors >= 2.
+		if calls == 3 {
+			return nil, errors.New("transient infra glitch 2")
+		}
+		// Step 4 confirmations cleanly pass (0/2 reproduced, 0 confirm infra errors).
+		return passReport("one_order_per_checkout"), nil
+	}
+	res, err := Minimize(context.Background(), art, Options{ConfirmRuns: 2}, runFn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != "unconfirmed" {
+		t.Fatalf("expected unconfirmed when Step 4 had 0 infra errors (cumulative=%d), got %q", res.InfraErrors, res.Status)
+	}
+}

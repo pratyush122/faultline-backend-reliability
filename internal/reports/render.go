@@ -61,7 +61,7 @@ const htmlReportTemplate = `<!doctype html>
       App Exit: <code>{{.Deploy.AppExitCode}}</code> ·
       OOM Killed: <code>{{.Deploy.AppOOMKilled}}</code> ·
       Drain: <code>{{.Deploy.DrainDurationMS}} ms</code>{{if .Deploy.DrainTimeoutExceeded}} <span class="badge FAIL">DRAIN TIMEOUT</span>{{end}} ·
-      Readiness Gap: <code>{{.Deploy.ReadinessGapMS}} ms</code> ·
+      Readiness Gap: <code>{{.Deploy.ReadinessGapMS}} ms</code>{{if .Deploy.ReadinessUnrestored}} <span class="badge FAIL">UNRESTORED</span>{{end}} ·
       Recovery: <code>{{.Deploy.RecoveryTimeMS}} ms</code>
     </p>
     <p>
@@ -76,7 +76,7 @@ const htmlReportTemplate = `<!doctype html>
   <div class="card">
     <h2>Requests</h2>
     <table>
-      <thead><tr><th>#</th><th>Method</th><th>Path</th><th>Status</th><th>Duration</th><th>Key</th><th>Error</th></tr></thead>
+      <thead><tr><th>#</th><th>Method</th><th>Path</th><th>Status</th><th>Outcome</th><th>In-Flight</th><th>Duration</th><th>Key</th><th>Error</th></tr></thead>
       <tbody>
       {{range .Requests}}
         <tr>
@@ -84,6 +84,8 @@ const htmlReportTemplate = `<!doctype html>
           <td><code>{{.Method}}</code></td>
           <td><code>{{.Path}}</code></td>
           <td>{{.StatusCode}}</td>
+          <td><code>{{.Outcome}}</code></td>
+          <td>{{.InFlightAtShutdown}}</td>
           <td>{{.DurationMS}} ms</td>
           <td><code>{{.IdempotencyKey}}</code></td>
           <td>{{.Error}}</td>
@@ -114,7 +116,7 @@ const htmlReportTemplate = `<!doctype html>
   <div class="card">
     <h2>Event Timeline ({{len .Events}} events)</h2>
     <table>
-      <thead><tr><th>Seq</th><th>Offset (ms)</th><th>Component</th><th>Event</th><th>Correlation</th></tr></thead>
+      <thead><tr><th>Seq</th><th>Offset (ms)</th><th>Component</th><th>Event</th><th>Correlation</th><th>Payload</th></tr></thead>
       <tbody>
       {{range .Events}}
         <tr>
@@ -123,6 +125,7 @@ const htmlReportTemplate = `<!doctype html>
           <td><code>{{.Component}}</code></td>
           <td><code>{{.Type}}</code></td>
           <td><code>{{.CorrelationID}}</code></td>
+          <td><code>{{payloadText .Payload}}</code></td>
         </tr>
       {{end}}
       </tbody>
@@ -135,6 +138,9 @@ const htmlReportTemplate = `<!doctype html>
 var compiledHTML = template.Must(template.New("report").Funcs(template.FuncMap{
 	"offsetMS": func(ns int64) string {
 		return fmt.Sprintf("%.2f", float64(ns)/1e6)
+	},
+	"payloadText": func(raw json.RawMessage) string {
+		return string(raw)
 	},
 }).Parse(htmlReportTemplate))
 
@@ -194,42 +200,66 @@ func WriteArtifacts(outDir string, r *domain.RunReport) ([]string, error) {
 		r.Artifacts = prevArtifacts
 		return nil, fmt.Errorf("marshal report.json: %w", err)
 	}
-	if err := os.WriteFile(jsonPath, jBytes, 0o600); err != nil {
+	if err := writeFileAtomic(jsonPath, func(w io.Writer) error {
+		_, err := w.Write(jBytes)
+		return err
+	}); err != nil {
 		r.Artifacts = prevArtifacts
 		return nil, fmt.Errorf("write report.json: %w", err)
 	}
 
-	ef, err := os.OpenFile(eventsPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-	if err != nil {
-		r.Artifacts = prevArtifacts
-		return nil, fmt.Errorf("create events.jsonl: %w", err)
-	}
-	enc := json.NewEncoder(ef)
-	for _, ev := range r.Events {
-		if err := enc.Encode(ev); err != nil {
-			_ = ef.Close()
-			r.Artifacts = prevArtifacts
-			return nil, fmt.Errorf("write event line: %w", err)
+	if err := writeFileAtomic(eventsPath, func(w io.Writer) error {
+		enc := json.NewEncoder(w)
+		for _, ev := range r.Events {
+			if err := enc.Encode(ev); err != nil {
+				return fmt.Errorf("write event line: %w", err)
+			}
 		}
-	}
-	if err := ef.Close(); err != nil {
+		return nil
+	}); err != nil {
 		r.Artifacts = prevArtifacts
-		return nil, fmt.Errorf("close events.jsonl: %w", err)
+		return nil, fmt.Errorf("write events.jsonl: %w", err)
 	}
 
-	hf, err := os.OpenFile(htmlPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-	if err != nil {
+	if err := writeFileAtomic(htmlPath, func(w io.Writer) error {
+		if err := compiledHTML.Execute(w, r); err != nil {
+			return fmt.Errorf("render report.html: %w", err)
+		}
+		return nil
+	}); err != nil {
 		r.Artifacts = prevArtifacts
-		return nil, fmt.Errorf("create report.html: %w", err)
-	}
-	if err := compiledHTML.Execute(hf, r); err != nil {
-		_ = hf.Close()
-		r.Artifacts = prevArtifacts
-		return nil, fmt.Errorf("render report.html: %w", err)
-	}
-	if err := hf.Close(); err != nil {
-		r.Artifacts = prevArtifacts
-		return nil, fmt.Errorf("close report.html: %w", err)
+		return nil, fmt.Errorf("write report.html: %w", err)
 	}
 	return artifacts, nil
+}
+
+func writeFileAtomic(targetPath string, writeFn func(io.Writer) error) error {
+	dir := filepath.Dir(targetPath)
+	tmp, err := os.CreateTemp(dir, ".faultline-artifact-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	defer func() {
+		if tmpPath != "" {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := writeFn(tmp); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp file: %w", err)
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		return fmt.Errorf("rename temp file: %w", err)
+	}
+	tmpPath = ""
+	return nil
 }

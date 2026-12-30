@@ -109,11 +109,11 @@ func Reproduce(ctx context.Context, art *Artifact, opts ReplayOptions, runFn Run
 		}
 
 		start := time.Now()
-		rep, runErr := runFn(ctx, cloneConfig(&art.Config), resolvedImage, art.Seed, cloneRequests(art.Requests))
+		rep, runErr := runFn(ctx, CloneConfig(&art.Config), resolvedImage, art.Seed, cloneRequests(art.Requests))
 		durMS := time.Since(start).Milliseconds()
 
 		// Caller-initiated cancellation mid-attempt stops cleanly without inflating InfraErrors.
-		if ctx.Err() != nil && (runErr != nil || (rep != nil && rep.ExitCode == domain.ExitCancelled)) {
+		if ctx.Err() != nil && (runErr != nil || rep == nil || rep.ExitCode == domain.ExitCancelled || rep.Verdict == domain.VerdictError) {
 			finalizeReplayResult(res, origSig)
 			return res, ctx.Err()
 		}
@@ -220,7 +220,11 @@ func FormatReplayTerminal(w io.Writer, res *ReplayResult) {
 	}
 	fmt.Fprintf(w, "  Replay Mode:    %s\n", res.ReplayMode)
 	fmt.Fprintf(w, "  Classification: %s\n", res.Classification)
-	fmt.Fprintf(w, "  Rate:           %d/%d (%.1f%%)\n", res.Reproduced, res.Attempts, res.FlakinessRate*100)
+	validAttempts := res.Attempts - res.InfraErrors
+	if validAttempts < 0 {
+		validAttempts = 0
+	}
+	fmt.Fprintf(w, "  Rate:           %d/%d (%.1f%%)\n", res.Reproduced, validAttempts, res.FlakinessRate*100)
 	if res.InfraErrors > 0 {
 		fmt.Fprintf(w, "  Infra Errors:   %d\n", res.InfraErrors)
 	}
@@ -238,7 +242,8 @@ func FormatReplayTerminal(w io.Writer, res *ReplayResult) {
 	}
 }
 
-func cloneConfig(src *config.Config) *config.Config {
+// CloneConfig returns a deep copy of src safe for isolated mutation by replay/minimization probes.
+func CloneConfig(src *config.Config) *config.Config {
 	if src == nil {
 		return nil
 	}
@@ -259,7 +264,7 @@ func cloneConfig(src *config.Config) *config.Config {
 		cp.Scenario.Request.Headers = h
 	}
 	if src.Scenario.Request.Body != nil {
-		if body, ok := cloneAny(src.Scenario.Request.Body).(map[string]any); ok {
+		if body, ok := CloneAny(src.Scenario.Request.Body).(map[string]any); ok {
 			cp.Scenario.Request.Body = body
 		}
 	}
@@ -314,18 +319,19 @@ func cloneRequests(src []ReplayRequest) []ReplayRequest {
 	return out
 }
 
-func cloneAny(v any) any {
+// CloneAny recursively deep-copies JSON/YAML-decoded maps and slices.
+func CloneAny(v any) any {
 	switch t := v.(type) {
 	case map[string]any:
 		out := make(map[string]any, len(t))
 		for k, val := range t {
-			out[k] = cloneAny(val)
+			out[k] = CloneAny(val)
 		}
 		return out
 	case map[any]any:
 		out := make(map[any]any, len(t))
 		for k, val := range t {
-			out[k] = cloneAny(val)
+			out[k] = CloneAny(val)
 		}
 		return out
 	case map[string]string:
@@ -337,7 +343,7 @@ func cloneAny(v any) any {
 	case []any:
 		out := make([]any, len(t))
 		for i, val := range t {
-			out[i] = cloneAny(val)
+			out[i] = CloneAny(val)
 		}
 		return out
 	case []string:

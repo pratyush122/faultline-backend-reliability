@@ -15,6 +15,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/pratyush122/faultline-backend-reliability/internal/telemetry"
 )
 
 // SchemaColumn describes one column observed via information_schema (read-only).
@@ -86,46 +88,47 @@ func InspectSchema(ctx context.Context, dbURL string, schemaName string) (Databa
 	defer pool.Close()
 
 	rows, err := pool.Query(ctx, `
+		WITH col_constraints AS (
+			SELECT
+				con.conrelid,
+				att.attname AS column_name,
+				BOOL_OR(con.contype = 'p') AS is_pk,
+				BOOL_OR(con.contype = 'u') AS is_uq
+			FROM pg_constraint con
+			JOIN pg_class rel ON rel.oid = con.conrelid
+			JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+			CROSS JOIN LATERAL unnest(con.conkey) AS ck(attnum)
+			JOIN pg_attribute att ON att.attrelid = con.conrelid AND att.attnum = ck.attnum
+			WHERE nsp.nspname = $1
+			  AND con.contype IN ('p', 'u')
+			GROUP BY con.conrelid, att.attname
+		)
 		SELECT
 			c.table_schema,
 			c.table_name,
 			c.column_name,
 			c.data_type,
 			(c.is_nullable = 'YES') AS is_nullable,
-			EXISTS (
-				SELECT 1
-				FROM information_schema.table_constraints tc
-				JOIN information_schema.key_column_usage kcu
-				  ON tc.constraint_name = kcu.constraint_name
-				 AND tc.table_schema = kcu.table_schema
-				 AND tc.table_name = kcu.table_name
-				WHERE tc.table_schema = c.table_schema
-				  AND tc.table_name = c.table_name
-				  AND kcu.column_name = c.column_name
-				  AND tc.constraint_type = 'PRIMARY KEY'
-			) AS is_pk,
-			EXISTS (
-				SELECT 1
-				FROM information_schema.table_constraints tc
-				JOIN information_schema.key_column_usage kcu
-				  ON tc.constraint_name = kcu.constraint_name
-				 AND tc.table_schema = kcu.table_schema
-				 AND tc.table_name = kcu.table_name
-				WHERE tc.table_schema = c.table_schema
-				  AND tc.table_name = c.table_name
-				  AND kcu.column_name = c.column_name
-				  AND tc.constraint_type = 'UNIQUE'
-			) AS is_uq
+			COALESCE(cc.is_pk, false) AS is_pk,
+			COALESCE(cc.is_uq, false) AS is_uq
 		FROM information_schema.columns c
 		JOIN information_schema.tables t
 		  ON t.table_schema = c.table_schema
 		 AND t.table_name = c.table_name
+		JOIN pg_namespace nsp
+		  ON nsp.nspname = c.table_schema
+		JOIN pg_class rel
+		  ON rel.relnamespace = nsp.oid
+		 AND rel.relname = c.table_name
+		LEFT JOIN col_constraints cc
+		  ON cc.conrelid = rel.oid
+		 AND cc.column_name = c.column_name
 		WHERE c.table_schema = $1
 		  AND t.table_type = 'BASE TABLE'
 		ORDER BY c.table_name, c.ordinal_position
 	`, schemaName)
 	if err != nil {
-		return DatabaseSchema{}, fmt.Errorf("inspect schema: %w", err)
+		return DatabaseSchema{}, fmt.Errorf("inspect schema: %s", telemetry.SafeError(err))
 	}
 	defer rows.Close()
 
@@ -162,8 +165,12 @@ func SuggestFromSchema(schema DatabaseSchema) []SuggestedInvariant {
 	fp := schema.Fingerprint()
 	var suggestions []SuggestedInvariant
 	seen := make(map[string]struct{})
-	add := func(s SuggestedInvariant) {
-		if _, dup := seen[s.Name]; dup {
+	add := func(schemaKey string, s SuggestedInvariant) {
+		if schemaKey == "" {
+			schemaKey = "public"
+		}
+		seenKey := schemaKey + "." + s.Name
+		if _, dup := seen[seenKey]; dup {
 			return
 		}
 		if err := ValidateReadOnlyInvariantSQL(s.QuerySQL); err != nil {
@@ -172,26 +179,30 @@ func SuggestFromSchema(schema DatabaseSchema) []SuggestedInvariant {
 		s.Source = "schema_heuristic"
 		s.Status = "pending_review"
 		s.SchemaFingerprint = fp
-		seen[s.Name] = struct{}{}
+		seen[seenKey] = struct{}{}
 		suggestions = append(suggestions, s)
 	}
 
 	tableSet := make(map[string]SchemaTable, len(schema.Tables))
 	for _, tbl := range schema.Tables {
+		tblSchema := tbl.Schema
+		if tblSchema == "" {
+			tblSchema = "public"
+		}
 		tableSet[strings.ToLower(tbl.Name)] = tbl
 		qTbl, ok := safeQuoteIdent(tbl.Name)
 		if !ok {
 			continue
 		}
-		if tbl.Schema != "" && tbl.Schema != "public" {
-			qSch, ok := safeQuoteIdent(tbl.Schema)
+		if tblSchema != "public" {
+			qSch, ok := safeQuoteIdent(tblSchema)
 			if !ok {
 				continue
 			}
 			qTbl = qSch + "." + qTbl
 		}
 
-		var hasDebit, hasCredit, hasOrderID, hasChargeID, hasStatus bool
+		var debitCol, creditCol, orderIDCol, chargeIDCol, statusCol string
 		for _, col := range tbl.Columns {
 			qCol, ok := safeQuoteIdent(col.Name)
 			if !ok {
@@ -210,7 +221,7 @@ func SuggestFromSchema(schema DatabaseSchema) []SuggestedInvariant {
 				} else if strings.Contains(lcName, "amount") || strings.Contains(lcName, "balance") {
 					cat = "financial"
 				}
-				add(SuggestedInvariant{
+				add(tblSchema, SuggestedInvariant{
 					Name:             fmt.Sprintf("%s_%s_non_negative", tbl.Name, col.Name),
 					Description:      fmt.Sprintf("Ensure %s.%s never becomes negative.", tbl.Name, col.Name),
 					Category:         cat,
@@ -227,7 +238,7 @@ func SuggestFromSchema(schema DatabaseSchema) []SuggestedInvariant {
 				} else if strings.Contains(strings.ToLower(tbl.Name), "order") {
 					cat = "order"
 				}
-				add(SuggestedInvariant{
+				add(tblSchema, SuggestedInvariant{
 					Name:             fmt.Sprintf("%s_unique_%s", tbl.Name, col.Name),
 					Description:      fmt.Sprintf("Detect duplicate non-null %s values in %s.", col.Name, tbl.Name),
 					Category:         cat,
@@ -237,70 +248,78 @@ func SuggestFromSchema(schema DatabaseSchema) []SuggestedInvariant {
 				})
 			}
 
-			if lcName == "debit" || lcName == "debit_minor" {
-				hasDebit = true
-			}
-			if lcName == "credit" || lcName == "credit_minor" {
-				hasCredit = true
-			}
-			if lcName == "order_id" {
-				hasOrderID = true
-			}
-			if lcName == "charge_id" {
-				hasChargeID = true
-			}
-			if lcName == "status" {
-				hasStatus = true
-			}
-		}
-
-		if hasDebit && hasCredit {
-			debitCol, creditCol := "debit", "credit"
-			for _, col := range tbl.Columns {
-				if strings.ToLower(col.Name) == "debit_minor" {
+			switch lcName {
+			case "debit_minor":
+				debitCol = col.Name
+			case "debit":
+				if debitCol == "" {
 					debitCol = col.Name
 				}
-				if strings.ToLower(col.Name) == "credit_minor" {
+			case "credit_minor":
+				creditCol = col.Name
+			case "credit":
+				if creditCol == "" {
 					creditCol = col.Name
 				}
+			case "order_id":
+				orderIDCol = col.Name
+			case "charge_id":
+				chargeIDCol = col.Name
+			case "status":
+				statusCol = col.Name
 			}
-			add(SuggestedInvariant{
-				Name:             fmt.Sprintf("%s_double_entry_balanced", tbl.Name),
-				Description:      fmt.Sprintf("Verify SUM(%s) equals SUM(%s) across %s.", debitCol, creditCol, tbl.Name),
-				Category:         "financial",
-				QuerySQL:         fmt.Sprintf("SELECT CASE WHEN COALESCE(SUM(%q), 0) = COALESCE(SUM(%q), 0) THEN 0 ELSE 1 END FROM %s", debitCol, creditCol, qTbl),
-				ExpectedOperator: "eq_zero",
-				Rationale:        "Double-entry ledger tables must conserve value across all committed entries.",
-			})
 		}
 
-		if hasOrderID && hasStatus {
-			add(SuggestedInvariant{
-				Name:             fmt.Sprintf("%s_completed_has_order", tbl.Name),
-				Description:      fmt.Sprintf("Ensure completed %s rows always reference an order_id.", tbl.Name),
-				Category:         "order",
-				QuerySQL:         fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE status IN ('ORDER_COMPLETED', 'COMPLETED') AND order_id IS NULL", qTbl),
-				ExpectedOperator: "eq_zero",
-				Rationale:        "Durable state machines in completed states must point to the persisted order record.",
-			})
+		if debitCol != "" && creditCol != "" {
+			qDebit, okD := safeQuoteIdent(debitCol)
+			qCredit, okC := safeQuoteIdent(creditCol)
+			if okD && okC {
+				add(tblSchema, SuggestedInvariant{
+					Name:             fmt.Sprintf("%s_double_entry_balanced", tbl.Name),
+					Description:      fmt.Sprintf("Verify SUM(%s) equals SUM(%s) across %s.", debitCol, creditCol, tbl.Name),
+					Category:         "financial",
+					QuerySQL:         fmt.Sprintf("SELECT CASE WHEN COALESCE(SUM(%s), 0) = COALESCE(SUM(%s), 0) THEN 0 ELSE 1 END FROM %s", qDebit, qCredit, qTbl),
+					ExpectedOperator: "eq_zero",
+					Rationale:        "Double-entry ledger tables must conserve value across all committed entries.",
+				})
+			}
 		}
 
-		if hasChargeID && hasStatus {
-			add(SuggestedInvariant{
-				Name:             fmt.Sprintf("%s_confirmed_has_charge", tbl.Name),
-				Description:      fmt.Sprintf("Ensure confirmed/completed %s rows carry a charge_id.", tbl.Name),
-				Category:         "payment",
-				QuerySQL:         fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE status IN ('PAYMENT_CONFIRMED', 'ORDER_COMPLETED', 'COMPLETED') AND charge_id IS NULL", qTbl),
-				ExpectedOperator: "eq_zero",
-				Rationale:        "Completed or payment-confirmed records without a charge reference indicate broken state transitions or orphaned records.",
-			})
+		if orderIDCol != "" && statusCol != "" {
+			qOrderID, okO := safeQuoteIdent(orderIDCol)
+			qStatus, okS := safeQuoteIdent(statusCol)
+			if okO && okS {
+				add(tblSchema, SuggestedInvariant{
+					Name:             fmt.Sprintf("%s_completed_has_order", tbl.Name),
+					Description:      fmt.Sprintf("Ensure completed %s rows always reference an %s.", tbl.Name, orderIDCol),
+					Category:         "order",
+					QuerySQL:         fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE %s IN ('ORDER_COMPLETED', 'COMPLETED') AND %s IS NULL", qTbl, qStatus, qOrderID),
+					ExpectedOperator: "eq_zero",
+					Rationale:        "Durable state machines in completed states must point to the persisted order record.",
+				})
+			}
+		}
+
+		if chargeIDCol != "" && statusCol != "" {
+			qChargeID, okCh := safeQuoteIdent(chargeIDCol)
+			qStatus, okS := safeQuoteIdent(statusCol)
+			if okCh && okS {
+				add(tblSchema, SuggestedInvariant{
+					Name:             fmt.Sprintf("%s_confirmed_has_charge", tbl.Name),
+					Description:      fmt.Sprintf("Ensure confirmed/completed %s rows carry a %s.", tbl.Name, chargeIDCol),
+					Category:         "payment",
+					QuerySQL:         fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE %s IN ('PAYMENT_CONFIRMED', 'ORDER_COMPLETED', 'COMPLETED') AND %s IS NULL", qTbl, qStatus, qChargeID),
+					ExpectedOperator: "eq_zero",
+					Rationale:        "Completed or payment-confirmed records without a charge reference indicate broken state transitions or orphaned records.",
+				})
+			}
 		}
 	}
 
 	// Cross-table orphan detection when both checkout_requests and orders exist.
-	if _, hasCR := tableSet["checkout_requests"]; hasCR {
+	if crTbl, hasCR := tableSet["checkout_requests"]; hasCR {
 		if _, hasOrd := tableSet["orders"]; hasOrd {
-			add(SuggestedInvariant{
+			add(crTbl.Schema, SuggestedInvariant{
 				Name:             "checkout_requests_no_orphan_order_id",
 				Description:      "Ensure every non-null checkout_requests.order_id points to an existing orders row.",
 				Category:         "order",
@@ -344,7 +363,7 @@ func LoadLLMConfigFromEnv() (LLMConfig, bool) {
 // OpenAI-compatible endpoint and returns validated read-only candidates forced to pending_review.
 func SuggestWithLLM(ctx context.Context, cfg LLMConfig, schema DatabaseSchema) ([]SuggestedInvariant, error) {
 	u, err := url.Parse(strings.TrimSpace(cfg.Endpoint))
-	if err != nil || (u.Scheme != "https" && !isLoopbackHost(u.Hostname())) {
+	if err != nil || (u.Scheme != "https" && !(u.Scheme == "http" && isLoopbackHost(u.Hostname()))) {
 		return nil, errors.New("LLM endpoint must use https:// (or loopback http:// for local testing)")
 	}
 	if cfg.Timeout <= 0 {
@@ -389,7 +408,11 @@ func SuggestWithLLM(ctx context.Context, cfg LLMConfig, schema DatabaseSchema) (
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("LLM suggestion request failed: %w", err)
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			return nil, fmt.Errorf("LLM suggestion request failed: %s %s: %s", ue.Op, telemetry.SanitizePath(ue.URL), telemetry.SafeError(ue.Err))
+		}
+		return nil, fmt.Errorf("LLM suggestion request failed: %s", telemetry.SafeError(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {

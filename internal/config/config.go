@@ -51,14 +51,21 @@ var (
 		"LD_PRELOAD":                     {},
 		"LD_AUDIT":                       {},
 		"LD_LIBRARY_PATH":                {},
+		"LD_ORIGIN_PATH":                 {},
 		"GLIBC_TUNABLES":                 {},
 		"BASH_ENV":                       {},
 		"PYTHONPATH":                     {},
+		"PYTHONHOME":                     {},
 		"PYTHONSTARTUP":                  {},
 		"PERL5OPT":                       {},
+		"PERL5LIB":                       {},
 		"RUBYOPT":                        {},
+		"RUBYLIB":                        {},
 		"NODE_OPTIONS":                   {},
 		"NODE_PATH":                      {},
+		"NODE_EXTRA_CERTS":               {},
+		"SSL_CERT_FILE":                  {},
+		"REQUESTS_CA_BUNDLE":             {},
 		"HTTP_PROXY":                     {},
 		"HTTPS_PROXY":                    {},
 		"NO_PROXY":                       {},
@@ -406,16 +413,35 @@ func validateSemantics(cfg *Config) error {
 			return errors.New("fault.match and fault.http_status are not supported for postgres_proxy")
 		}
 	}
-	for k, v := range cfg.Scenario.Request.Headers {
-		if strings.ContainsAny(k, "\r\n\x00") || strings.ContainsAny(v, "\r\n\x00") {
-			return fmt.Errorf("scenario.request.headers[%q] contains invalid control characters", k)
-		}
-		switch strings.ToLower(strings.TrimSpace(k)) {
-		case "host", "content-length", "transfer-encoding", "connection":
-			return fmt.Errorf("scenario.request.headers cannot override transport header %q", k)
-		}
+	if err := ValidateRequestHeaders("scenario.request.headers", cfg.Scenario.Request.Headers); err != nil {
+		return err
 	}
 
+	return nil
+}
+
+// ValidateHTTPMethod checks that method is one of the allowed HTTP verbs.
+func ValidateHTTPMethod(field, method string) error {
+	switch strings.ToUpper(strings.TrimSpace(method)) {
+	case "GET", "POST", "PUT", "PATCH", "DELETE":
+		return nil
+	default:
+		return fmt.Errorf("%s unsupported HTTP method %q", field, method)
+	}
+}
+
+// ValidateRequestHeaders rejects CRLF/NUL control characters and forbidden hop-by-hop/transport headers.
+func ValidateRequestHeaders(field string, headers map[string]string) error {
+	for k, v := range headers {
+		if strings.ContainsAny(k, "\r\n\x00") || strings.ContainsAny(v, "\r\n\x00") {
+			return fmt.Errorf("%s[%q] contains invalid control characters", field, k)
+		}
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "host", "content-length", "transfer-encoding", "connection",
+			"te", "upgrade", "trailer", "keep-alive", "proxy-connection":
+			return fmt.Errorf("%s cannot override transport header %q", field, k)
+		}
+	}
 	return nil
 }
 
@@ -479,7 +505,7 @@ func ValidateDeployConfig(cfg *Config) error {
 				return fmt.Errorf("scenario.deploy.drain_timeout (%s) must be at least %s", dt, MinDrainTimeout)
 			}
 		}
-		if d.Workers < 0 || d.Workers > MaxDeployWorkers {
+		if d.Workers < 1 || d.Workers > MaxDeployWorkers {
 			return fmt.Errorf("scenario.deploy.workers (%d) must be between 1 and %d", d.Workers, MaxDeployWorkers)
 		}
 	}

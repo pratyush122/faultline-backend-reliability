@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/pratyush122/faultline-backend-reliability/internal/domain"
+	"github.com/pratyush122/faultline-backend-reliability/internal/telemetry"
 )
 
 const MaxInvariantSQLLen = 4096
@@ -24,52 +25,65 @@ var (
 
 	// Forbidden SQL keywords/functions scanned only outside string literals and comments.
 	forbiddenReadOnlyTokens = map[string]struct{}{
-		"insert":               {},
-		"update":               {},
-		"delete":               {},
-		"merge":                {},
-		"drop":                 {},
-		"alter":                {},
-		"create":               {},
-		"truncate":             {},
-		"grant":                {},
-		"revoke":               {},
-		"copy":                 {},
-		"call":                 {},
-		"do":                   {},
-		"set":                  {},
-		"reset":                {},
-		"vacuum":               {},
-		"analyze":              {},
-		"lock":                 {},
-		"reindex":              {},
-		"cluster":              {},
-		"comment":              {},
-		"into":                 {},
-		"listen":               {},
-		"notify":               {},
-		"unlisten":             {},
-		"discard":              {},
-		"prepare":              {},
-		"execute":              {},
-		"deallocate":           {},
-		"pg_sleep":             {},
-		"pg_read_file":         {},
-		"pg_read_binary_file":  {},
-		"pg_write_file":        {},
-		"pg_ls_dir":            {},
-		"pg_stat_file":         {},
-		"pg_terminate_backend": {},
-		"pg_cancel_backend":    {},
-		"dblink":               {},
-		"dblink_exec":          {},
-		"lo_import":            {},
-		"lo_export":            {},
-		"lo_unlink":            {},
-		"nextval":              {},
-		"setval":               {},
-		"currval":              {},
-		"lastval":              {},
+		"insert":                {},
+		"update":                {},
+		"delete":                {},
+		"merge":                 {},
+		"drop":                  {},
+		"alter":                 {},
+		"create":                {},
+		"truncate":              {},
+		"grant":                 {},
+		"revoke":                {},
+		"copy":                  {},
+		"call":                  {},
+		"do":                    {},
+		"set":                   {},
+		"reset":                 {},
+		"vacuum":                {},
+		"analyze":               {},
+		"lock":                  {},
+		"reindex":               {},
+		"cluster":               {},
+		"comment":               {},
+		"into":                  {},
+		"listen":                {},
+		"notify":                {},
+		"unlisten":              {},
+		"discard":               {},
+		"prepare":               {},
+		"execute":               {},
+		"deallocate":            {},
+		"pg_sleep":              {},
+		"pg_sleep_for":          {},
+		"pg_sleep_until":        {},
+		"set_config":            {},
+		"pg_advisory_lock":      {},
+		"pg_advisory_xact_lock": {},
+		"pg_try_advisory_lock":  {},
+		"query_to_xml":          {},
+		"table_to_xml":          {},
+		"database_to_xml":       {},
+		"pg_stat_reset":         {},
+		"pg_export_snapshot":    {},
+		"pg_read_file":          {},
+		"pg_read_binary_file":   {},
+		"pg_write_file":         {},
+		"pg_ls_dir":             {},
+		"pg_stat_file":          {},
+		"pg_terminate_backend":  {},
+		"pg_cancel_backend":     {},
+		"dblink":                {},
+		"dblink_exec":           {},
+		"lo_import":             {},
+		"lo_export":             {},
+		"lo_unlink":             {},
+		"lo_get":                {},
+		"lo_put":                {},
+		"nextval":               {},
+		"setval":                {},
+		"currval":               {},
+		"lastval":               {},
 	}
 )
 
@@ -105,7 +119,8 @@ func ValidateReadOnlyInvariantSQL(sql string) error {
 		}
 		if tok == "for" && i+1 < len(tokens) {
 			next := strings.ToLower(tokens[i+1])
-			if next == "update" || next == "share" || next == "no" {
+			if next == "update" || next == "share" || next == "no" ||
+				(next == "key" && i+2 < len(tokens) && strings.ToLower(tokens[i+2]) == "share") {
 				return errors.New("row-locking FOR UPDATE/SHARE clauses are forbidden in invariant SQL")
 			}
 		}
@@ -113,134 +128,11 @@ func ValidateReadOnlyInvariantSQL(sql string) error {
 	return nil
 }
 
-// scanSQLWords returns bare word tokens outside quotes and SQL comments.
+// scanSQLWords returns bare word tokens and unquoted lowercase double-quoted identifiers
+// outside string literals and SQL comments.
 func scanSQLWords(sql string) []string {
-	var out []string
-	inQuote := false
-	inEscapeQuote := false
-	inDoubleQuote := false
-	inLineComment := false
-	blockDepth := 0
-	dollarTag := ""
-
-	var cur strings.Builder
-	flush := func() {
-		if cur.Len() > 0 {
-			out = append(out, cur.String())
-			cur.Reset()
-		}
-	}
-
-	for i := 0; i < len(sql); i++ {
-		ch := sql[i]
-		if inLineComment {
-			if ch == '\n' {
-				inLineComment = false
-			}
-			continue
-		}
-		if blockDepth > 0 {
-			if ch == '/' && i+1 < len(sql) && sql[i+1] == '*' {
-				blockDepth++
-				i++
-				continue
-			}
-			if ch == '*' && i+1 < len(sql) && sql[i+1] == '/' {
-				blockDepth--
-				i++
-			}
-			continue
-		}
-		if dollarTag != "" {
-			if strings.HasPrefix(sql[i:], dollarTag) {
-				i += len(dollarTag) - 1
-				dollarTag = ""
-			}
-			continue
-		}
-		if inEscapeQuote {
-			if ch == '\\' && i+1 < len(sql) {
-				i++
-				continue
-			}
-			if ch == '\'' {
-				if i+1 < len(sql) && sql[i+1] == '\'' {
-					i++
-					continue
-				}
-				inEscapeQuote = false
-			}
-			continue
-		}
-		if inQuote {
-			if ch == '\'' {
-				if i+1 < len(sql) && sql[i+1] == '\'' {
-					i++
-					continue
-				}
-				inQuote = false
-			}
-			continue
-		}
-		if inDoubleQuote {
-			if ch == '"' {
-				if i+1 < len(sql) && sql[i+1] == '"' {
-					i++
-					continue
-				}
-				inDoubleQuote = false
-			}
-			continue
-		}
-
-		if ch == '-' && i+1 < len(sql) && sql[i+1] == '-' {
-			flush()
-			inLineComment = true
-			i++
-			continue
-		}
-		if ch == '/' && i+1 < len(sql) && sql[i+1] == '*' {
-			flush()
-			blockDepth = 1
-			i++
-			continue
-		}
-		if (ch == 'E' || ch == 'e') && i+1 < len(sql) && sql[i+1] == '\'' && (i == 0 || !isWordPart(sql[i-1])) {
-			flush()
-			inEscapeQuote = true
-			i++
-			continue
-		}
-		if ch == '\'' {
-			flush()
-			inQuote = true
-			continue
-		}
-		if ch == '"' {
-			flush()
-			inDoubleQuote = true
-			continue
-		}
-		if ch == '$' {
-			end := strings.IndexByte(sql[i+1:], '$')
-			if end >= 0 {
-				tag := sql[i : i+end+2]
-				if isDollarTag(tag) {
-					flush()
-					dollarTag = tag
-					i += len(tag) - 1
-					continue
-				}
-			}
-		}
-		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' {
-			cur.WriteByte(ch)
-			continue
-		}
-		flush()
-	}
-	flush()
-	return out
+	tokens, _ := scanSQL(sql, true, false)
+	return tokens
 }
 
 // EvaluateCustomSQLScalar evaluates an approved read-only SQL scalar invariant against a DB URL.
@@ -258,7 +150,7 @@ func EvaluateCustomSQLScalar(ctx context.Context, dbURL string, spec CustomInvar
 		return res
 	}
 	if err := ValidateReadOnlyInvariantSQL(spec.QuerySQL); err != nil {
-		res.Message = err.Error()
+		res.Message = telemetry.SafeError(err)
 		res.DurationMS = time.Since(start).Milliseconds()
 		return res
 	}
@@ -271,7 +163,7 @@ func EvaluateCustomSQLScalar(ctx context.Context, dbURL string, spec CustomInvar
 
 	pool, err := OpenReadOnlyPool(ctx, dbURL)
 	if err != nil {
-		res.Message = err.Error()
+		res.Message = telemetry.SafeError(err)
 		res.DurationMS = time.Since(start).Milliseconds()
 		return res
 	}
@@ -282,7 +174,7 @@ func EvaluateCustomSQLScalar(ctx context.Context, dbURL string, spec CustomInvar
 		AccessMode: pgx.ReadOnly,
 	})
 	if err != nil {
-		res.Message = fmt.Sprintf("begin read-only tx: %v", err)
+		res.Message = fmt.Sprintf("begin read-only tx: %s", telemetry.SafeError(err))
 		res.DurationMS = time.Since(start).Milliseconds()
 		return res
 	}
@@ -290,7 +182,7 @@ func EvaluateCustomSQLScalar(ctx context.Context, dbURL string, spec CustomInvar
 
 	var count int64
 	if err := tx.QueryRow(ctx, spec.QuerySQL).Scan(&count); err != nil {
-		res.Message = fmt.Sprintf("query execution failed: %v", err)
+		res.Message = fmt.Sprintf("query execution failed: %s", telemetry.SafeError(err))
 		res.DurationMS = time.Since(start).Milliseconds()
 		return res
 	}

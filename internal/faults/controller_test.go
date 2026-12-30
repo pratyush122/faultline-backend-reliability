@@ -2,6 +2,7 @@ package faults
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -130,5 +131,74 @@ func TestWatchAndApplyKillsReleasesAndRestarts(t *testing.T) {
 		if !strings.Contains(gotEv, want) {
 			t.Fatalf("missing expected event %q in %q", want, gotEv)
 		}
+	}
+}
+
+type failingKillRuntime struct {
+	fakeRuntime
+}
+
+func (f *failingKillRuntime) KillApp(context.Context) error {
+	return errors.New("boom postgres://u:secretpw@db/x")
+}
+
+func TestControllerDisablesRedirectAndRedactsActionError(t *testing.T) {
+	c := NewController(&failingKillRuntime{})
+	if c.client.CheckRedirect == nil || !errors.Is(c.client.CheckRedirect(nil, nil), http.ErrUseLastResponse) {
+		t.Fatal("expected controller client to return http.ErrUseLastResponse on redirect")
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer upstream.Close()
+	upURL, _ := url.Parse(upstream.URL)
+	proxy, err := httpproxy.New(httpproxy.Options{
+		RunID:        "run-redact",
+		Component:    "payment_proxy",
+		Upstream:     upURL,
+		ControlToken: "tok",
+		Rules: []httpproxy.FaultRule{{
+			ID:          "crash-pay",
+			Event:       "response_received",
+			Action:      "hold_for_trigger",
+			HoldTimeout: "5s",
+			Occurrence:  1,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxySrv := httptest.NewServer(proxy)
+	defer proxySrv.Close()
+	ctrlSrv := httptest.NewServer(proxy.ControlHandler())
+	defer ctrlSrv.Close()
+
+	var mu sync.Mutex
+	var payloads []any
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = c.WatchAndApply(context.Background(), ctrlSrv.URL, "tok", "kill_application", false, func(_, evType, _ string, payload any) {
+			if evType == "crash_action_failed" {
+				mu.Lock()
+				payloads = append(payloads, payload)
+				mu.Unlock()
+			}
+		})
+	}()
+	time.Sleep(30 * time.Millisecond)
+	resp, err := http.Post(proxySrv.URL+"/charges", "application/json", nil)
+	if err == nil {
+		_ = resp.Body.Close()
+	}
+	<-done
+	mu.Lock()
+	defer mu.Unlock()
+	if len(payloads) != 1 {
+		t.Fatalf("expected 1 crash_action_failed event, got %d", len(payloads))
+	}
+	m := payloads[0].(map[string]any)
+	if strings.Contains(m["error"].(string), "secretpw") {
+		t.Fatalf("secret leaked in crash_action_failed payload: %+v", m)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/pratyush122/faultline-backend-reliability/internal/domain"
+	"github.com/pratyush122/faultline-backend-reliability/internal/telemetry"
 )
 
 // DefaultRegistry returns the built-in read-only invariant checks.
@@ -62,16 +63,20 @@ func EvaluateWithSettle(
 	settleTimeout time.Duration,
 ) []domain.InvariantResult {
 	if ev.CheckoutPool == nil && ev.CheckoutDBURL != "" {
-		if p, err := OpenReadOnlyPool(ctx, ev.CheckoutDBURL); err == nil {
-			ev.CheckoutPool = p
-			defer p.Close()
+		p, err := OpenReadOnlyPool(ctx, ev.CheckoutDBURL)
+		if err != nil {
+			return poolInitErrorResults(names, "open checkout read-only pool", err)
 		}
+		ev.CheckoutPool = p
+		defer p.Close()
 	}
 	if ev.PaymentPool == nil && ev.PaymentDBURL != "" {
-		if p, err := OpenReadOnlyPool(ctx, ev.PaymentDBURL); err == nil {
-			ev.PaymentPool = p
-			defer p.Close()
+		p, err := OpenReadOnlyPool(ctx, ev.PaymentDBURL)
+		if err != nil {
+			return poolInitErrorResults(names, "open payment read-only pool", err)
 		}
+		ev.PaymentPool = p
+		defer p.Close()
 	}
 
 	deadline := time.Now().Add(settleTimeout)
@@ -89,6 +94,19 @@ func EvaluateWithSettle(
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
+}
+
+func poolInitErrorResults(names []string, prefix string, err error) []domain.InvariantResult {
+	msg := fmt.Sprintf("%s: %s", prefix, telemetry.SafeError(err))
+	results := make([]domain.InvariantResult, 0, len(names))
+	for _, name := range names {
+		results = append(results, domain.InvariantResult{
+			Name:    name,
+			Verdict: domain.VerdictError,
+			Message: msg,
+		})
+	}
+	return results
 }
 
 func evaluateOnce(ctx context.Context, reg map[string]domain.Invariant, names []string, ev domain.Evidence) []domain.InvariantResult {

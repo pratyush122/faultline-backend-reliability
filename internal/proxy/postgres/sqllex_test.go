@@ -45,6 +45,12 @@ func TestClassifySQLStatements(t *testing.T) {
 		{"with cte read-only select", "WITH x AS (SELECT 1) SELECT * FROM x;", []StmtKind{StmtRead}},
 		{"with cte string literal insert stays read", "WITH x AS (SELECT 'INSERT INTO t') SELECT * FROM x;", []StmtKind{StmtRead}},
 		{"with cte top-level insert", "WITH c AS (SELECT 1) INSERT INTO u SELECT * FROM c;", []StmtKind{StmtWrite}},
+		{"with cte nested double paren insert", "WITH a AS ((INSERT INTO orders VALUES (1) RETURNING *)) SELECT * FROM a;", []StmtKind{StmtWrite}},
+		{"with cte materialized insert", "WITH a AS MATERIALIZED ((DELETE FROM orders RETURNING *)) SELECT * FROM a;", []StmtKind{StmtWrite}},
+		{"with cte read-only for update", "WITH a AS (SELECT id FROM orders) SELECT * FROM a FOR UPDATE;", []StmtKind{StmtRead}},
+		{"with cte column named update", "WITH a AS (SELECT update FROM orders) SELECT (update) FROM a;", []StmtKind{StmtRead}},
+		{"create function begin atomic case end", "CREATE FUNCTION f(x int) RETURNS int BEGIN ATOMIC SELECT CASE WHEN x > 0 THEN 1 ELSE 0 END; END;", []StmtKind{StmtWrite}},
+		{"create function begin atomic if end if", "CREATE FUNCTION f(x int) RETURNS int BEGIN ATOMIC IF x > 0 THEN RETURN 1; END IF; RETURN 0; END;", []StmtKind{StmtWrite}},
 		{"create function begin atomic end", "CREATE FUNCTION f(x int) RETURNS int BEGIN ATOMIC SELECT x + 1; END;", []StmtKind{StmtWrite}},
 	}
 

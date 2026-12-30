@@ -121,7 +121,11 @@ func (r *FaultRule) Validate() error {
 	if r.Match.Path != "" {
 		lower := strings.ToLower(r.Match.Path)
 		if !strings.HasPrefix(r.Match.Path, "/") || strings.Contains(r.Match.Path, "..") ||
-			strings.Contains(r.Match.Path, "\\") || strings.Contains(lower, "%2e%2e") {
+			strings.Contains(r.Match.Path, "\\") || strings.HasPrefix(r.Match.Path, "//") ||
+			strings.Contains(lower, "%2e%2e") || strings.Contains(lower, "%2e.") ||
+			strings.Contains(lower, ".%2e") || strings.Contains(lower, "%5c") ||
+			strings.Contains(lower, "%2f%2f") || strings.Contains(lower, "%00") ||
+			strings.ContainsAny(r.Match.Path, "\r\n\x00#") {
 			return fmt.Errorf("unsafe match.path %q", r.Match.Path)
 		}
 	}
@@ -284,7 +288,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.record(corrID, "request_received", map[string]any{
 		"method":  r.Method,
 		"path":    cleanPath,
-		"headers": telemetry.RedactHeaders(reqHeaders),
+		"headers": reqHeaders,
 	})
 
 	if rule, ok := p.matchAndTrigger("before_request", r.Method, cleanPath, 0, r.Header); ok {
@@ -345,15 +349,15 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		"path":        cleanPath,
 		"status":      upResp.StatusCode,
 		"duration_ms": durMS,
-		"headers":     telemetry.RedactHeaders(flattenHeaders(upResp.Header)),
+		"headers":     flattenHeaders(upResp.Header),
 	})
 
-	if rule, ok := p.matchAndTrigger("response_received", r.Method, cleanPath, upResp.StatusCode, upResp.Header); ok {
+	if rule, ok := p.matchAndTrigger("response_received", r.Method, cleanPath, upResp.StatusCode, r.Header); ok {
 		if p.applyFault(w, r, rule, corrID, cleanPath, upResp.StatusCode) {
 			return
 		}
 	}
-	if rule, ok := p.matchAndTrigger("before_response", r.Method, cleanPath, upResp.StatusCode, upResp.Header); ok {
+	if rule, ok := p.matchAndTrigger("before_response", r.Method, cleanPath, upResp.StatusCode, r.Header); ok {
 		if p.applyFault(w, r, rule, corrID, cleanPath, upResp.StatusCode) {
 			return
 		}
@@ -446,11 +450,8 @@ func (p *Proxy) applyFault(w http.ResponseWriter, r *http.Request, rule FaultRul
 		p.mu.Lock()
 		p.pendingQueue = append(p.pendingQueue, hold)
 		p.pendingByID[tid] = hold
+		p.signalTriggerLocked()
 		p.mu.Unlock()
-		select {
-		case p.triggerNotify <- struct{}{}:
-		default:
-		}
 
 		drop := true
 		timer := time.NewTimer(holdDur)
@@ -474,6 +475,9 @@ func (p *Proxy) applyFault(w http.ResponseWriter, r *http.Request, rule FaultRul
 				break
 			}
 		}
+		if len(p.pendingQueue) > 0 {
+			p.signalTriggerLocked()
+		}
 		p.mu.Unlock()
 		if drop {
 			abruptClose(w)
@@ -489,6 +493,8 @@ func (p *Proxy) applyFault(w http.ResponseWriter, r *http.Request, rule FaultRul
 		defer timer.Stop()
 		select {
 		case <-r.Context().Done():
+			return true
+		case <-p.ctx.Done():
 			return true
 		case <-timer.C:
 			return false
@@ -539,6 +545,10 @@ func (p *Proxy) ControlHandler() http.Handler {
 		writeJSON(w, http.StatusOK, p.Stats())
 	})
 	mux.HandleFunc("POST /rules", func(w http.ResponseWriter, r *http.Request) {
+		if r.Body == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "request body is required"})
+			return
+		}
 		var rules []FaultRule
 		dec := json.NewDecoder(io.LimitReader(r.Body, DefaultMaxBodyBytes))
 		dec.DisallowUnknownFields()
@@ -576,6 +586,9 @@ func (p *Proxy) ControlHandler() http.Handler {
 			defer p.mu.Unlock()
 			if len(p.pendingQueue) == 0 {
 				return TriggerEvent{}, false
+			}
+			if len(p.pendingQueue) > 1 {
+				p.signalTriggerLocked()
 			}
 			return p.pendingQueue[0].event, true
 		}
@@ -644,6 +657,9 @@ func (p *Proxy) ControlHandler() http.Handler {
 			p.pendingQueue = p.pendingQueue[1:]
 			delete(p.pendingByID, hold.event.TriggerID)
 		}
+		if len(p.pendingQueue) > 0 {
+			p.signalTriggerLocked()
+		}
 		p.mu.Unlock()
 		if hold == nil {
 			writeJSON(w, http.StatusConflict, map[string]string{"error": "no matching pending trigger"})
@@ -706,6 +722,13 @@ func (p *Proxy) Stats() Stats {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.stats
+}
+
+func (p *Proxy) signalTriggerLocked() {
+	select {
+	case p.triggerNotify <- struct{}{}:
+	default:
+	}
 }
 
 func (p *Proxy) record(corrID, eventType string, payload any) domain.Event {

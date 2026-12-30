@@ -1,8 +1,12 @@
 package sandbox
 
 import (
+	"errors"
+	"os"
 	"strings"
 	"testing"
+
+	"github.com/docker/docker/api/types/system"
 )
 
 func TestResolveRuntimeProfiles(t *testing.T) {
@@ -34,6 +38,23 @@ func TestCheckRuntimeInMapFailClosed(t *testing.T) {
 	}
 	if err := checkRuntimeInMap(gvisor, map[string]struct{}{"runc": {}, "runsc": {}}); err != nil {
 		t.Fatalf("expected runsc check to pass, got: %v", err)
+	}
+	if err := checkRuntimeInMap(gvisor, map[string]system.RuntimeWithStatus{"runsc": {}}); err == nil || !strings.Contains(err.Error(), "empty executable path") {
+		t.Fatalf("expected empty Runtime.Path error, got: %v", err)
+	}
+	if err := checkRuntimeInMap(gvisor, map[string]system.RuntimeWithStatus{"runsc": {Runtime: system.Runtime{Path: "/usr/bin/runsc"}}}); err != nil {
+		t.Fatalf("expected non-empty Runtime.Path to pass, got: %v", err)
+	}
+	kata, _ := ResolveRuntime("kata")
+	if err := checkRuntimeInMapForHost(kata, map[string]system.RuntimeWithStatus{"kata-runtime": {Runtime: system.Runtime{Path: "/usr/bin/kata-runtime"}}}, "linux", func(string) (os.FileInfo, error) {
+		return nil, errors.New("no such file")
+	}); err == nil || !strings.Contains(err.Error(), "/dev/kvm") {
+		t.Fatalf("expected missing /dev/kvm error on Linux for kata, got: %v", err)
+	}
+	if err := checkRuntimeInMapForHost(kata, map[string]system.RuntimeWithStatus{"kata-runtime": {Runtime: system.Runtime{Path: "/usr/bin/kata-runtime"}}}, "linux", func(string) (os.FileInfo, error) {
+		return nil, nil
+	}); err != nil {
+		t.Fatalf("expected kata check with /dev/kvm present to pass, got: %v", err)
 	}
 }
 

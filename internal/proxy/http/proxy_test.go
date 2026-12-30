@@ -420,3 +420,89 @@ func TestTriggerWaitRequiresBearerToken(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 }
+
+func TestResponseHookMatchesRequestHeadersAndNilRulesBody(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Resp", "other")
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer upstream.Close()
+
+	p, err := New(Options{
+		RunID:    "run-hdr",
+		Upstream: mustParseURL(t, upstream.URL),
+		Rules: []FaultRule{{
+			ID:         "req-hdr-match",
+			Event:      "response_received",
+			Match:      FaultMatch{Method: "POST", Path: "/charges", HeaderKey: "X-Fault-Target", HeaderValue: "hit"},
+			Action:     "synthetic_http_error",
+			HTTPStatus: 503,
+			Occurrence: 1,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxySrv := httptest.NewServer(p)
+	defer proxySrv.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, proxySrv.URL+"/charges", nil)
+	req.Header.Set("X-Fault-Target", "hit")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != 503 {
+		t.Fatalf("expected response_received rule to match request header and return 503, got resp=%v err=%v", resp, err)
+	}
+	_ = resp.Body.Close()
+
+	// Guard r.Body == nil on POST /rules.
+	rec := httptest.NewRecorder()
+	nilReq := httptest.NewRequest(http.MethodPost, "/rules", nil)
+	nilReq.Body = nil
+	p.ControlHandler().ServeHTTP(rec, nilReq)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on nil POST /rules body, got %d", rec.Code)
+	}
+}
+
+func TestUnsafeMatchPathRejected(t *testing.T) {
+	for _, bad := range []string{"/%2e./x", "/.%2e/x", "/a%5cb", "/a\rb", "/a\x00b"} {
+		r := FaultRule{Event: "before_request", Action: "notify_only", Occurrence: 1, Match: FaultMatch{Path: bad}}
+		if err := r.Validate(); err == nil {
+			t.Fatalf("expected unsafe match.path %q to be rejected", bad)
+		}
+	}
+}
+
+func TestDelayResponseStopsOnShutdown(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+	p, err := New(Options{
+		RunID:    "run-shut",
+		Upstream: mustParseURL(t, upstream.URL),
+		Rules: []FaultRule{{
+			Event:      "before_request",
+			Action:     "delay_response",
+			Delay:      "30s",
+			Occurrence: 1,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/slow", nil)
+		p.ServeHTTP(rec, req)
+	}()
+	time.Sleep(25 * time.Millisecond)
+	p.Shutdown()
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+		t.Fatal("delay_response did not exit promptly on Shutdown()")
+	}
+}

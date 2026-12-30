@@ -141,6 +141,7 @@ func RunConcurrent(ctx context.Context, opts Options, items []RequestItem) Resul
 					for k, v := range item.Headers {
 						req.Header.Set(k, v)
 					}
+					telemetry.InjectTraceHeaders(ctx, req)
 				}
 
 				if opts.UseBarrier && first {

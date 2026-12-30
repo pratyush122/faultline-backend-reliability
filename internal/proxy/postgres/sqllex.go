@@ -43,7 +43,12 @@ func ClassifySQLDetailed(sql string) []StmtInfo {
 	var tokens []string
 	parenDepth := 0
 	beginAtomicDepth := 0
+	atomicCaseDepth := 0
 	withHasDML := false
+	pendingCTEOpen := false
+	cteBodyStart := false
+	inWithMain := false
+	afterCTEClose := false
 	hasChain := false
 	prevToken := ""
 
@@ -59,7 +64,12 @@ func ClassifySQLDetailed(sql string) []StmtInfo {
 		}
 		parenDepth = 0
 		beginAtomicDepth = 0
+		atomicCaseDepth = 0
 		withHasDML = false
+		pendingCTEOpen = false
+		cteBodyStart = false
+		inWithMain = false
+		afterCTEClose = false
 		hasChain = false
 		prevToken = ""
 	}
@@ -85,6 +95,11 @@ func ClassifySQLDetailed(sql string) []StmtInfo {
 
 		if c == '(' {
 			parenDepth++
+			if pendingCTEOpen {
+				pendingCTEOpen = false
+				cteBodyStart = true
+			}
+			afterCTEClose = false
 			prevToken = "("
 			i++
 			continue
@@ -92,7 +107,11 @@ func ClassifySQLDetailed(sql string) []StmtInfo {
 		if c == ')' {
 			if parenDepth > 0 {
 				parenDepth--
+				if parenDepth == 0 && len(tokens) > 0 && tokens[0] == "WITH" && !inWithMain {
+					afterCTEClose = true
+				}
 			}
+			cteBodyStart = false
 			prevToken = ")"
 			i++
 			continue
@@ -224,16 +243,45 @@ func ClassifySQLDetailed(sql string) []StmtInfo {
 			if len(tokens) < 4 {
 				tokens = append(tokens, upper)
 			}
-			if (parenDepth == 0 || parenDepth == 1) && len(tokens) > 0 && tokens[0] == "WITH" {
-				switch upper {
-				case "INSERT", "UPDATE", "DELETE", "MERGE":
-					withHasDML = true
+			if len(tokens) > 0 && tokens[0] == "WITH" {
+				if parenDepth == 0 && !inWithMain {
+					if upper == "AS" {
+						pendingCTEOpen = true
+						afterCTEClose = false
+					} else if pendingCTEOpen && (upper == "NOT" || upper == "MATERIALIZED") {
+						// Keep pendingCTEOpen active for AS [NOT] MATERIALIZED (...).
+					} else {
+						pendingCTEOpen = false
+						if afterCTEClose {
+							if isDMLKeyword(upper) {
+								withHasDML = true
+							}
+							inWithMain = true
+							afterCTEClose = false
+						}
+					}
+				} else if parenDepth >= 1 && cteBodyStart {
+					if isDMLKeyword(upper) {
+						withHasDML = true
+					}
+					cteBodyStart = false
 				}
 			}
 			if prevToken == "BEGIN" && upper == "ATOMIC" {
 				beginAtomicDepth++
-			} else if beginAtomicDepth > 0 && upper == "END" {
-				beginAtomicDepth--
+			} else if beginAtomicDepth > 0 {
+				if upper == "CASE" && prevToken != "END" {
+					atomicCaseDepth++
+				} else if upper == "END" {
+					next := peekNextWord(sql[i:])
+					if next == "IF" || next == "LOOP" {
+						// END IF / END LOOP closes a nested control block, not BEGIN ATOMIC.
+					} else if atomicCaseDepth > 0 {
+						atomicCaseDepth--
+					} else {
+						beginAtomicDepth--
+					}
+				}
 			}
 			if prevToken == "AND" && upper == "CHAIN" && parenDepth == 0 && beginAtomicDepth == 0 {
 				hasChain = true
@@ -242,11 +290,70 @@ func ClassifySQLDetailed(sql string) []StmtInfo {
 			continue
 		}
 
+		if c == ',' && parenDepth == 0 {
+			afterCTEClose = false
+		}
 		prevToken = ""
 		i++
 	}
 	flush()
 	return out
+}
+
+func isDMLKeyword(upper string) bool {
+	switch upper {
+	case "INSERT", "UPDATE", "DELETE", "MERGE":
+		return true
+	default:
+		return false
+	}
+}
+
+func peekNextWord(s string) string {
+	n := len(s)
+	i := 0
+	for i < n {
+		c := s[i]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' {
+			i++
+			continue
+		}
+		if c == '-' && i+1 < n && s[i+1] == '-' {
+			i += 2
+			for i < n && s[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if c == '/' && i+1 < n && s[i+1] == '*' {
+			i += 2
+			depth := 1
+			for i < n && depth > 0 {
+				if s[i] == '/' && i+1 < n && s[i+1] == '*' {
+					depth++
+					i += 2
+					continue
+				}
+				if s[i] == '*' && i+1 < n && s[i+1] == '/' {
+					depth--
+					i += 2
+					continue
+				}
+				i++
+			}
+			continue
+		}
+		if isWordStart(c) {
+			start := i
+			i++
+			for i < n && isWordPart(s[i]) {
+				i++
+			}
+			return strings.ToUpper(s[start:i])
+		}
+		return ""
+	}
+	return ""
 }
 
 func isWordStart(c byte) bool {

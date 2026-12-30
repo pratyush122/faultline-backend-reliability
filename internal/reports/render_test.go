@@ -110,4 +110,20 @@ func TestRenderDeploySummaryTerminalAndHTML(t *testing.T) {
 	if !strings.Contains(string(htmlBytes), "Deploy Summary") || !strings.Contains(string(htmlBytes), "DRAIN TIMEOUT") {
 		t.Fatalf("expected Deploy Summary and DRAIN TIMEOUT badge in report.html")
 	}
+
+	// Verify new HTML fields: ReadinessUnrestored, Outcome, and event Payload.
+	rep.Deploy.ReadinessUnrestored = true
+	rep.Requests = []domain.RequestRecord{{Index: 1, Method: "POST", Path: "/checkout", Outcome: "readiness_gap", InFlightAtShutdown: true}}
+	rep.Events = []domain.Event{{Sequence: 1, Component: "driver", Type: "req", Payload: []byte(`{"k":"<script>x</script>"}`)}}
+	if _, err := WriteArtifacts(outDir, rep); err != nil {
+		t.Fatal(err)
+	}
+	htmlBytes, err = os.ReadFile(filepath.Join(outDir, "report.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	htmlStr := string(htmlBytes)
+	if !strings.Contains(htmlStr, "UNRESTORED") || !strings.Contains(htmlStr, "readiness_gap") || strings.Contains(htmlStr, "<script>x</script>") || !strings.Contains(htmlStr, "&lt;script&gt;x&lt;/script&gt;") {
+		t.Fatalf("unexpected rendered HTML:\n%s", htmlStr)
+	}
 }

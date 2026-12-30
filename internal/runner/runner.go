@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pratyush122/faultline-backend-reliability/internal/config"
@@ -86,7 +87,8 @@ func (e *EventRecorder) Record(component, eventType, correlationID string, paylo
 }
 
 // Merge interleaves external proxy events, remaps local ParentEventID references,
-// and clamps OffsetNS to remain monotonically non-decreasing.
+// guards zero timestamps, keeps local monotonic ordering via OffsetNS, and clamps OffsetNS
+// to remain monotonically non-decreasing.
 func (e *EventRecorder) Merge(extra []domain.Event) {
 	if len(extra) == 0 {
 		return
@@ -94,18 +96,64 @@ func (e *EventRecorder) Merge(extra []domain.Event) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	type tagged struct {
-		ev    domain.Event
-		local bool
+		ev       domain.Event
+		local    bool
+		sortTime time.Time
 	}
-	combined := make([]tagged, 0, len(e.list)+len(extra))
+
+	var baseTime time.Time
+	updateBase := func(ts time.Time) {
+		if ts.IsZero() {
+			return
+		}
+		if baseTime.IsZero() || ts.Before(baseTime) {
+			baseTime = ts
+		}
+	}
+	hasLocalOffset := false
+	var localAnchor time.Time
 	for _, ev := range e.list {
-		combined = append(combined, tagged{ev: ev, local: true})
+		updateBase(ev.OccurredAt)
+		if ev.OffsetNS != 0 {
+			hasLocalOffset = true
+		}
+		if localAnchor.IsZero() && !ev.OccurredAt.IsZero() {
+			localAnchor = ev.OccurredAt.Add(-time.Duration(ev.OffsetNS))
+		}
 	}
 	for _, ev := range extra {
-		combined = append(combined, tagged{ev: ev, local: false})
+		updateBase(ev.OccurredAt)
+	}
+	if baseTime.IsZero() {
+		if !e.start.IsZero() {
+			baseTime = e.start.UTC()
+		} else {
+			baseTime = time.Now().UTC()
+		}
+	}
+	if localAnchor.IsZero() {
+		localAnchor = baseTime
+	}
+
+	combined := make([]tagged, 0, len(e.list)+len(extra))
+	for _, ev := range e.list {
+		st := ev.OccurredAt
+		if hasLocalOffset {
+			st = localAnchor.Add(time.Duration(ev.OffsetNS))
+		} else if st.IsZero() {
+			st = baseTime
+		}
+		combined = append(combined, tagged{ev: ev, local: true, sortTime: st})
+	}
+	for _, ev := range extra {
+		st := ev.OccurredAt
+		if st.IsZero() {
+			st = baseTime
+		}
+		combined = append(combined, tagged{ev: ev, local: false, sortTime: st})
 	}
 	sort.SliceStable(combined, func(i, j int) bool {
-		return combined[i].ev.OccurredAt.Before(combined[j].ev.OccurredAt)
+		return combined[i].sortTime.Before(combined[j].sortTime)
 	})
 
 	localSeqMap := make(map[uint64]uint64, len(e.list))
@@ -116,17 +164,20 @@ func (e *EventRecorder) Merge(extra []domain.Event) {
 	}
 
 	merged := make([]domain.Event, len(combined))
-	baseTime := combined[0].ev.OccurredAt
+	origin := combined[0].sortTime
 	var prevOffset int64
 	for i, item := range combined {
 		ev := item.ev
+		if ev.OccurredAt.IsZero() {
+			ev.OccurredAt = item.sortTime
+		}
 		if item.local && ev.ParentEventID != 0 {
 			ev.ParentEventID = localSeqMap[ev.ParentEventID]
 		} else if !item.local {
 			ev.ParentEventID = 0
 		}
 		ev.Sequence = uint64(i + 1)
-		off := ev.OccurredAt.Sub(baseTime).Nanoseconds()
+		off := item.sortTime.Sub(origin).Nanoseconds()
 		if off < prevOffset {
 			off = prevOffset
 		}
@@ -282,11 +333,17 @@ func buildDuplicateItemsFromReplay(cfg *config.Config, appBaseURL, runID string,
 		if method == "" {
 			method = cfg.Scenario.Request.Method
 		}
+		if err := config.ValidateHTTPMethod(fmt.Sprintf("requests_override[%d].method", i), method); err != nil {
+			return nil, 0, 0, err
+		}
 		reqPath := r.Path
 		if reqPath == "" {
 			reqPath = cfg.Scenario.Request.Path
 		}
 		if err := config.ValidateSafePath(fmt.Sprintf("requests_override[%d].path", i), reqPath); err != nil {
+			return nil, 0, 0, err
+		}
+		if err := config.ValidateRequestHeaders(fmt.Sprintf("requests_override[%d].headers", i), r.Headers); err != nil {
 			return nil, 0, 0, err
 		}
 		headers := buildReplayHeaders(r)
@@ -615,6 +672,7 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 	restartAfterCrash := cfg.Scenario.Recovery != nil && cfg.Scenario.Recovery.RestartApplication
 	var crashDone chan error
 	var crashApplied bool
+	var crashStarted atomic.Bool
 	var crashCancel context.CancelFunc
 	if lifecycleFault {
 		watchURL := mgr.PaymentProxyControlURL
@@ -630,6 +688,9 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 		faultAction := cfg.Scenario.Fault.Action
 		go func() {
 			applied, wErr := ctrl.WatchAndApply(watchCtx, watchURL, watchToken, faultAction, restartAfterCrash, func(comp, evType, corrID string, payload any) {
+				if evType == "crash_action_started" {
+					crashStarted.Store(true)
+				}
 				rec.Record(comp, evType, corrID, payload)
 			})
 			crashApplied = applied
@@ -716,6 +777,7 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 			Timeout:       15 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		}
+		defer httpClient.CloseIdleConnections()
 		var stickyHeaders map[string]string
 		for i := 1; i <= totalRequests; i++ {
 			method := cfg.Scenario.Request.Method
@@ -725,6 +787,11 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 			if len(opts.RequestsOverride) > 0 {
 				ov := opts.RequestsOverride[i-1]
 				if ov.Method != "" {
+					if err := config.ValidateHTTPMethod(fmt.Sprintf("requests_override[%d].method", i-1), ov.Method); err != nil {
+						_ = stopCrashWatcher()
+						collectAndCleanup()
+						return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, err)
+					}
 					method = ov.Method
 				}
 				if ov.Path != "" {
@@ -734,6 +801,11 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 						return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, err)
 					}
 					reqPath = ov.Path
+				}
+				if err := config.ValidateRequestHeaders(fmt.Sprintf("requests_override[%d].headers", i-1), ov.Headers); err != nil {
+					_ = stopCrashWatcher()
+					collectAndCleanup()
+					return finalizeReport(runCtx, cfg, report, rec, opts, imageDigest, err)
 				}
 				headers = buildReplayHeaders(ov)
 				idemKey = driver.HeaderValue(headers, "Idempotency-Key")
@@ -815,14 +887,9 @@ func Execute(ctx context.Context, cfg *config.Config, opts Options) (*domain.Run
 			}
 			report.Requests = append(report.Requests, rr)
 
-			// For postgres_proxy, DB commit occurrences happen within the first HTTP request.
-			triggerReqIdx := 1
-			if cfg.Scenario.Fault != nil && cfg.Scenario.Fault.Component == "payment_proxy" {
-				triggerReqIdx = cfg.Scenario.Fault.Occurrence
-			}
-			// Wait for the crash controller once the target attempt finishes,
-			// so the app crashes, restarts, and passes /ready before the retry request fires.
-			if lifecycleFault && i == triggerReqIdx && crashDone != nil {
+			// Wait for the crash controller once the proxy actually triggers the fault (avoiding
+			// blind stalls when earlier or overridden requests do not match fault.Match).
+			if lifecycleFault && crashStarted.Load() && crashDone != nil {
 				timer := time.NewTimer(crashWaitTimeout)
 				select {
 				case cErr := <-crashDone:

@@ -381,3 +381,65 @@ func TestBuildReplayHeadersSkipsPartialRedactedDSN(t *testing.T) {
 		t.Fatalf("expected valid header preserved, got %+v", got)
 	}
 }
+
+func TestEventRecorderMergeGuardsZeroAndKeepsLocalMonotonic(t *testing.T) {
+	t0 := time.Now().UTC()
+	rec := NewEventRecorder("run-zero", t0)
+	// Simulate wall-clock jumping backward on local event 2 while OffsetNS stays monotonic.
+	rec.list = []domain.Event{
+		{Sequence: 1, Component: "driver", Type: "a", OffsetNS: 1_000_000, OccurredAt: t0.Add(10 * time.Millisecond)},
+		{Sequence: 2, Component: "driver", Type: "b", OffsetNS: 2_000_000, OccurredAt: t0.Add(-10 * time.Millisecond)},
+	}
+	rec.Merge([]domain.Event{
+		{Sequence: 1, Component: "proxy", Type: "zero_ts"},
+	})
+	evs := rec.Events()
+	if len(evs) != 3 {
+		t.Fatalf("expected 3 events, got %d", len(evs))
+	}
+	for i, ev := range evs {
+		if ev.OccurredAt.IsZero() {
+			t.Fatalf("event %d has zero OccurredAt after merge: %+v", i, ev)
+		}
+		if i > 0 && ev.OffsetNS < evs[i-1].OffsetNS {
+			t.Fatalf("offsets not monotonic at %d: %+v", i, evs)
+		}
+	}
+	idxA, idxB := -1, -1
+	for i, ev := range evs {
+		if ev.Type == "a" {
+			idxA = i
+		}
+		if ev.Type == "b" {
+			idxB = i
+		}
+	}
+	if idxA >= idxB {
+		t.Fatalf("local monotonic order violated (a=%d b=%d): %+v", idxA, idxB, evs)
+	}
+}
+
+func TestBuildDuplicateItemsFromReplayRejectsBadMethodAndTransportHeader(t *testing.T) {
+	cfg := &config.Config{
+		Scenario: config.Scenario{
+			Type:        "duplicate",
+			Concurrency: &config.Concurrency{Requests: 2, Workers: 2},
+			Request:     config.RequestSpec{Method: "POST", Path: "/checkout"},
+		},
+	}
+	if _, _, _, err := buildDuplicateItemsFromReplay(cfg, "http://app", "r1", []replay.ReplayRequest{
+		{Index: 1, Method: "TRACE", Path: "/checkout"},
+	}); err == nil {
+		t.Fatal("expected invalid replay method rejection")
+	}
+	if _, _, _, err := buildDuplicateItemsFromReplay(cfg, "http://app", "r1", []replay.ReplayRequest{
+		{Index: 1, Method: "POST", Path: "/checkout", Headers: map[string]string{"Host": "evil.example"}},
+	}); err == nil {
+		t.Fatal("expected forbidden transport header rejection")
+	}
+	if _, _, _, err := buildDuplicateItemsFromReplay(cfg, "http://app", "r1", []replay.ReplayRequest{
+		{Index: 1, Method: "POST", Path: "/checkout", Headers: map[string]string{"X-Test": "a\r\nb"}},
+	}); err == nil {
+		t.Fatal("expected CRLF header rejection")
+	}
+}

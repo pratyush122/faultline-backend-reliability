@@ -53,3 +53,33 @@ func TestResourceLabels(t *testing.T) {
 		t.Fatalf("unexpected labels: %#v", labels)
 	}
 }
+
+func TestComputeNetworkTopology(t *testing.T) {
+	none := computeNetworkTopology(false, false)
+	if none.useBackend || !none.pgInternal || !none.payInternal {
+		t.Fatalf("unexpected none topology: %+v", none)
+	}
+	pgOnly := computeNetworkTopology(true, false)
+	if !pgOnly.useBackend || pgOnly.pgInternal || !pgOnly.pgBackend || !pgOnly.payInternal || !pgOnly.payBackend {
+		t.Fatalf("unexpected pg-only topology: %+v", pgOnly)
+	}
+	payOnly := computeNetworkTopology(false, true)
+	if !payOnly.useBackend || !payOnly.pgInternal || !payOnly.pgBackend || payOnly.payInternal || !payOnly.payBackend {
+		t.Fatalf("unexpected pay-only topology: %+v", payOnly)
+	}
+	both := computeNetworkTopology(true, true)
+	if !both.useBackend || both.pgInternal || !both.pgBackend || both.payInternal || !both.payBackend {
+		t.Fatalf("unexpected both topology: %+v", both)
+	}
+}
+
+func TestNewRandomTokenUnique(t *testing.T) {
+	a, err := newRandomToken()
+	if err != nil || len(a) != 64 {
+		t.Fatalf("unexpected token: len=%d err=%v", len(a), err)
+	}
+	b, err := newRandomToken()
+	if err != nil || a == b {
+		t.Fatalf("expected unique CSPRNG tokens, got a==b err=%v", err)
+	}
+}

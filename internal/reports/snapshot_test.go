@@ -34,7 +34,7 @@ func TestBuildAndWriteDemoSnapshotRedactsAllFieldsAndBundlesMultiple(t *testing.
 		Project:          "checkout-demo",
 		Scenario:         "duplicate-checkout",
 		ScenarioType:     "duplicate",
-		AppImage:         "faultline/checkout:buggy-race",
+		AppImage:         "registry.example/app:postgres://u:imgpass@db/x",
 		StartedAt:        time.Now().UTC(),
 		FinishedAt:       time.Now().UTC(),
 		Verdict:          domain.VerdictFail,
@@ -111,7 +111,7 @@ func TestBuildAndWriteDemoSnapshotRedactsAllFieldsAndBundlesMultiple(t *testing.
 	}
 	text := string(raw)
 	for _, secret := range []string{
-		"leak-me", "hidden-pw", "dsnpass", "infrapass", "corrpass",
+		"leak-me", "hidden-pw", "dsnpass", "infrapass", "corrpass", "imgpass",
 		"path-tok", "idemsecret", "reqpass", "actualpass", "invmsgpass",
 		"ev-secret", "evkwpass", "evcorrpass", "/home/runner/work", `secret-dir`,
 	} {
@@ -137,6 +137,10 @@ func TestWriteDemoSnapshotValidationAndPreservesPriorFileOnError(t *testing.T) {
 
 	badPath := filepath.Join(dir, "bad.json")
 	_ = os.WriteFile(badPath, []byte(`{not json`), 0o600)
+	unknownField := filepath.Join(dir, "unknown.json")
+	_ = os.WriteFile(unknownField, []byte(`{"schema_version":"1","run_id":"r-unk","extra":1}`), 0o600)
+	trailingJSON := filepath.Join(dir, "trailing.json")
+	_ = os.WriteFile(trailingJSON, []byte(`{"schema_version":"1","run_id":"r-tr"}{}`), 0o600)
 	missingID := writeTempReport(t, dir, "missing-id.json", &domain.RunReport{SchemaVersion: "1"})
 	badSchema := writeTempReport(t, dir, "bad-schema.json", &domain.RunReport{SchemaVersion: "2", RunID: "r-schema"})
 	valid := writeTempReport(t, dir, "valid.json", &domain.RunReport{SchemaVersion: "1", RunID: "r-dup"})
@@ -150,6 +154,8 @@ func TestWriteDemoSnapshotValidationAndPreservesPriorFileOnError(t *testing.T) {
 		{"empty reportPaths", outPath, nil},
 		{"nonexistent file", outPath, []string{filepath.Join(dir, "nope.json")}},
 		{"invalid json", outPath, []string{badPath}},
+		{"unknown field", outPath, []string{unknownField}},
+		{"trailing json", outPath, []string{trailingJSON}},
 		{"missing run_id", outPath, []string{missingID}},
 		{"unsupported schema_version", outPath, []string{badSchema}},
 		{"duplicate run_id", outPath, []string{valid, valid}},
