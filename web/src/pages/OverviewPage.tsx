@@ -10,8 +10,9 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { AlertTriangle, CheckCircle2, Clock, Layers } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Clock, GitCompareArrows, Layers } from 'lucide-react';
 import type { RunReport } from '../types';
+import { pickShowcaseDiffPair } from '../lib/diff';
 import { computeOverviewMetrics } from '../lib/metrics';
 import { formatDurationMS } from '../lib/format';
 import { ScenarioTypePill, VerdictBadge } from '../components/StatusBadge';
@@ -20,10 +21,17 @@ interface OverviewPageProps {
   runs: RunReport[];
   onSelectRun: (runId: string) => void;
   onViewAllRuns: () => void;
+  onOpenCompare?: (baselineId: string, targetId: string) => void;
 }
 
-export function OverviewPage({ runs, onSelectRun, onViewAllRuns }: OverviewPageProps) {
+export function OverviewPage({
+  runs,
+  onSelectRun,
+  onViewAllRuns,
+  onOpenCompare,
+}: OverviewPageProps) {
   const m = useMemo(() => computeOverviewMetrics(runs), [runs]);
+  const showcasePair = useMemo(() => pickShowcaseDiffPair(runs), [runs]);
   const recentFailures = useMemo(
     () =>
       runs
@@ -57,6 +65,35 @@ export function OverviewPage({ runs, onSelectRun, onViewAllRuns }: OverviewPageP
           Persistent-data invariant verification across smoke, crash, duplicate, and deploy failure scenarios.
         </p>
       </div>
+
+      {showcasePair && onOpenCompare && (
+        <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[#3B82F6]/35 bg-[#182235] px-4 py-3">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-semibold uppercase tracking-wide text-[#93C5FD]">
+                Side-by-side diff
+              </span>
+              <VerdictBadge verdict={showcasePair[0].verdict} />
+              <span className="text-xs text-[#94A3B8]" aria-hidden="true">
+                vs
+              </span>
+              <VerdictBadge verdict={showcasePair[1].verdict} />
+            </div>
+            <p className="mt-1 truncate text-sm text-[#CBD5E1]">
+              Compare <span className="font-mono text-[#F1F5F9]">{showcasePair[0].scenario}</span>{' '}
+              ({showcasePair[0].app_image} vs {showcasePair[1].app_image}) to inspect invariant regressions and timeline divergence.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onOpenCompare(showcasePair[0].run_id, showcasePair[1].run_id)}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#3B82F6] px-3.5 py-2 text-xs font-medium text-white transition hover:bg-[#2563EB]"
+          >
+            <GitCompareArrows className="h-3.5 w-3.5" />
+            Compare PASS vs FAIL
+          </button>
+        </div>
+      )}
 
       {/* KPI Cards */}
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">

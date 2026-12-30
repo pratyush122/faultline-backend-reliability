@@ -8,7 +8,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { ArrowLeft, Check, Copy, Download, Play, StopCircle } from 'lucide-react';
+import { ArrowLeft, Check, Copy, Download, Link2, Play, StopCircle } from 'lucide-react';
 import type { DataMode, RunReport } from '../types';
 import { buildReplayCommand, downloadJSON, formatDurationMS, formatTimestamp } from '../lib/format';
 import { ScenarioTypePill, VerdictBadge } from '../components/StatusBadge';
@@ -35,14 +35,19 @@ export function RunDetailsPage({
 }: RunDetailsPageProps) {
   const [tab, setTab] = useState<Tab>('timeline');
   const [copied, setCopied] = useState(false);
+  const [linkCopied, setLinkCopied] = useState(false);
   const [actionState, setActionState] = useState<{ ok: boolean; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
+  const linkCopyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     return () => {
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
+      }
+      if (linkCopyTimerRef.current !== null) {
+        window.clearTimeout(linkCopyTimerRef.current);
       }
     };
   }, []);
@@ -52,8 +57,13 @@ export function RunDetailsPage({
       window.clearTimeout(copyTimerRef.current);
       copyTimerRef.current = null;
     }
+    if (linkCopyTimerRef.current !== null) {
+      window.clearTimeout(linkCopyTimerRef.current);
+      linkCopyTimerRef.current = null;
+    }
     setTab('timeline');
     setCopied(false);
+    setLinkCopied(false);
     setActionState(null);
   }, [run.run_id]);
 
@@ -74,6 +84,26 @@ export function RunDetailsPage({
       setActionState({
         ok: false,
         text: 'Clipboard unavailable — copy manually from the Replay tab.',
+      });
+    }
+  }
+
+  async function handleCopyLink() {
+    const permalink = `${window.location.origin}${window.location.pathname}?run=${encodeURIComponent(run.run_id)}`;
+    try {
+      await navigator.clipboard.writeText(permalink);
+      setLinkCopied(true);
+      if (linkCopyTimerRef.current !== null) {
+        window.clearTimeout(linkCopyTimerRef.current);
+      }
+      linkCopyTimerRef.current = window.setTimeout(() => {
+        linkCopyTimerRef.current = null;
+        setLinkCopied(false);
+      }, 1800);
+    } catch {
+      setActionState({
+        ok: false,
+        text: 'Clipboard unavailable — copy the URL from your browser address bar.',
       });
     }
   }
@@ -140,6 +170,18 @@ export function RunDetailsPage({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleCopyLink}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#293548] bg-[#0B1020] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#3B82F6] hover:text-white"
+            >
+              {linkCopied ? (
+                <Check className="h-3.5 w-3.5 text-[#4ADE80]" />
+              ) : (
+                <Link2 className="h-3.5 w-3.5" />
+              )}
+              {linkCopied ? 'Link copied' : 'Copy link'}
+            </button>
             <button
               type="button"
               onClick={handleCopy}
