@@ -57,6 +57,9 @@ jobs:
           test -f dist/demo-snapshot.json
           jq -e '.schema_version == "1" and (.runs | length) == 20 and ([.runs[] | select(.verdict == "PASS")] | length) == 11 and ([.runs[] | select(.verdict == "FAIL")] | length) == 9' dist/demo-snapshot.json
           rc=0
+          grep -qi 'local_dev_only' dist/demo-snapshot.json || rc=$?
+          test "$rc" -eq 1
+          rc=0
           grep -rnE 'dangerouslySetInnerHTML|innerHTML|outerHTML|document\.write|\beval\(|new[[:space:]]+Function' index.html src/ || rc=$?
           test "$rc" -eq 1
           rc=0

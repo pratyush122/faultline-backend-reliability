@@ -38,13 +38,25 @@ jobs:
       - name: Install dependencies
         run: npm ci --no-audit --no-fund
 
+      - name: Typecheck & run unit tests
+        run: npm run typecheck && npm test
+
       - name: Build static dashboard
         run: npm run build
 
-      - name: Verify snapshot asset
+      - name: Verify snapshot & security checks
         run: |
           test -f dist/demo-snapshot.json
           jq -e '.schema_version == "1" and (.runs | length) >= 1' dist/demo-snapshot.json
+          rc=0
+          grep -qi 'local_dev_only' dist/demo-snapshot.json || rc=$?
+          test "$rc" -eq 1
+          rc=0
+          grep -rnE 'dangerouslySetInnerHTML|innerHTML|outerHTML|document\.write|\beval\(|new[[:space:]]+Function' index.html src/ || rc=$?
+          test "$rc" -eq 1
+          rc=0
+          grep -rnE 'ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|AKIA[0-9A-Z]{16}|BEGIN[[:space:]][A-Z]*[[:space:]]*PRIVATE[[:space:]]KEY|"Authorization"[[:space:]]*:[[:space:]]*"Bearer[[:space:]]+[^"]{8,}"|Authorization:[[:space:]]*Bearer[[:space:]]+[A-Za-z0-9._-]{8,}|postgres(ql)?://[^"'"'"'[:space:]]+:[^"'"'"'[:space:]]+@' public/ src/ dist/ || rc=$?
+          test "$rc" -eq 1
 
       - name: Configure GitHub Pages
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0

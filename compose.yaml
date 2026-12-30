@@ -115,6 +115,8 @@ services:
       - "--config.file=/etc/prometheus/prometheus.yml"
       - "--storage.tsdb.path=/prometheus"
       - "--storage.tsdb.retention.time=24h"
+    # On Linux, host.docker.internal maps to the Docker bridge gateway (typically 172.17.0.1),
+    # not host loopback 127.0.0.1. See docs/deployment.md for Prometheus scrape options.
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

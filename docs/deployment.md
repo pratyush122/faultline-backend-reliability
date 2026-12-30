@@ -6,7 +6,7 @@ Faultline supports deployment profiles ranging from **$0 public demos** to **har
 
 - **Host:** GitHub Pages (`actions/deploy-pages` via `.github/workflows/pages.yml`, HTTPS enforced).
 - **Data:** Real CI-captured `report.json` runs exported with `faultline snapshot`.
-- **CI:** GitHub Actions standard Linux runners execute Docker sandboxes, fuzzing, Playwright UI checks, and cross-platform releases (`linux/amd64`, `linux/arm64`, `windows/amd64`, `darwin/*`).
+- **CI:** GitHub Actions standard Linux runners execute Docker sandboxes, fuzzing, Playwright UI checks, and cross-platform releases (`linux/amd64`, `linux/arm64`, `windows/amd64`).
 
 ## 2. Interactive Browser Workspace ($0 Free Tier)
 
@@ -32,6 +32,8 @@ go run ./cmd/api -cors-origins http://127.0.0.1:5173
 ```
 
 Exported spans link each `faultline.run` root span to `driver.request_sent` HTTP calls, `payment_proxy` / `postgres_proxy` faults (`C05`/`C06`), `fault-engine` crash/recovery events, and `checker` invariant evaluations — without giving sandboxed target containers outbound network egress.
+
+> **Linux Prometheus scrape note:** `configs/observability/prometheus.yml` scrapes `host.docker.internal:8080`. On Docker Desktop (Windows/macOS) this reaches host loopback, but on **Linux Docker Engine** `host.docker.internal` resolves to the Docker bridge gateway (typically `172.17.0.1`), not `127.0.0.1`. On Linux, either bind `cmd/api` to a firewalled internal interface (`-listen 172.17.0.1:8080`) or run the API container on the same Docker network as Prometheus and update the scrape target accordingly.
 
 For temporary live interview demos over HTTPS, tunnel `api` + `web` with `cloudflared` quick tunnels (use polling/WebSockets instead of SSE).
 

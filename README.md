@@ -17,57 +17,73 @@
 [![Release](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/release.yml/badge.svg)](https://github.com/pratyush122/faultline-backend-reliability/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**Crash-test your backend before production does.** · **[Live Dashboard Demo →](https://pratyush122.github.io/faultline-backend-reliability/)**
+**Crash-test your backend before production does.**
+Faultline injects real production failures — dropped payment responses, ambiguous PostgreSQL commits, container crashes, concurrent duplicate bursts, and abrupt `SIGTERM`/`SIGKILL` shutdowns — and **proves whether persistent business data stayed correct**.
 
-Faultline is a language-independent, data-aware backend reliability testing platform that deliberately injects production-style failures (crashes, lost payment responses, ambiguous PostgreSQL commits, concurrent duplicate requests, abrupt restarts/shutdowns) and verifies whether persistent business data remains correct.
-
-> A server crashing is not automatically a test failure. A server crashing and permanently losing an order, duplicating a payment, or corrupting inventory is a test failure.
+**[Explore Live Dashboard (20 Real CI Runs) →](https://pratyush122.github.io/faultline-backend-reliability/)** · **[Watch 69s Walkthrough (MP4)](docs/media/faultline-demo.mp4)** · **[Planned v1.2 Roadmap](docs/roadmap-modern-features.md)** · **[Resume & Showcase Kit](docs/showcase.md)**
 
 ![Faultline live dashboard walkthrough](docs/media/faultline-demo.gif)
 
-*[Watch the full 69-second walkthrough video (MP4)](docs/media/faultline-demo.mp4) · [Resume, LinkedIn & Codespaces showcase kit](docs/showcase.md) · [Oracle ARM64 deploy bundle](deploy/oracle-arm64/README.md)*
+> **Core principle:** A server crashing is not automatically a test failure. A server crashing and permanently losing an order, duplicating a charge, or overselling inventory is a test failure.
 
 ---
 
-## Status
+## Why Faultline (`v1.1.0`)
 
-**Current release:** **`v1.1.0`** — End-to-end backend reliability testing platform with OpenTelemetry trace export (`--profile observability` Tempo/Prometheus/Grafana), schema-derived human-approved read-only SQL invariants, GitHub App RS256 JWT auto-rotation, OIDC JWT RBAC auth, and fail-closed `gVisor` / `Kata` / `Firecracker` sandbox runtime support — alongside all 12 core phases and the live React dashboard on GitHub Pages.
+| Capability | What Ships in `v1.1.0` |
+| --- | --- |
+| **Language-independent sandbox** | Tests any containerized backend inside an isolated `internal: true` Docker network (`cap_drop: ["ALL"]`, `no-new-privileges`, non-root, fail-closed `gVisor` / `Kata` / `Firecracker` worker runtime profiles) |
+| **HTTP payment fault proxy** | Injects `drop_response`, `close_connection`, `synthetic_http_error` (e.g. `504`), and `hold_for_trigger` between your app and external payment APIs |
+| **PostgreSQL 18 / Protocol 3.2 proxy** | Wire-level `pgproto3` proxy with `C05` (`before_commit`) and `C06` (`after_commit_before_ack`) fault suppression and `psycopg` v3 / `asyncpg` compatibility |
+| **Crash, concurrency & deploy engines** | Barrier-synchronized duplicate requests (`10` simultaneous buyers), mid-checkout crashes, and `SIGTERM` vs. `SIGKILL` / `OOMKilled` / readiness-gap deploy telemetry |
+| **Read-only invariant verification** | Dedicated read-only PG role (`default_transaction_read_only = on`, `5s` timeout) producing `PASS` / `FAIL` / `INCONCLUSIVE` / `ERROR` / `SKIPPED` plus human-approved schema-derived SQL invariant candidates |
+| **Replay & delta debugging** | Digest-pinned replay (`exact_boundary` and honest `m/k` best-effort concurrency replay) + causal-preserving `ddmin` minimization (e.g. `10` requests → `2`) |
+| **Control plane, auth & observability** | Go REST API, PostgreSQL `SKIP LOCKED` queue with monotonic fence tokens, OIDC JWT RBAC, GitHub App RS256 JWT rotation, OTel → Tempo / Prometheus / Grafana (`--profile observability`), 7 Go fuzz targets, and SHA-pinned workflows |
+| **Cross-platform releases** | GitHub Releases publishes `linux/amd64`, `linux/arm64`, and `windows/amd64` binaries (`faultline`, `api`, `worker`, `httpproxy`, `pgproxy`) with SHA-256 checksums |
 
-See [Roadmap](#roadmap), [docs/deployment.md](docs/deployment.md) for deployment tiers (`$0` GitHub Pages through microVM production clusters), and [docs/demo.md](docs/demo.md) for the 5-minute walkthrough.
+The live GitHub Pages dashboard runs completely free in **static CI snapshot mode** from **20 real CI-captured runs** (**11 `PASS` · 9 `FAIL`**) — zero mock data, zero credit card required.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    CLI["CLI / REST API / Queue (Go)"] --> Runner["Execution Runner (Docker SDK)"]
+    subgraph Sandbox["Isolated internal: true Network (faultline-run-uuid)"]
+        Driver["Traffic & Barrier Driver"] --> HTTPProxy["HTTP Fault Proxy"]
+        HTTPProxy --> App["Target App (Any Language)"]
+        App --> PayProxy["Payment Fault Proxy"]
+        PayProxy --> PayAPI["Durable Payment Ledger"]
+        App --> PGProxy["PostgreSQL 18 Wire Proxy"]
+        PGProxy --> DB["PostgreSQL 18"]
+    end
+    Runner --> Sandbox
+    Runner --> Checker["Read-Only Invariant Checker"]
+    Checker --> Output["Reports + Replay YAML + Monotonic Timeline"]
+```
+
+Control-plane metadata and target application databases remain strictly separated, and target containers never receive Docker sockets or host credentials. See [docs/architecture.md](docs/architecture.md) and [docs/threat-model.md](docs/threat-model.md).
 
 ---
 
 ## How Faultline Compares
 
-| Tool | Focus | Difference from Faultline |
+| Tool | Focus & Model | Key Difference vs. Faultline |
 | --- | --- | --- |
-| **PgLoom** (`Voskan/pgloom`) | PostgreSQL wire-protocol interleaving exploration | No HTTP/payment proxy, container crash/restart, deploy testing, or cross-system ledger reconciliation |
-| **ResilienceCheck** (`kirilkirkov/node-resilience-check`) | Node.js static/runtime resilience audit | Node.js-specific rather than language-independent data-invariant verification |
-| **Toxiproxy** | TCP network chaos proxy | Unaware of PostgreSQL transaction/commit boundaries or persistent business invariants |
-| **Jepsen** | Distributed database cluster linearizability | Targets multi-node DB clusters rather than single-service app invariants |
-| **Antithesis** | Commercial deterministic hypervisor | Enterprise proprietary platform vs. open-source local/CI developer workflow |
+| **Antithesis** | Commercial deterministic hypervisor ($2,999/mo Teams) | Proprietary instruction-level determinism vs. MIT / $0 container & proxy testing (Faultline is **not** a deterministic hypervisor) |
+| **FoundationDB DST / TigerBeetle VOPR / MadSim** | In-process deterministic async simulation (OSS) | Requires writing apps on a simulation runtime; Faultline tests unmodified black-box containers (**not** seed-deterministic thread scheduling) |
+| **PgLoom** (`Voskan/pgloom`) | Rust PG v3 proxy for systematic tx interleaving gates | Lacks HTTP/payment proxy, crash/`SIGTERM` deploy tests, ledger reconciliation, `ddmin`, and dashboard. *Gap: Faultline does not yet have a systematic multi-session SQL interleaving gate — planned in `v1.2.0`.* |
+| **Jepsen** | Multi-node distributed DB linearizability (Clojure) | Targets DB cluster internals rather than single-service app business invariants & CI ledger reconciliation |
+| **ResilienceCheck** (`kirilkirkov/node-resilience-check`) | Node.js/TS runtime resilience CLI | Language-specific (Node/TS) vs. language-independent Docker + PG wire-protocol invariants |
+| **Toxiproxy** | TCP network chaos proxy (Go, MIT) | Unaware of PG commit boundaries, HTTP correlation, crash orchestration, or SQL invariants |
+| **Chaos Mesh** | Kubernetes CRD chaos operator (CNCF) | Requires K8s; lacks app-level payment/DB ledger invariants and `ddmin` minimization |
+| **Steadybit** | Commercial enterprise chaos SaaS (~$995/mo Starter) | Paid governance platform vs. $0 MIT CI tool focused on persistent-data correctness |
+| **Keploy** | eBPF traffic capture into mocks/regression tests | Records happy-path mocks vs. actively injecting crashes/drops and verifying DB state |
+| **Schemathesis** | OpenAPI/GraphQL/gRPC property-based fuzzing | Checks API contract/500 compliance rather than crash recovery or commit-ack ambiguity |
+| **Testcontainers** | Ephemeral Docker dependency lifecycle | Complementary test provisioning; lacks fault proxies, read-only invariant engine, and replay UI |
 
----
-
-## Architecture Overview
-
-```mermaid
-flowchart LR
-    CLI["CLI / Control Plane (Go)"] --> Runner["Execution Plane (Docker Sandbox)"]
-    subgraph Sandbox["Isolated internal: true Network (faultline-run-uuid)"]
-        Driver["Traffic Driver"] --> HTTPProxy["HTTP Fault Proxy"]
-        HTTPProxy --> App["Target App (Any Language)"]
-        App --> PayProxy["Payment Fault Proxy"]
-        PayProxy --> PayAPI["Fake Payment Ledger"]
-        App --> PGProxy["PostgreSQL Wire Proxy"]
-        PGProxy --> DB["PostgreSQL 18"]
-    end
-    Runner --> Sandbox
-    Runner --> Checker["Read-Only Invariant Checker"]
-    Checker --> Report["Reports + Replay Artifact (JSON / HTML / MD)"]
-```
-
-Control-plane metadata and target application databases remain strictly separated. See [docs/architecture.md](docs/architecture.md) and [docs/threat-model.md](docs/threat-model.md).
+Full verified matrix & references: [docs/roadmap-modern-features.md](docs/roadmap-modern-features.md).
 
 ---
 
@@ -76,13 +92,13 @@ Control-plane metadata and target application databases remain strictly separate
 Requirements: **Go 1.27+** (Docker is required for `faultline run`; unit tests run without Docker).
 
 ```powershell
-# Inspect environment and prerequisites
+# Inspect local environment and prerequisites
 go run ./cmd/faultline doctor
 
-# Print version info
+# Print version
 go run ./cmd/faultline version
 
-# Validate example configurations against JSON Schema + security rules
+# Validate all 10 example scenarios against JSON Schema + security rules
 go run ./cmd/faultline validate configs/examples/basic-checkout.yaml
 go run ./cmd/faultline validate configs/examples/payment-response-dropped.yaml
 go run ./cmd/faultline validate configs/examples/crash-after-payment.yaml
@@ -100,14 +116,12 @@ go test -race -count=1 ./...
 
 ---
 
-## Zero-Cost ($0) Demo Strategy
+## Zero-Cost ($0) Demo Options
 
-Faultline is built to run and showcase completely free with zero credit card required:
-
-- **GitHub Actions** (public repository: unlimited standard Linux runners with Docker) runs real integration sandboxes and captures real traces/replay artifacts.
-- **GitHub Pages** (deployed via `actions/deploy-pages`) hosts the React dashboard in `static-demo` mode loaded from 20 real CI-captured run snapshots: [https://pratyush122.github.io/faultline-backend-reliability/](https://pratyush122.github.io/faultline-backend-reliability/) (enabled by `.github/workflows/pages.yml`).
-- **Local Docker Compose + `cloudflared` quick tunnel** supports free temporary live interview demos (polling/WebSockets instead of SSE).
-- **GitHub Codespaces** ([.devcontainer/devcontainer.json](.devcontainer/devcontainer.json)) supports free browser-based runs.
+- **Live GitHub Pages Dashboard** (`actions/deploy-pages`): [pratyush122.github.io/faultline-backend-reliability](https://pratyush122.github.io/faultline-backend-reliability/)
+- **GitHub Actions** (public repo, free standard Linux runners with Docker): runs real E2E sandboxes, fuzz smoke tests, and Playwright UI verification.
+- **GitHub Codespaces** ([.devcontainer/devcontainer.json](.devcontainer/devcontainer.json)): browser-based workspace for running Go tests and Docker sandboxes.
+- **Optional Local Observability / Live Backend**: `docker compose --profile observability up -d` or [deploy/oracle-arm64/README.md](deploy/oracle-arm64/README.md).
 
 ---
 
@@ -115,7 +129,7 @@ Faultline is built to run and showcase completely free with zero credit card req
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Success / all required checks passed |
+| `0` | Success / all required invariants passed |
 | `1` | Application invariant failed |
 | `2` | Invalid configuration or CLI usage |
 | `3` | Infrastructure or environment error |
@@ -124,43 +138,38 @@ Faultline is built to run and showcase completely free with zero credit card req
 
 ---
 
-## Roadmap
+## Completed Phases & Planned Roadmap
 
 | Phase | Scope | Status |
 | --- | --- | --- |
-| 0 | Foundation (schema, CLI skeleton, logger/redaction, Compose PG 18, CI, docs) | **Done (CI green)** |
-| 1 | Demo FastAPI checkout (`psycopg` v3) + fake payment ledger + buggy/correct variants | **Done (CI green)** |
+| 0 | Foundation (JSON Schema, CLI skeleton, logger/redaction, Compose PG 18, CI) | **Done (CI green)** |
+| 1 | Demo FastAPI checkout (`psycopg` v3) + durable payment ledger + buggy/correct variants | **Done (CI green)** |
 | 2 | Docker SDK sandbox runner & read-only invariant checker | **Done (E2E green)** |
 | 3 | HTTP fault proxy & payment response suppression | **Done (E2E green)** |
 | 4 | Crash engine & monotonic event timeline | **Done (E2E green)** |
-| 5 | Duplicate-request engine (barrier concurrency) + static trace snapshot export | **Done (E2E green)** |
+| 5 | Duplicate-request engine (barrier concurrency) + static snapshot export | **Done (E2E green)** |
 | 6 | PostgreSQL 18 / Protocol 3.2 proxy & commit-ack suppression (`C05`/`C06`) | **Done (E2E green)** |
 | 7 | Digest-pinned replay & causal-preserving delta debugging (`ddmin`) | **Done (E2E green)** |
-| 8 | Deploy & graceful-shutdown testing (`SIGTERM` vs `SIGKILL`) | **Done (E2E green)** |
+| 8 | Deploy & graceful-shutdown testing (`SIGTERM` vs. `SIGKILL`) | **Done (E2E green)** |
 | 9 | Control-plane REST API & PostgreSQL `SKIP LOCKED` job queue | **Done (E2E green)** |
 | 10 | React dashboard (`live` API + `static-demo` GitHub Pages mode) | **Done (Playwright & Pages live)** |
-| 11 | GitHub PR integration & `.devcontainer` | **Done (10/10 CI/E2E green)** |
-| 12 | Hardening (rate limits, audit logs, fuzz tests, `security.yml`, `release.yml`, demo guide) | **Done (`v1.0.2` — all CI/E2E/Security/Fuzz green)** |
-| 13 | Observability (OTel traces + Tempo/Prometheus/Grafana), human-approved SQL invariants, GitHub App JWT rotation, OIDC RBAC, `gVisor`/`Kata`/`Firecracker` runtimes | **Done (`v1.1.0`)** |
+| 11 | GitHub PR integration & `.devcontainer` | **Done (E2E green)** |
+| 12 | Hardening (rate limits, audit logs, 7 fuzz targets, `security.yml`, `release.yml`) | **Done (`v1.0.2`)** |
+| 13 | Observability (OTel/Tempo/Prometheus/Grafana), human-approved SQL invariants, GitHub App JWT rotation, OIDC RBAC, `gVisor`/`Kata`/`Firecracker` profiles | **Done (`v1.1.0`)** |
+| **Next** | Reusable `action.yml` + SARIF export, side-by-side Buggy vs. Correct swimlane diff, `pgproxy` 2-session interleaving gate ("PgLoom-lite"), `retry_storm`, read-only `faultline mcp` | **Planned** ([full roadmap](docs/roadmap-modern-features.md)) |
 
 ---
 
 ## Documentation
 
-- [AGENTS.md](AGENTS.md) — Engineering constraints & instructions for developers and IDEs
-- [docs/setup-log.md](docs/setup-log.md) — Chronological machine setup & command verification log
-- [docs/api.md](docs/api.md) — Control-plane REST API v1 contract & auth model
-- [docs/phases/phase-10.md](docs/phases/phase-10.md) — Dashboard architecture, data modes, and verification notes
-- [docs/deployment.md](docs/deployment.md) — Deployment guide (`$0` Pages, Compose observability, VPS + OIDC/GitHub App, microVM workers)
-- [docs/showcase.md](docs/showcase.md) — Ready-to-use resume bullets, LinkedIn post, and Codespaces walkthrough
-- [docs/demo.md](docs/demo.md) — 5-minute $0 interview demo walkthrough (live Pages + local Docker)
-- [docs/phases/phase-11.md](docs/phases/phase-11.md) — GitHub webhooks, secure PR reporting workflow, and Codespaces devcontainer
-- [docs/phases/phase-12.md](docs/phases/phase-12.md) — v1.0.0 hardening, fuzzing, security audit, and release workflow
-- [docs/architecture.md](docs/architecture.md) — System boundaries, components, and invariants
-- [docs/threat-model.md](docs/threat-model.md) — Sandbox security model & trust boundaries
-- [docs/configuration.md](docs/configuration.md) — v1 YAML configuration contract
-- [docs/blueprint-review.md](docs/blueprint-review.md) — Pre-implementation research & design audit
-- [docs/decisions/0001-architecture-and-build-order.md](docs/decisions/0001-architecture-and-build-order.md) — Architecture Decision Record
+- [docs/demo.md](docs/demo.md) — 5-minute $0 walkthrough (live Pages + local Docker)
+- [docs/showcase.md](docs/showcase.md) — Resume bullets, LinkedIn post & Codespaces kit
+- [docs/roadmap-modern-features.md](docs/roadmap-modern-features.md) — Competitive analysis & planned `v1.2.0`+ features
+- [docs/deployment.md](docs/deployment.md) — `$0` Pages, Compose observability, VPS (OIDC/GitHub App), and microVM workers
+- [docs/architecture.md](docs/architecture.md) · [docs/threat-model.md](docs/threat-model.md) · [docs/api.md](docs/api.md) · [docs/configuration.md](docs/configuration.md)
+- [docs/blueprint-review.md](docs/blueprint-review.md) · [docs/decisions/0001-architecture-and-build-order.md](docs/decisions/0001-architecture-and-build-order.md)
+- [docs/phases/phase-10.md](docs/phases/phase-10.md) · [docs/phases/phase-11.md](docs/phases/phase-11.md) · [docs/phases/phase-12.md](docs/phases/phase-12.md)
+- [AGENTS.md](AGENTS.md) · [docs/setup-log.md](docs/setup-log.md)
 
 ---
 

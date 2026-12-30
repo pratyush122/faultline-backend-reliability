@@ -10,7 +10,7 @@ Use this bundle only if you later want a live hosted control plane + Grafana/Tem
 
 - [`Caddyfile`](Caddyfile) — automatic HTTPS reverse proxy in front of `faultline-api` (`:8080`)
 - [`compose.vps.yaml`](compose.vps.yaml) — PostgreSQL 18 + Tempo + Prometheus + Grafana bound to `127.0.0.1`
-- [`install.sh`](install.sh) — downloads & SHA-256-verifies `v1.1.0` `linux/arm64` binaries into `/opt/faultline`
+- [`install.sh`](install.sh) — downloads & SHA-256-verifies `v1.1.0` `linux/arm64` binaries (`faultline`, `faultline-api`, `faultline-worker`, `faultline-httpproxy`, `faultline-pgproxy`) into `/opt/faultline`
 
 ## Quick Start (Ubuntu 24.04 ARM64 VM)
 
@@ -45,11 +45,14 @@ sudo chmod 600 /etc/faultline/faultline.env
 docker compose -f compose.vps.yaml up -d
 
 # 5. Run API + worker (or register as systemd units)
+# Note: Prometheus in Docker on Linux resolves host.docker.internal to the bridge gateway (typically 172.17.0.1),
+# not 127.0.0.1. To scrape /metrics from Prometheus, bind a firewalled internal interface (e.g. 172.17.0.1:8080)
+# or run faultline-api on the Compose Docker network.
 set -a && source /etc/faultline/faultline.env && set +a
 /opt/faultline/faultline-api -listen 127.0.0.1:8080 -artifact-dir /var/lib/faultline/artifacts &
 /opt/faultline/faultline-worker -id oci-arm64-worker -artifact-dir /var/lib/faultline/artifacts -runtime docker &
 
-# 6. Update API_DOMAIN in Caddyfile and start Caddy for automatic TLS
+# 6. Replace faultline-api.example.com in Caddyfile with your domain and start Caddy for automatic TLS
 sudo caddy run --config ./Caddyfile
 ```
 

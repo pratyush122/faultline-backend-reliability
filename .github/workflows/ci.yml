@@ -38,6 +38,12 @@ jobs:
       - name: Build CLI binary
         run: go build -o bin/faultline ./cmd/faultline
 
+      - name: Validate Compose files
+        run: |
+          docker compose -f compose.yaml config --quiet
+          POSTGRES_PASSWORD=ci-validate-only GRAFANA_ADMIN_PASSWORD=ci-validate-only \
+            docker compose -f deploy/oracle-arm64/compose.vps.yaml config --quiet
+
       - name: Validate example configs
         run: |
           ./bin/faultline version

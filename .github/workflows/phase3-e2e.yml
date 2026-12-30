@@ -112,16 +112,16 @@ jobs:
 
       - name: Verify control port :19001 is unreachable from target app network
         run: |
+          trap 'docker rm -f test-proxy 2>/dev/null || true; docker network rm test-iso-net test-mgmt-net 2>/dev/null || true' EXIT
           docker network create --internal test-iso-net
           docker network create test-mgmt-net
           docker run -d --name test-proxy --network test-iso-net --network-alias payment-proxy \
             -e FAULTLINE_CONTROL_TOKEN=tok-check \
             faultline/httpproxy:local -listen :8080 -control :19001 -control-bind-mgmt -upstream http://127.0.0.1:8001
           docker network connect test-mgmt-net test-proxy
-          trap 'docker rm -f test-proxy 2>/dev/null || true; docker network rm test-iso-net test-mgmt-net 2>/dev/null || true' EXIT
           sleep 1
           # Must fail with a connection error (URLError), NOT 200 and NOT HTTP 401/HTTPError.
-          docker run --rm --network test-iso-net python:3.12-slim python - <<'PY'
+          docker run --rm -i --network test-iso-net python:3.12-slim python - <<'PY'
           import sys, urllib.error, urllib.request
           req = urllib.request.Request("http://payment-proxy:19001/events", headers={"Authorization": "Bearer tok-check"})
           try:
@@ -141,7 +141,7 @@ jobs:
         run: |
           LEAKED_C="$(docker ps -aq --filter label=faultline.managed=true)"
           LEAKED_N="$(docker network ls -q --filter label=faultline.managed=true)"
-          ./bin/faultline cleanup
+          [ -x ./bin/faultline ] && ./bin/faultline cleanup || true
           test -z "$LEAKED_C"
           test -z "$LEAKED_N"
 

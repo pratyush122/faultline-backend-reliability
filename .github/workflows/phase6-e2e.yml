@@ -95,6 +95,9 @@ jobs:
 
       - name: Test psycopg v3 + asyncpg Protocol 3.2 compatibility against PG 18
         run: |
+          PGP1=""
+          PGP2=""
+          trap 'kill $PGP1 $PGP2 2>/dev/null || true; docker rm -f pg18-compat 2>/dev/null || true' EXIT
           python -m pip install --upgrade "psycopg[binary]" asyncpg
           docker run -d --name pg18-compat -p 127.0.0.1:15432:5432 \
             -e POSTGRES_USER=compat \
@@ -119,7 +122,6 @@ jobs:
             -upstream 127.0.0.1:15432 -run-id compat-c06 \
             -rules '[{"id":"apg-c06","event":"after_commit_before_ack","action":"close_connection","occurrence":1}]' &
           PGP2=$!
-          trap 'kill $PGP1 $PGP2 2>/dev/null || true; docker rm -f pg18-compat 2>/dev/null || true' EXIT
           proxy_ready=0
           for i in $(seq 1 20); do
             if curl -sf -H "Authorization: Bearer compat-tok-1" http://127.0.0.1:19102/health >/dev/null && \
@@ -186,16 +188,16 @@ jobs:
 
       - name: Verify pgproxy control port :19002 is unreachable from target app network
         run: |
+          trap 'docker rm -f test-pgproxy 2>/dev/null || true; docker network rm test-pg-iso test-pg-mgmt 2>/dev/null || true' EXIT
           docker network create --internal test-pg-iso
           docker network create test-pg-mgmt
           docker run -d --name test-pgproxy --network test-pg-iso --network-alias postgres-proxy \
             -e FAULTLINE_CONTROL_TOKEN=tok-check \
             faultline/pgproxy:local -listen :5432 -control :19002 -control-bind-mgmt -upstream 127.0.0.1:5432
           docker network connect test-pg-mgmt test-pgproxy
-          trap 'docker rm -f test-pgproxy 2>/dev/null || true; docker network rm test-pg-iso test-pg-mgmt 2>/dev/null || true' EXIT
           sleep 1
           # Must fail with a connection error (URLError), NOT succeed and NOT return HTTP 401/HTTPError.
-          docker run --rm --network test-pg-iso python:3.12-slim python - <<'PY'
+          docker run --rm -i --network test-pg-iso python:3.12-slim python - <<'PY'
           import sys, urllib.error, urllib.request
           req = urllib.request.Request("http://postgres-proxy:19002/events", headers={"Authorization": "Bearer tok-check"})
           try:
@@ -215,7 +217,7 @@ jobs:
         run: |
           LEAK_C="$(docker ps -aq --filter label=faultline.managed=true)"
           LEAK_N="$(docker network ls -q --filter label=faultline.managed=true)"
-          ./bin/faultline cleanup
+          [ -x ./bin/faultline ] && ./bin/faultline cleanup || true
           test -z "$LEAK_C"
           test -z "$LEAK_N"
 

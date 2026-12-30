@@ -8,8 +8,8 @@ foreach ($p in @('bin', 'coverage.txt', 'coverage.html')) {
   }
 }
 
-if (Get-Command docker -ErrorAction SilentlyContinue) {
+if ((Get-Command docker -ErrorAction SilentlyContinue) -and (Get-Command go -ErrorAction SilentlyContinue)) {
   go run ./cmd/faultline cleanup
 } else {
-  Write-Host "Docker not installed; skipping container cleanup."
+  Write-Host "Docker or Go not installed; skipping container cleanup."
 }

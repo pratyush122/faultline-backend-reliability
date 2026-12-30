@@ -153,7 +153,7 @@ jobs:
         run: |
           LEAKED_C="$(docker ps -aq --filter label=faultline.managed=true)"
           LEAKED_N="$(docker network ls -q --filter label=faultline.managed=true)"
-          ./bin/faultline cleanup
+          [ -x ./bin/faultline ] && ./bin/faultline cleanup || true
           test -z "$LEAKED_C"
           test -z "$LEAKED_N"
 

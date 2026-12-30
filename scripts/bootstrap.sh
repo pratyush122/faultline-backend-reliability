@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-echo "Checking Faultline Phase 0 prerequisites..."
+echo "Checking Faultline prerequisites..."
 go version
 git --version
 

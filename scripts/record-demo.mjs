@@ -1,13 +1,19 @@
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const REPO_ROOT = path.resolve(__dirname, '..');
 
 const require = createRequire(import.meta.url);
-const { chromium } = require(path.resolve('web/node_modules/@playwright/test'));
+const { chromium } = require(path.join(REPO_ROOT, 'web', 'node_modules', '@playwright', 'test'));
 
 const LIVE_URL =
   process.env.FAULTLINE_DEMO_URL || 'https://pratyush122.github.io/faultline-backend-reliability/';
-const OUT_DIR = process.env.DEMO_FRAME_DIR || 'D:\\tmp\\faultline-demo-frames';
+const OUT_DIR = process.env.DEMO_FRAME_DIR || path.join(os.tmpdir(), 'faultline-demo-frames');
 fs.rmSync(OUT_DIR, { recursive: true, force: true });
 fs.mkdirSync(OUT_DIR, { recursive: true });
 
@@ -111,7 +117,7 @@ async function run() {
   await snap('crash-fail-top', 6, '2/6 · buggy-payment crashed & retried → duplicate charge FAIL');
 
   await page.evaluate(() => window.scrollTo(0, 320));
-  const crashSwim = page.getByRole('img', { name: 'Monotonic execution timeline swimlanes' });
+  const crashSwim = page.getByRole('group', { name: 'Monotonic execution timeline swimlanes' });
   const faultBtn = crashSwim.getByRole('button', { name: /fault_triggered/ }).first();
   if (await faultBtn.count()) {
     await faultBtn.click();
@@ -137,7 +143,7 @@ async function run() {
   await page.getByRole('heading', { name: 'deploy-sigterm-buggy' }).waitFor();
   await snap('deploy-buggy-top', 6, '4/6 · Deploy SIGTERM test — 2/2 in-flight requests lost');
 
-  const deploySwim = page.getByRole('img', { name: 'Monotonic execution timeline swimlanes' });
+  const deploySwim = page.getByRole('group', { name: 'Monotonic execution timeline swimlanes' });
   await deploySwim.getByRole('button', { name: /shutdown_started/ }).click();
   await page.getByTestId('event-inspector').waitFor();
   await page.evaluate(() => window.scrollTo(0, 480));
