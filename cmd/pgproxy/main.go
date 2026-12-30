@@ -31,6 +31,7 @@ func main() {
 	seed := flag.Int64("seed", 1, "Deterministic seed for probabilistic rules")
 	startDisarmed := flag.Bool("start-disarmed", false, "Wait for authenticated POST /arm before matching fault rules")
 	rulesJSON := flag.String("rules", "", "Optional JSON array of FaultRule objects")
+	interleaveJSON := flag.String("interleave-plan", "", "Optional JSON InterleavePlan object for deterministic multi-session scheduling")
 	flag.Parse()
 
 	if *upstreamAddr == "" {
@@ -48,6 +49,24 @@ func main() {
 		if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 			log.Fatal("invalid -rules JSON: trailing data")
 		}
+	}
+
+	var interleavePlan *pgproxy.InterleavePlan
+	if *interleaveJSON != "" {
+		var parsed pgproxy.InterleavePlan
+		dec := json.NewDecoder(bytes.NewReader([]byte(*interleaveJSON)))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&parsed); err != nil {
+			log.Fatalf("invalid -interleave-plan JSON: %v", err)
+		}
+		var extra any
+		if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+			log.Fatal("invalid -interleave-plan JSON: trailing data")
+		}
+		if err := parsed.Validate(); err != nil {
+			log.Fatalf("invalid -interleave-plan: %v", err)
+		}
+		interleavePlan = &parsed
 	}
 
 	resolvedControl := *controlAddr
@@ -75,6 +94,7 @@ func main() {
 		ControlToken:  controlToken,
 		StartDisarmed: *startDisarmed,
 		Rules:         rules,
+		Interleave:    interleavePlan,
 	})
 	if err != nil {
 		log.Fatalf("initialize pgproxy: %v", err)

@@ -115,6 +115,7 @@ type Options struct {
 	ControlToken    string
 	StartDisarmed   bool
 	Rules           []FaultRule
+	Interleave      *InterleavePlan
 	StartTime       time.Time
 }
 
@@ -125,12 +126,21 @@ type ruleState struct {
 	rng     *mrand.Rand
 }
 
+type activeTurn struct {
+	ctrl       *InterleaveController
+	slot       int
+	step       int
+	generation uint64
+	kind       StmtKind
+}
+
 type pendingCmd struct {
 	mode      string // "simple" or "extended"
 	syncEpoch uint64
 	batchID   uint64
 	kind      StmtKind
 	chain     bool
+	turn      *activeTurn
 }
 
 type pendingMetaOp struct {
@@ -139,41 +149,49 @@ type pendingMetaOp struct {
 	objectType byte // 'S' or 'P' for Close ('C')
 	name       string
 	stmts      []StmtInfo
+	sqlText    string
 }
 
 type session struct {
 	id         string
+	numID      uint64
 	clientConn net.Conn
 	upConn     net.Conn
 	ctx        context.Context
 	cancel     context.CancelFunc
 	closeOnce  sync.Once
 
-	mu            sync.Mutex
-	startupDone   bool
-	txStatus      byte
-	nextBatchID   uint64
-	sendSyncEpoch uint64
-	recvSyncEpoch uint64
-	inErrorEpoch  map[uint64]bool
-	preparedStmts map[string][]StmtInfo
-	portals       map[string][]StmtInfo
-	pendingOps    []pendingMetaOp
-	execFIFO      []pendingCmd
+	mu               sync.Mutex
+	startupDone      bool
+	txStatus         byte
+	nextBatchID      uint64
+	sendSyncEpoch    uint64
+	recvSyncEpoch    uint64
+	inErrorEpoch     map[uint64]bool
+	preparedStmts    map[string][]StmtInfo
+	preparedStmtSQLs map[string]string
+	portals          map[string][]StmtInfo
+	portalSQLs       map[string]string
+	pendingOps       []pendingMetaOp
+	execFIFO         []pendingCmd
+	simpleTurn       *activeTurn
 }
 
-func newSession(parent context.Context, id string, clientConn, upConn net.Conn) *session {
+func newSession(parent context.Context, id string, numID uint64, clientConn, upConn net.Conn) *session {
 	ctx, cancel := context.WithCancel(parent)
 	return &session{
-		id:            id,
-		clientConn:    clientConn,
-		upConn:        upConn,
-		ctx:           ctx,
-		cancel:        cancel,
-		txStatus:      'I',
-		inErrorEpoch:  make(map[uint64]bool),
-		preparedStmts: make(map[string][]StmtInfo),
-		portals:       make(map[string][]StmtInfo),
+		id:               id,
+		numID:            numID,
+		clientConn:       clientConn,
+		upConn:           upConn,
+		ctx:              ctx,
+		cancel:           cancel,
+		txStatus:         'I',
+		inErrorEpoch:     make(map[uint64]bool),
+		preparedStmts:    make(map[string][]StmtInfo),
+		preparedStmtSQLs: make(map[string]string),
+		portals:          make(map[string][]StmtInfo),
+		portalSQLs:       make(map[string]string),
 	}
 }
 
@@ -195,36 +213,36 @@ func (s *session) effectiveInTxLocked() bool {
 	return inTx
 }
 
-func (s *session) effectiveStmtLocked(name string) []StmtInfo {
+func (s *session) effectiveStmtLocked(name string) ([]StmtInfo, string) {
 	for i := len(s.pendingOps) - 1; i >= 0; i-- {
 		op := s.pendingOps[i]
 		if s.inErrorEpoch[op.syncEpoch] {
 			continue
 		}
 		if op.opType == 'C' && op.objectType == 'S' && op.name == name {
-			return nil
+			return nil, ""
 		}
 		if op.opType == 'P' && op.name == name {
-			return op.stmts
+			return op.stmts, op.sqlText
 		}
 	}
-	return s.preparedStmts[name]
+	return s.preparedStmts[name], s.preparedStmtSQLs[name]
 }
 
-func (s *session) effectivePortalLocked(name string) []StmtInfo {
+func (s *session) effectivePortalLocked(name string) ([]StmtInfo, string) {
 	for i := len(s.pendingOps) - 1; i >= 0; i-- {
 		op := s.pendingOps[i]
 		if s.inErrorEpoch[op.syncEpoch] {
 			continue
 		}
 		if op.opType == 'C' && op.objectType == 'P' && op.name == name {
-			return nil
+			return nil, ""
 		}
 		if op.opType == 'B' && op.name == name {
-			return op.stmts
+			return op.stmts, op.sqlText
 		}
 	}
-	return s.portals[name]
+	return s.portals[name], s.portalSQLs[name]
 }
 
 func (s *session) popPendingOpLocked(opType byte) (pendingMetaOp, bool) {
@@ -276,6 +294,9 @@ type Proxy struct {
 	trigMu     sync.Mutex
 	pending    []*pendingHold
 	triggerSig chan struct{}
+
+	interleaveMu sync.Mutex
+	interleave   atomic.Pointer[InterleaveController]
 }
 
 // New validates options and builds a PostgreSQL wire proxy.
@@ -338,6 +359,14 @@ func New(opts Options) (*Proxy, error) {
 		activeConns:     make(map[net.Conn]struct{}),
 		triggerSig:      make(chan struct{}, 1),
 	}
+	if opts.Interleave != nil {
+		ctrl, err := NewInterleaveController(opts.Interleave)
+		if err != nil {
+			cancel()
+			return nil, fmt.Errorf("invalid interleave plan: %w", err)
+		}
+		p.interleave.Store(ctrl)
+	}
 	p.armed.Store(!opts.StartDisarmed)
 	return p, nil
 }
@@ -369,18 +398,19 @@ func (p *Proxy) Serve(ln net.Listener) error {
 		}
 		p.mu.Lock()
 		p.connCounter++
-		connID := fmt.Sprintf("pg-%d", p.connCounter)
+		numID := p.connCounter
+		connID := fmt.Sprintf("pg-%d", numID)
 		p.stats.Connections++
 		p.activeConns[conn] = struct{}{}
 		p.mu.Unlock()
 
 		p.sessWG.Add(1)
-		go func(c net.Conn, id string) {
+		go func(c net.Conn, id string, nid uint64) {
 			defer func() { <-sem }()
 			defer p.sessWG.Done()
 			defer p.untrackConn(c)
-			p.handleConnection(c, id)
-		}(conn, connID)
+			p.handleConnection(c, id, nid)
+		}(conn, connID, numID)
 	}
 }
 
@@ -407,6 +437,10 @@ func (p *Proxy) Shutdown(ctx context.Context) error {
 	p.pending = nil
 	p.trigMu.Unlock()
 
+	if ctrl := p.interleave.Load(); ctrl != nil {
+		ctrl.broadcast()
+	}
+
 	done := make(chan struct{})
 	go func() {
 		p.sessWG.Wait()
@@ -427,7 +461,7 @@ func (p *Proxy) untrackConn(c net.Conn) {
 	_ = c.Close()
 }
 
-func (p *Proxy) handleConnection(clientConn net.Conn, connID string) {
+func (p *Proxy) handleConnection(clientConn net.Conn, connID string, numID uint64) {
 	cbr := bufio.NewReader(clientConn)
 	_ = clientConn.SetReadDeadline(time.Now().Add(preAuthReadTimeout))
 
@@ -513,7 +547,15 @@ dialUpstream:
 	}
 	_ = clientConn.SetReadDeadline(time.Time{})
 
-	sess := newSession(p.ctx, connID, clientConn, upConn)
+	sess := newSession(p.ctx, connID, numID, clientConn, upConn)
+	if ctrl := p.interleave.Load(); ctrl != nil && ctrl.IsArmed() {
+		_, _ = ctrl.RegisterSession(sess.numID)
+	}
+	defer func() {
+		if ctrl := p.interleave.Load(); ctrl != nil {
+			ctrl.UnregisterSession(sess.numID)
+		}
+	}()
 	closeBoth := func(resetClient bool) {
 		sess.closeOnce.Do(func() {
 			sess.cancel()
@@ -605,9 +647,16 @@ func (p *Proxy) pumpClientToServer(sess *session, r *bufio.Reader) (resetClient 
 			if drop, reset := p.checkClientBoundary(sess, infos, true); drop {
 				return reset
 			}
+			turn, drop, reset := p.interleaveGate(sess, infos, q.String)
+			if drop {
+				return reset
+			}
 			sess.mu.Lock()
 			if len(sess.execFIFO)+len(infos) > maxSessionState {
 				sess.mu.Unlock()
+				if turn != nil {
+					turn.ctrl.abortTurn(turn.slot, turn.step, turn.generation)
+				}
 				p.recordEvent("session_state_limit_reached", sess.id, map[string]any{"conn_id": sess.id, "limit": maxSessionState, "structure": "exec_fifo"})
 				return true
 			}
@@ -623,8 +672,21 @@ func (p *Proxy) pumpClientToServer(sess *session, r *bufio.Reader) (resetClient 
 					chain:     info.Chain,
 				})
 			}
+			sess.simpleTurn = turn
 			sess.sendSyncEpoch++
 			sess.mu.Unlock()
+			if err := WriteAll(sess.upConn, f.Raw); err != nil {
+				if turn != nil {
+					sess.mu.Lock()
+					if sess.simpleTurn == turn {
+						sess.simpleTurn = nil
+					}
+					sess.mu.Unlock()
+					turn.ctrl.abortTurn(turn.slot, turn.step, turn.generation)
+				}
+				return false
+			}
+			continue
 		case 'P':
 			var parse pgproto3.Parse
 			if err := parse.Decode(f.Body); err != nil {
@@ -632,6 +694,10 @@ func (p *Proxy) pumpClientToServer(sess *session, r *bufio.Reader) (resetClient 
 				return true
 			}
 			infos := ClassifySQLDetailed(parse.Query)
+			sqlText := ""
+			if p.interleave.Load() != nil {
+				sqlText = parse.Query
+			}
 			sess.mu.Lock()
 			if !sess.inErrorEpoch[sess.sendSyncEpoch] {
 				if len(sess.pendingOps) >= maxSessionState {
@@ -644,6 +710,7 @@ func (p *Proxy) pumpClientToServer(sess *session, r *bufio.Reader) (resetClient 
 					syncEpoch: sess.sendSyncEpoch,
 					name:      parse.Name,
 					stmts:     infos,
+					sqlText:   sqlText,
 				})
 			}
 			sess.mu.Unlock()
@@ -660,7 +727,7 @@ func (p *Proxy) pumpClientToServer(sess *session, r *bufio.Reader) (resetClient 
 					p.recordEvent("session_state_limit_reached", sess.id, map[string]any{"conn_id": sess.id, "limit": maxSessionState, "structure": "pending_ops"})
 					return true
 				}
-				src := sess.effectiveStmtLocked(bind.PreparedStatement)
+				src, srcSQL := sess.effectiveStmtLocked(bind.PreparedStatement)
 				cp := make([]StmtInfo, len(src))
 				copy(cp, src)
 				sess.pendingOps = append(sess.pendingOps, pendingMetaOp{
@@ -668,6 +735,7 @@ func (p *Proxy) pumpClientToServer(sess *session, r *bufio.Reader) (resetClient 
 					syncEpoch: sess.sendSyncEpoch,
 					name:      bind.DestinationPortal,
 					stmts:     cp,
+					sqlText:   srcSQL,
 				})
 			}
 			sess.mu.Unlock()
@@ -702,10 +770,12 @@ func (p *Proxy) pumpClientToServer(sess *session, r *bufio.Reader) (resetClient 
 			epoch := sess.sendSyncEpoch
 			errActive := sess.inErrorEpoch[epoch]
 			var infos []StmtInfo
+			var portalSQL string
 			if !errActive {
-				src := sess.effectivePortalLocked(exec.Portal)
+				src, srcSQL := sess.effectivePortalLocked(exec.Portal)
 				infos = make([]StmtInfo, len(src))
 				copy(infos, src)
+				portalSQL = srcSQL
 			}
 			sess.mu.Unlock()
 
@@ -713,14 +783,22 @@ func (p *Proxy) pumpClientToServer(sess *session, r *bufio.Reader) (resetClient 
 				if drop, reset := p.checkClientBoundary(sess, infos, false); drop {
 					return reset
 				}
+				turn, drop, reset := p.interleaveGate(sess, infos, portalSQL)
+				if drop {
+					return reset
+				}
 				info := StmtInfo{Kind: StmtOther}
 				if len(infos) > 0 {
 					info = infos[0]
 				}
 				sess.mu.Lock()
+				abortTurn := false
 				if !sess.inErrorEpoch[epoch] {
 					if len(sess.execFIFO) >= maxSessionState {
 						sess.mu.Unlock()
+						if turn != nil {
+							turn.ctrl.abortTurn(turn.slot, turn.step, turn.generation)
+						}
 						p.recordEvent("session_state_limit_reached", sess.id, map[string]any{"conn_id": sess.id, "limit": maxSessionState, "structure": "exec_fifo"})
 						return true
 					}
@@ -729,9 +807,23 @@ func (p *Proxy) pumpClientToServer(sess *session, r *bufio.Reader) (resetClient 
 						syncEpoch: epoch,
 						kind:      info.Kind,
 						chain:     info.Chain,
+						turn:      turn,
 					})
+				} else if turn != nil {
+					abortTurn = true
 				}
 				sess.mu.Unlock()
+				if abortTurn {
+					turn.ctrl.abortTurn(turn.slot, turn.step, turn.generation)
+					turn = nil
+				}
+				if err := WriteAll(sess.upConn, f.Raw); err != nil {
+					if turn != nil {
+						turn.ctrl.abortTurn(turn.slot, turn.step, turn.generation)
+					}
+					return false
+				}
+				continue
 			}
 		case 'S':
 			sess.mu.Lock()
@@ -787,6 +879,11 @@ func (p *Proxy) pumpServerToClient(sess *session, r *bufio.Reader) (resetClient 
 					return true
 				}
 				sess.preparedStmts[op.name] = op.stmts
+				if op.sqlText != "" {
+					sess.preparedStmtSQLs[op.name] = op.sqlText
+				} else {
+					delete(sess.preparedStmtSQLs, op.name)
+				}
 			}
 			sess.mu.Unlock()
 		case '2':
@@ -798,6 +895,11 @@ func (p *Proxy) pumpServerToClient(sess *session, r *bufio.Reader) (resetClient 
 					return true
 				}
 				sess.portals[op.name] = op.stmts
+				if op.sqlText != "" {
+					sess.portalSQLs[op.name] = op.sqlText
+				} else {
+					delete(sess.portalSQLs, op.name)
+				}
 			}
 			sess.mu.Unlock()
 		case '3':
@@ -806,18 +908,23 @@ func (p *Proxy) pumpServerToClient(sess *session, r *bufio.Reader) (resetClient 
 				switch op.objectType {
 				case 'S':
 					delete(sess.preparedStmts, op.name)
+					delete(sess.preparedStmtSQLs, op.name)
 				case 'P':
 					delete(sess.portals, op.name)
+					delete(sess.portalSQLs, op.name)
 				}
 			}
 			sess.mu.Unlock()
 		case 'I', 's':
 			// EmptyQueryResponse ('I') and PortalSuspended ('s') complete one pending Execute in the active epoch.
+			var doneTurn *activeTurn
 			sess.mu.Lock()
 			if len(sess.execFIFO) > 0 && sess.execFIFO[0].syncEpoch == sess.recvSyncEpoch {
+				doneTurn = sess.execFIFO[0].turn
 				sess.execFIFO = sess.execFIFO[1:]
 			}
 			sess.mu.Unlock()
+			p.completeInterleaveTurn(sess.id, doneTurn)
 		case 'C':
 			var cc pgproto3.CommandComplete
 			tag := ""
@@ -852,6 +959,7 @@ func (p *Proxy) pumpServerToClient(sess *session, r *bufio.Reader) (resetClient 
 				}
 			}
 			sess.mu.Unlock()
+			p.completeInterleaveTurn(sess.id, queued.turn)
 
 			switch effectiveKind {
 			case StmtCommit:
@@ -884,6 +992,7 @@ func (p *Proxy) pumpServerToClient(sess *session, r *bufio.Reader) (resetClient 
 				}
 			}
 		case 'E':
+			var doneTurns []*activeTurn
 			sess.mu.Lock()
 			epoch := sess.recvSyncEpoch
 			if len(sess.execFIFO) > 0 && sess.execFIFO[0].syncEpoch == epoch {
@@ -892,6 +1001,9 @@ func (p *Proxy) pumpServerToClient(sess *session, r *bufio.Reader) (resetClient 
 					kept := sess.execFIFO[:0]
 					for _, cmd := range sess.execFIFO {
 						if cmd.syncEpoch == epoch && cmd.batchID == bid {
+							if cmd.turn != nil {
+								doneTurns = append(doneTurns, cmd.turn)
+							}
 							continue
 						}
 						kept = append(kept, cmd)
@@ -904,6 +1016,9 @@ func (p *Proxy) pumpServerToClient(sess *session, r *bufio.Reader) (resetClient 
 					kept := sess.execFIFO[:0]
 					for _, cmd := range sess.execFIFO {
 						if cmd.syncEpoch == epoch {
+							if cmd.turn != nil {
+								doneTurns = append(doneTurns, cmd.turn)
+							}
 							continue
 						}
 						kept = append(kept, cmd)
@@ -915,7 +1030,11 @@ func (p *Proxy) pumpServerToClient(sess *session, r *bufio.Reader) (resetClient 
 				sess.dropEpochOpsLocked(epoch, false)
 			}
 			sess.mu.Unlock()
+			for _, dt := range doneTurns {
+				p.completeInterleaveTurn(sess.id, dt)
+			}
 		case 'Z':
+			var doneTurns []*activeTurn
 			sess.mu.Lock()
 			if len(f.Body) == 1 {
 				sess.txStatus = f.Body[0]
@@ -932,13 +1051,23 @@ func (p *Proxy) pumpServerToClient(sess *session, r *bufio.Reader) (resetClient 
 			kept := sess.execFIFO[:0]
 			for _, cmd := range sess.execFIFO {
 				if cmd.syncEpoch <= doneEpoch {
+					if cmd.turn != nil {
+						doneTurns = append(doneTurns, cmd.turn)
+					}
 					continue
 				}
 				kept = append(kept, cmd)
 			}
 			sess.execFIFO = kept
+			if sess.simpleTurn != nil {
+				doneTurns = append(doneTurns, sess.simpleTurn)
+				sess.simpleTurn = nil
+			}
 			sess.recvSyncEpoch++
 			sess.mu.Unlock()
+			for _, dt := range doneTurns {
+				p.completeInterleaveTurn(sess.id, dt)
+			}
 		}
 
 		if err := WriteAll(sess.clientConn, f.Raw); err != nil {
@@ -1173,6 +1302,110 @@ func (p *Proxy) Stats() Stats {
 	return p.stats
 }
 
+func (p *Proxy) interleaveGate(sess *session, infos []StmtInfo, sqlText string) (turn *activeTurn, drop bool, resetClient bool) {
+	ctrl := p.interleave.Load()
+	if ctrl == nil {
+		return nil, false, false
+	}
+	matched, kind, peekStep, planID, active := ctrl.matchAndPeek(infos, sqlText)
+	if !active || !matched {
+		return nil, false, false
+	}
+	slot, ok := ctrl.RegisterSession(sess.numID)
+	if !ok {
+		return nil, false, false
+	}
+	kindLabel := strings.ToLower(string(kind))
+	hitMeta := map[string]any{
+		"conn_id": sess.id,
+		"slot":    slot,
+		"step":    peekStep,
+		"kind":    kindLabel,
+	}
+	if planID != "" {
+		hitMeta["plan_id"] = planID
+	}
+	p.recordEvent("interleave_barrier_hit", sess.id, hitMeta)
+
+	out := ctrl.acquireTurn(sess.ctx, slot, kind)
+	if out.timedOut {
+		meta := map[string]any{
+			"conn_id":         sess.id,
+			"slot":            slot,
+			"step":            out.step,
+			"kind":            kindLabel,
+			"fail_on_timeout": out.failOnTimeout,
+		}
+		if out.planID != "" {
+			meta["plan_id"] = out.planID
+		}
+		p.recordEvent("interleave_timeout", sess.id, meta)
+		if !out.released {
+			return nil, true, true
+		}
+		return nil, false, false
+	}
+	if !out.released {
+		return nil, true, false
+	}
+	relMeta := map[string]any{
+		"conn_id": sess.id,
+		"slot":    slot,
+		"step":    out.step,
+		"kind":    kindLabel,
+	}
+	if out.planID != "" {
+		relMeta["plan_id"] = out.planID
+	}
+	if out.peerDisconnected {
+		relMeta["reason"] = "peer_disconnected"
+	} else if out.planReset {
+		relMeta["reason"] = "plan_reset"
+	}
+	p.recordEvent("interleave_released", sess.id, relMeta)
+	if out.holdTurn {
+		return &activeTurn{
+			ctrl:       ctrl,
+			slot:       slot,
+			step:       out.step,
+			generation: out.generation,
+			kind:       kind,
+		}, false, false
+	}
+	return nil, false, false
+}
+
+func (p *Proxy) completeInterleaveTurn(connID string, turn *activeTurn) {
+	if turn == nil {
+		return
+	}
+	completedNow, planID, stepsExecuted := turn.ctrl.completeTurn(turn.slot, turn.step, turn.generation)
+	if completedNow {
+		meta := map[string]any{
+			"conn_id":        connID,
+			"slot":           turn.slot,
+			"step":           turn.step,
+			"kind":           strings.ToLower(string(turn.kind)),
+			"steps_executed": stepsExecuted,
+		}
+		if planID != "" {
+			meta["plan_id"] = planID
+		}
+		p.recordEvent("interleave_schedule_completed", connID, meta)
+	}
+}
+
+func (p *Proxy) ensureInterleave() *InterleaveController {
+	p.interleaveMu.Lock()
+	defer p.interleaveMu.Unlock()
+	if ctrl := p.interleave.Load(); ctrl != nil {
+		return ctrl
+	}
+	ctrl, _ := NewInterleaveController(nil)
+	p.interleave.Store(ctrl)
+	return ctrl
+}
+
 // ControlHandler serves authenticated control-plane endpoints intended strictly for the mgmt interface.
 func (p *Proxy) ControlHandler() http.Handler {
 	mux := http.NewServeMux()
@@ -1196,7 +1429,134 @@ func (p *Proxy) ControlHandler() http.Handler {
 	}))
 	mux.HandleFunc("GET /trigger/wait", p.auth(p.handleTriggerWait))
 	mux.HandleFunc("POST /trigger/release", p.auth(p.handleTriggerRelease))
+	mux.HandleFunc("POST /interleave/plan", p.auth(p.handleInterleavePlan))
+	mux.HandleFunc("POST /interleave/reset", p.auth(p.handleInterleaveReset))
+	mux.HandleFunc("GET /interleave/status", p.auth(p.handleInterleaveStatus))
 	return mux
+}
+
+func (p *Proxy) handleInterleavePlan(w http.ResponseWriter, r *http.Request) {
+	if r.Body == nil {
+		http.Error(w, "request body is required", http.StatusBadRequest)
+		return
+	}
+	var plan InterleavePlan
+	dec := json.NewDecoder(io.LimitReader(r.Body, 64<<10))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&plan); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		http.Error(w, "trailing json", http.StatusBadRequest)
+		return
+	}
+	if err := plan.Validate(); err != nil {
+		http.Error(w, telemetry.SafeError(err), http.StatusBadRequest)
+		return
+	}
+	ctrl := p.ensureInterleave()
+	if err := ctrl.Reset(&plan); err != nil {
+		http.Error(w, telemetry.SafeError(err), http.StatusBadRequest)
+		return
+	}
+	meta := map[string]any{
+		"sessions":        plan.Sessions,
+		"schedule_len":    len(plan.Schedule),
+		"fail_on_timeout": plan.FailOnTimeout,
+	}
+	if plan.ID != "" {
+		meta["plan_id"] = telemetry.RedactDSN(plan.ID)
+	}
+	p.recordEvent("interleave_plan_armed", "", meta)
+	writeJSON(w, http.StatusOK, ctrl.Status())
+}
+
+func (p *Proxy) handleInterleaveReset(w http.ResponseWriter, r *http.Request) {
+	hasPlanField := false
+	var plan *InterleavePlan
+	if r.Body != nil {
+		var body struct {
+			Plan json.RawMessage `json:"plan"`
+		}
+		dec := json.NewDecoder(io.LimitReader(r.Body, 64<<10))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&body); err != nil {
+			if !errors.Is(err, io.EOF) {
+				http.Error(w, "invalid json", http.StatusBadRequest)
+				return
+			}
+		} else {
+			var extra any
+			if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+				http.Error(w, "trailing json", http.StatusBadRequest)
+				return
+			}
+			if len(body.Plan) > 0 {
+				hasPlanField = true
+				trimmed := strings.TrimSpace(string(body.Plan))
+				if trimmed != "null" {
+					var parsed InterleavePlan
+					pdec := json.NewDecoder(strings.NewReader(trimmed))
+					pdec.DisallowUnknownFields()
+					if err := pdec.Decode(&parsed); err != nil {
+						http.Error(w, "invalid plan json", http.StatusBadRequest)
+						return
+					}
+					var pextra any
+					if err := pdec.Decode(&pextra); !errors.Is(err, io.EOF) {
+						http.Error(w, "trailing plan json", http.StatusBadRequest)
+						return
+					}
+					plan = &parsed
+				}
+			}
+		}
+	}
+
+	ctrl := p.interleave.Load()
+	if hasPlanField {
+		if plan != nil {
+			if err := plan.Validate(); err != nil {
+				http.Error(w, telemetry.SafeError(err), http.StatusBadRequest)
+				return
+			}
+		}
+		ctrl = p.ensureInterleave()
+		if err := ctrl.Reset(plan); err != nil {
+			http.Error(w, telemetry.SafeError(err), http.StatusBadRequest)
+			return
+		}
+		if plan != nil {
+			meta := map[string]any{
+				"sessions":        plan.Sessions,
+				"schedule_len":    len(plan.Schedule),
+				"fail_on_timeout": plan.FailOnTimeout,
+			}
+			if plan.ID != "" {
+				meta["plan_id"] = telemetry.RedactDSN(plan.ID)
+			}
+			p.recordEvent("interleave_plan_armed", "", meta)
+		}
+		writeJSON(w, http.StatusOK, ctrl.Status())
+		return
+	}
+	if ctrl == nil {
+		writeJSON(w, http.StatusOK, InterleaveStatus{Executed: []int{}})
+		return
+	}
+	ctrl.ResetCurrent()
+	writeJSON(w, http.StatusOK, ctrl.Status())
+}
+
+func (p *Proxy) handleInterleaveStatus(w http.ResponseWriter, _ *http.Request) {
+	ctrl := p.interleave.Load()
+	if ctrl == nil {
+		writeJSON(w, http.StatusOK, InterleaveStatus{Executed: []int{}})
+		return
+	}
+	writeJSON(w, http.StatusOK, ctrl.Status())
 }
 
 func (p *Proxy) auth(next http.HandlerFunc) http.HandlerFunc {
