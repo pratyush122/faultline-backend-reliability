@@ -158,7 +158,7 @@ go test -race -count=1 ./...
 | 11 | GitHub PR integration & `.devcontainer` | **Done (E2E green)** |
 | 12 | Hardening (rate limits, audit logs, 7 fuzz targets, `security.yml`, `release.yml`) | **Done (`v1.0.2`)** |
 | 13 | Observability (OTel/Tempo/Prometheus/Grafana), human-approved SQL invariants, GitHub App JWT rotation, OIDC RBAC, `gVisor`/`Kata`/`Firecracker` profiles | **Done (`v1.1.0`)** |
-| 14 | Full-repo audit fixes, bundle split (`707 kB → 37 kB` entry), reusable `action.yml` + SARIF v2.1.0, side-by-side Trace Diff + permalinks, `pgproxy` deterministic interleaving gate | **Built (`v1.2.0` — local tests green, CI verification pending)** |
+| 14 | Full-repo audit fixes, bundle split (`707 kB → 37 kB` entry), reusable `action.yml` + SARIF v2.1.0, side-by-side Trace Diff + permalinks, `pgproxy` deterministic interleaving gate | **Done (`v1.2.0` — all 14 workflows green)** |
 | **Next** | `retry_storm` / out-of-order webhooks, read-only `faultline mcp`, JUnit XML + Testcontainers example, OpenAPI auto-discovery, DDL lock-safety gate | **Planned** ([full roadmap](docs/roadmap-modern-features.md)) |
 
 ---

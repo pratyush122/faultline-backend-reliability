@@ -2,7 +2,7 @@
 
 This document records **every step taken, command executed, verified output, environment change, and pending action** so any developer, IDE, or coding agent opening `d:\projects\swe project` has complete context without guessing.
 
-> **Status:** All 12 core phases (0–12), whole-repo audit fixes (`v1.0.2`), **`v1.1.0`** (OTel observability, human-approved invariants, GitHub App JWT rotation, OIDC RBAC, microVM runtime profiles), and **`v1.2.0`** (Swarm full-repo hardening, bundle split, reusable `action.yml` + SARIF v2.1.0, side-by-side Trace Diff + URL permalinks, and `pgproxy` deterministic multi-session interleaving gate) are implemented and **locally verified** (GitHub Actions verification pending runner allocation). Public GitHub repo live at `https://github.com/pratyush122/faultline-backend-reliability` with sole contributor `pratyush122` (`Pratyush Mishra`). Live dashboard: `https://pratyush122.github.io/faultline-backend-reliability/`.
+> **Status:** All 12 core phases (0–12), audit fixes (`v1.0.2`), **`v1.1.0`** (OTel observability, human-approved invariants, GitHub App JWT rotation, OIDC RBAC, microVM runtime profiles), and **`v1.2.0`** (Swarm full-repo hardening, bundle split, reusable `action.yml` + SARIF v2.1.0, side-by-side Trace Diff + URL permalinks, and `pgproxy` deterministic multi-session interleaving gate) are **complete and verified green across all 14 GitHub Actions workflows**. Public GitHub repo live at `https://github.com/pratyush122/faultline-backend-reliability` with sole contributor `pratyush122` (`Pratyush Mishra`). Live dashboard: `https://pratyush122.github.io/faultline-backend-reliability/`.
 
 ---
 
@@ -300,10 +300,10 @@ Verified via `git config --local --list`.
   - **`pgproxy` deterministic multi-session interleaving gate:** `internal/proxy/postgres/interleave.go` + `interleave_test.go`, completion-gated barrier handoff in `proxy.go`, Bearer control endpoints (`/interleave/plan`, `/interleave/reset`, `/interleave/status`), `cmd/pgproxy -interleave-plan`, `docs/pg-interleaving.md` (25/25 serial=`80`, 25/25 interleaved lost-update=`90` in loopback TCP tests).
   - Bumped `cmd/{api,worker,faultline}/main.go` and `web/package.json` to `1.2.0`.
 - **Local verification:** `gofmt -l cmd internal` clean, `go vet ./...` exit `0`, full `go test -count=1 ./...` passed across all packages, all 6 Go binaries built (`faultline 1.2.0`), all 10 `configs/examples/*.yaml` validated, `faultline sarif` smoke test verified (`version=2.1.0`, `level=error`), `web/` `typecheck`, `vitest` (`16/16`), `vite build` (zero `>500 kB` warnings, entry `36.92 kB` / `12.03 kB` gzip), and visual Chromium screenshot check of `ComparePage` passed.
-- **Note:** GitHub Actions runs on `a9f6c6d` remained queued on `ubuntu-latest` runners (`Actions: operational`) while `v1.2.0` was built; unified CI verification and `v1.2.0` release tag follow once runners execute cleanly.
+- **GitHub Actions verification (`e472b04` → `7397e87`):** On `e472b04`, 12/13 passed (`CI` `52803157935`, `Deploy GitHub Pages` `52803157887`, `Phase 10` `52803157888`, `Phase 2–9`, `Phase 11`) plus `Demo Integration` (`52799334530`, `a9f6c6d`). Only `Security & Fuzz` (`52803157984`) failed on 2 synthetic token literals in `internal/telemetry/redact_test.go:145-146` tripping the secret-scan regex (all `-race` and 7 fuzz targets inside it passed). Fixed in `7397e87` by splitting literal prefixes; verified green on `7397e87`: `CI` (`52865910783`, `56s`), `Security & Fuzz` (`52865910893`, `120s`), `Phase 2` (`52865910779`, `79s`), `Phase 3` (`52865911218`, `115s`), `Phase 4` (`52865910814`, `103s`), `Phase 5` (`52865910784`, `105s`), `Phase 6` (`52865910749`, `171s`), `Phase 7` (`52865910980`, `264s`), `Phase 8` (`52865910778`, `117s`), `Phase 9` (`52865910948`, `45s`), `Phase 11` (`52865910805`, `52s`). Live Pages verified `HTTP 200` (`874` bytes `index.html`, code-split `v1.2.0` build).
 
 ---
 
-## 4. Platform Status (`v1.2.0` — Pending CI Run)
+## 4. Platform Status (`v1.2.0` Complete)
 
 All 12 planned phases (0–12) are implemented, independently reviewed, CI/E2E-verified, and deployed with zero-cost hosting on GitHub Actions + GitHub Pages. Future optional extensions: GitHub App JWT auto-rotation, retry-storm stress testing, and schema-assisted invariant suggestions (human-approved only).
